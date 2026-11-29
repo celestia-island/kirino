@@ -1,6 +1,6 @@
 //! Shared TOTP replay guard backed by the `mfa_factors` table.
 //!
-//! [`MemoryRevocationBackend`](crate::auth::credential::basic::MemoryRevocationBackend)
+//! [`MemoryRevocationBackend`](crate::auth::credential::revocation::MemoryRevocationBackend)
 //! style process-local state cannot stop a TOTP replay from hitting a
 //! different replica: an MFA code is replayed against replica B while the
 //! process-local mark lives on replica A, and inside the ±1 window
