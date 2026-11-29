@@ -10,13 +10,18 @@ pub mod actix;
 /// `BEARER` and `Bearer` all name the same scheme — a scheme spelled in
 /// another case is a Bearer credential, not a missing one. Returns the
 /// token (leading whitespace trimmed); `None` for any other scheme.
+///
+/// Gated on the web frameworks because they are the only callers: with
+/// neither `axum` nor `actix` enabled the function would be dead code, and
+/// the crate denies warnings.
+#[cfg(any(feature = "axum", feature = "actix"))]
 pub(crate) fn bearer_token(header_value: &str) -> Option<&str> {
     let (scheme, token) = header_value.split_once(' ')?;
     let token = token.trim_start();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "axum", feature = "actix")))]
 mod tests {
     use super::bearer_token;
 

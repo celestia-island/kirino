@@ -104,6 +104,18 @@ tokio = { version = "^1", features = ["rt", "rt-multi-thread", "macros", "time",
 name = "rbac"
 harness = false
 
+# The examples demo feature-gated API surfaces, so each declares the features
+# it compiles against: without `required-features`, `cargo check --all-targets
+# --no-default-features` (and any consumer copying the shape) fails on imports
+# that simply do not exist in that configuration.
+[[example]]
+name = "auth_service"
+required-features = ["auth-password", "auth-jwt"]
+
+[[example]]
+name = "password_policy"
+required-features = ["auth-password"]
+
 [workspace.lints.rust]
 warnings = "deny"
 

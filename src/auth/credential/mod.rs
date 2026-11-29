@@ -1,12 +1,14 @@
 #[cfg(feature = "auth-jwt")]
 pub mod basic;
 pub mod one_time;
+// Ungated on purpose: the revocation trait mentions no JWT type, and the
+// `rbac-db-session` database backend implements it with `auth-jwt` off.
+pub mod revocation;
 pub mod service;
 
 use anyhow::Result;
 
-#[cfg(feature = "auth-jwt")]
-pub use basic::RevocationBackend;
+pub use revocation::RevocationBackend;
 
 pub trait Credential {
     /// Verifies the given token against the stored credential.

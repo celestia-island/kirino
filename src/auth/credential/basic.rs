@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+
+use super::revocation::REVOCATION_AUTO_CLEANUP_WINDOW_SECS;
 
 /// JWT claims issued by [`JwtManager`] (root-crate wire format).
 ///
@@ -44,54 +46,14 @@ pub struct JwtManager {
     revocation: Arc<dyn RevocationBackend>,
 }
 
-/// Audit kirino-R1-SESS-4: the revocation-table abstraction. The default
-/// backend ([`MemoryRevocationBackend`]) is PROCESS-LOCAL — multi-replica
-/// deployments must supply a shared backend (see
-/// [`crate::database::db_revocation::DbRevocationStore`], feature
-/// `rbac-db-session`) or revocations will not propagate across replicas.
-#[async_trait::async_trait]
-pub trait RevocationBackend: Send + Sync {
-    /// Record `not_before` for `key` (user id, jti, or `session:<id>`).
-    async fn revoke(&self, key: &str, not_before: i64);
-    /// The recorded `not_before` for `key`, if any.
-    async fn get_not_before(&self, key: &str) -> Option<i64>;
-    /// Drop entries whose `not_before` predates `cutoff` (maintenance —
-    /// entries older than the longest token lifetime can never match).
-    async fn cleanup_before(&self, cutoff: i64);
-}
-
-/// The default process-local backend (audit kirino-R1-SESS-4): single-
-/// replica semantics only, with the documented 50k-entry cap and 7-day
-/// auto-cleanup.
-#[derive(Default)]
-pub struct MemoryRevocationBackend {
-    map: tokio::sync::RwLock<HashMap<String, i64>>,
-}
-
-#[async_trait::async_trait]
-impl RevocationBackend for MemoryRevocationBackend {
-    async fn revoke(&self, key: &str, not_before: i64) {
-        let mut map = self.map.write().await;
-        map.insert(key.to_string(), not_before);
-        if map.len() > REVOCATION_MAX_ENTRIES {
-            let cutoff = not_before - REVOCATION_AUTO_CLEANUP_WINDOW_SECS;
-            map.retain(|_, &mut nb| nb >= cutoff);
-        }
-    }
-
-    async fn get_not_before(&self, key: &str) -> Option<i64> {
-        self.map.read().await.get(key).copied()
-    }
-
-    async fn cleanup_before(&self, cutoff: i64) {
-        self.map.write().await.retain(|_, &mut nb| nb >= cutoff);
-    }
-}
+// The revocation table lives in `super::revocation` so that the
+// `rbac-db-session` database backend can implement the trait without
+// `auth-jwt` (see that module header); these re-exports keep the
+// historical `basic::…` paths working.
+pub use super::revocation::{MemoryRevocationBackend, RevocationBackend};
 
 const MIN_JWT_SECRET_LENGTH: usize = 32;
 const MAX_JWT_EXPIRATION_HOURS: i64 = 87600;
-const REVOCATION_MAX_ENTRIES: usize = 50_000;
-const REVOCATION_AUTO_CLEANUP_WINDOW_SECS: i64 = 86400 * 7;
 
 impl Claims {
     /// The authenticated user's username.
