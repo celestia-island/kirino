@@ -308,8 +308,12 @@ fn resolve_raw(
 /// Walk the table and collect any leaf whose dotted path is not declared.
 fn collect_unknown(table: &toml::Value, prefix: &str, schema: &Schema, unknown: &mut Vec<String>) {
     if let Some(map) = table.as_table() {
-        if map.is_empty() && !prefix.is_empty() && schema.get(prefix).is_none() {
-            unknown.push(prefix.to_string());
+        // An EMPTY table is a no-op section, not a typo: `[session]` with no
+        // values beneath it configures nothing, and a deployment may leave one
+        // behind while moving values out. Flagging it would be a false
+        // positive; the typo this guard exists for (`[sesion] ttl = 1`) still
+        // produces an undeclared LEAF and is caught below.
+        if map.is_empty() {
             return;
         }
         for (key, value) in map {

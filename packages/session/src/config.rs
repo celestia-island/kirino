@@ -675,3 +675,146 @@ mod tests {
         );
     }
 }
+
+/// The session lifetimes, declared for a configuration file.
+///
+/// `SessionTtlEnv` has always accepted an injected lookup
+/// ([`SessionTtlEnv::from_lookup_or`]); this is the table that lets a host feed
+/// it from a [`kirino_config::ConfigStore`] instead of the process
+/// environment, with no mapping code of its own:
+///
+/// ```no_run
+/// # #[cfg(feature = "config")] {
+/// use kirino_config::{ConfigStore, Schema};
+/// use kirino_session::SessionTtlEnv;
+/// # fn run(host_keys: Vec<kirino_config::KeySpec>) -> Result<(), Box<dyn std::error::Error>> {
+/// let mut keys = host_keys;
+/// keys.extend(kirino_session::config_file::key_specs());
+/// let store = ConfigStore::builder()
+///     .schema(Schema::new(keys))
+///     .file_from_env("CELESTIA_CONFIG")
+///     .load()?;
+/// let lookup = kirino_session::config_file::lookup(&store);
+/// let ttl = SessionTtlEnv::from_lookup_or(lookup, 3600, 86_400);
+/// # let _ = ttl; Ok(()) }
+/// # }
+/// ```
+///
+/// The legacy unprefixed names (`JWT_EXPIRATION_SECONDS`, …) are deliberately
+/// not declared: they exist so an un-migrated deployment keeps its lifetimes,
+/// and a host on the store reads the new keys.
+#[cfg(feature = "config")]
+pub mod file {
+    use kirino_config::{ConfigStore, KeySpec, Schema};
+
+    /// One of the session's settings.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct KeyDef {
+        /// Dotted path inside the configuration file.
+        pub path: &'static str,
+        /// The environment variable that still carries it.
+        pub env: &'static str,
+    }
+
+    /// Every setting the session reads: the access lifetime and the refresh
+    /// lifetime.
+    pub const KEYS: &[KeyDef] = &[
+        KeyDef {
+            path: "session.access_ttl_secs",
+            env: super::SessionTtlEnv::ACCESS_NEW,
+        },
+        KeyDef {
+            path: "session.refresh_ttl_secs",
+            env: super::SessionTtlEnv::REFRESH_NEW,
+        },
+    ];
+
+    /// The declarations a host merges into its own schema.
+    #[must_use]
+    pub fn key_specs() -> Vec<KeySpec> {
+        KEYS.iter()
+            .map(|def| KeySpec::plain(def.path).env(def.env))
+            .collect()
+    }
+
+    /// The session's keys on their own.
+    #[must_use]
+    pub fn schema() -> Schema {
+        Schema::new(key_specs())
+    }
+
+    /// Adapt a store to the lookup shape [`super::SessionTtlEnv`] takes.
+    ///
+    /// Both lifetimes are numbers, so nothing here is a secret; an undeclared
+    /// name reads as `None`, which the reader treats as "use the caller's
+    /// default".
+    pub fn lookup(store: &ConfigStore) -> impl Fn(&str) -> Option<String> + '_ {
+        move |name: &str| {
+            let def = KEYS.iter().find(|def| def.env == name)?;
+            store.plain(def.path)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_table_matches_the_env_constants() {
+            for env in [
+                super::super::SessionTtlEnv::ACCESS_NEW,
+                super::super::SessionTtlEnv::REFRESH_NEW,
+            ] {
+                assert!(
+                    KEYS.iter().any(|def| def.env == env),
+                    "{env} is read by the session but missing from the key table"
+                );
+            }
+        }
+
+        #[test]
+        fn the_schema_validates() {
+            schema()
+                .validate()
+                .expect("session declarations satisfy the rules");
+        }
+
+        #[test]
+        fn the_ttl_reader_resolves_a_file() {
+            let dir = std::env::temp_dir().join("kirino-session-dogfood");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            let path = dir.join("svc.toml");
+            std::fs::write(
+                &path,
+                "[session]\naccess_ttl_secs = \"1200\"\nrefresh_ttl_secs = \"86400\"\n",
+            )
+            .expect("write");
+            let store = ConfigStore::builder()
+                .schema(schema())
+                .file(&path)
+                .load()
+                .expect("load");
+            let ttl = super::super::SessionTtlEnv::from_lookup_or(lookup(&store), 3600, 7200);
+            assert_eq!(ttl.access_secs, 1200);
+            assert_eq!(ttl.refresh_secs, 86_400);
+        }
+
+        #[test]
+        fn an_empty_file_keeps_the_callers_defaults() {
+            let dir = std::env::temp_dir().join("kirino-session-dogfood-empty");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            let path = dir.join("svc.toml");
+            std::fs::write(&path, "[session]\n").expect("write");
+            let store = ConfigStore::builder()
+                .schema(schema())
+                .file(&path)
+                .load()
+                .expect("load");
+            let ttl = super::super::SessionTtlEnv::from_lookup_or(lookup(&store), 3600, 7200);
+            assert_eq!(ttl.access_secs, 3600);
+            assert_eq!(ttl.refresh_secs, 7200);
+        }
+    }
+}

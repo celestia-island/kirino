@@ -579,3 +579,50 @@ fn a_non_utf8_config_path_variable_is_an_error() {
         }
     }
 }
+
+#[test]
+fn an_empty_section_is_a_no_op_not_a_typo() {
+    // A section header with nothing under it configures nothing, so refusing it
+    // would be a false positive (a deployment leaves one behind while moving
+    // values out). The typo this guard exists for still has a leaf to catch —
+    // pinned by `a_misnamed_section_with_a_value_is_still_refused` below.
+    let dir = scratch("empty-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7012\"\n\n[providers.github]\n",
+    )
+    .expect("write");
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_EMPTYSECTION_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("an empty section must not refuse the load");
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7012"
+    );
+}
+
+#[test]
+fn a_misnamed_section_with_a_value_is_still_refused() {
+    // The other half of the pair above: allowing empty tables must not weaken
+    // the guard, because a misspelt section carrying a value is an undeclared
+    // LEAF. MUT:unknown-key-ignored.
+    let dir = scratch("misnamed-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7013\"\n\n[providrs.github]\napp_id = \"x\"\n",
+    )
+    .expect("write");
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_MISNAMED_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("a misspelt section with a value must refuse");
+    assert!(
+        format!("{error}").contains("providrs.github.app_id"),
+        "{error}"
+    );
+}
