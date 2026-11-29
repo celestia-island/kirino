@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 pub mod auth;
+#[cfg(feature = "config")]
+pub mod config;
 pub mod database;
 pub mod error;
 pub mod invitation;

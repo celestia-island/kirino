@@ -579,3 +579,98 @@ fn a_non_utf8_config_path_variable_is_an_error() {
         }
     }
 }
+
+#[test]
+fn an_empty_section_is_a_no_op_not_a_typo() {
+    // A section header with nothing under it configures nothing, so refusing it would be a false
+    // positive (a deployment leaves one behind while moving values out). The typo this guard exists
+    // for still has a leaf to catch — pinned by `a_misnamed_section_with_a_value_is_still_refused`.
+    // MUT:empty-section-any-name reds the pair's other half.
+    let dir = scratch("empty-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7012\"\n\n[providers.github]\n",
+    )
+    .expect("write");
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_EMPTYSECTION_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("an empty section must not refuse the load");
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7012"
+    );
+}
+
+#[test]
+fn a_misnamed_empty_section_header_is_still_refused() {
+    // The other half of "empty sections are no-ops": a section is only a no-op
+    // when it is a REAL section (a prefix of a declared key). A misspelt SCALAR
+    // written as a header — `[auth.relay.cliennt_id]` with nothing beneath —
+    // names nothing and prefixes nothing, so accepting it would silently drop
+    // the setting. MUT:empty-section-any-name.
+    let dir = scratch("misnamed-empty-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7014\"\n\n[providers.github.app_secret]\n",
+    )
+    .expect("write");
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_EMPTYMIS_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("a misspelt scalar-as-section must refuse");
+    assert!(
+        format!("{error}").contains("providers.github.app_secret"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_misnamed_section_with_a_value_is_still_refused() {
+    // The other half of the pair above: allowing empty tables must not weaken
+    // the guard, because a misspelt section carrying a value is an undeclared
+    // LEAF. MUT:unknown-key-ignored.
+    let dir = scratch("misnamed-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7013\"\n\n[providrs.github]\napp_id = \"x\"\n",
+    )
+    .expect("write");
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_MISNAMED_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("a misspelt section with a value must refuse");
+    assert!(
+        format!("{error}").contains("providrs.github.app_id"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_path_cannot_be_both_a_leaf_and_a_section() {
+    // Review R2 S2: with `a.b` and `a.b.c` both declared, an empty `[a.b]`
+    // table was accepted as a "real section" and the leaf `a.b` silently fell
+    // back. TOML cannot express that shape at all, so the declaration is what
+    // has to be refused. MUT:no-prefix-overlap-guard.
+    let overlapping = Schema::new(vec![KeySpec::plain("a.b"), KeySpec::plain("a.b.c")]);
+    match overlapping.validate() {
+        Err(ConfigError::Schema { reason }) => {
+            assert!(reason.contains("prefix"), "{reason}");
+        }
+        other => panic!("expected a schema refusal, got {other:?}"),
+    }
+
+    // The reverse order must be refused too.
+    let reversed = Schema::new(vec![KeySpec::plain("a.b.c"), KeySpec::plain("a.b")]);
+    assert!(reversed.validate().is_err());
+
+    // A genuine section plus leaf stays legal.
+    let legal = Schema::new(vec![KeySpec::plain("a.b"), KeySpec::plain("a.c")]);
+    assert!(legal.validate().is_ok());
+}

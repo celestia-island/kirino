@@ -55,6 +55,8 @@ pub mod server_session;
 pub mod store;
 mod token;
 
+#[cfg(feature = "config")]
+pub use config::file as config_file;
 pub use config::{SessionConfig, SessionTtlEnv};
 pub use error::{SessionError, SessionResult};
 pub use manager::TokenManager;

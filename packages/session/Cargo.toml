@@ -38,6 +38,9 @@ hex = "^0.4"
 # party core, which lives in the root crate. Session is a layer above
 # kirino, never the reverse (the root does not depend on this crate).
 kirino = { path = "../..", version = "0.9", features = ["auth-oauth"], optional = true }
+# Session lifetimes read from one explicit configuration file. Optional so a
+# host that configures the session from the environment keeps its tree.
+kirino-config = { path = "../config", version = "0.9", optional = true }
 rand = { version = "^0.10", optional = true }
 url = { version = "^2", optional = true }
 # Raw-SQL data access goes through the family data layer (lacrymira);
@@ -64,6 +67,9 @@ actix = ["dep:actix-web", "dep:actix-rt", "dep:futures-util"]
 # vs. the crate's old 1.75 floor); the crate floor is now 1.94, so that
 # reason no longer applies — flipping the default is a separate decision.
 mldsa = ["dep:ml-dsa"]
+
+# Session lifetimes from the configuration file (kirino-config).
+config = ["dep:kirino-config"]
 
 [dev-dependencies]
 anyhow = "^1"
