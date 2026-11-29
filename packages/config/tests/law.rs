@@ -582,10 +582,10 @@ fn a_non_utf8_config_path_variable_is_an_error() {
 
 #[test]
 fn an_empty_section_is_a_no_op_not_a_typo() {
-    // A section header with nothing under it configures nothing, so refusing it
-    // would be a false positive (a deployment leaves one behind while moving
-    // values out). The typo this guard exists for still has a leaf to catch —
-    // pinned by `a_misnamed_section_with_a_value_is_still_refused` below.
+    // A section header with nothing under it configures nothing, so refusing it would be a false
+    // positive (a deployment leaves one behind while moving values out). The typo this guard exists
+    // for still has a leaf to catch — pinned by `a_misnamed_section_with_a_value_is_still_refused`.
+    // MUT:empty-section-any-name reds the pair's other half.
     let dir = scratch("empty-section");
     let path = dir.join("svc.toml");
     std::fs::write(
