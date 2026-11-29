@@ -1,6 +1,6 @@
 //! DB-backed JWT revocation store (audit kirino-R1-SESS-4).
 //!
-//! The process-local [`MemoryRevocationBackend`] gives single-replica
+//! The process-local [`MemoryRevocationBackend`](crate::auth::credential::basic::MemoryRevocationBackend) gives single-replica
 //! semantics: a revocation issued on one replica is invisible to the
 //! others, so a "logged out everywhere" flow leaves tokens live on every
 //! replica but the one that handled the logout. This store shares the

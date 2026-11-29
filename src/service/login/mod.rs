@@ -2,9 +2,9 @@ pub mod policy;
 
 use anyhow::Result;
 use chrono::Utc;
-// `HashSet` is only used inside the `AuthService` impl below, which exists
-// only with password login and JWT minting both enabled — the bare/rbac-only
-// shapes compile without it, and the crate denies warnings.
+// `HashSet` has its only users inside the `AuthService` impl below, which is
+// itself gated on password login + JWT minting; with either off this import
+// would be unused, and the crate denies warnings.
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use std::collections::HashSet;
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -30,6 +30,10 @@ use crate::auth::passport::static_password::{hash_password, verify_password};
 use crate::rbac::dynamic::arbiter::AuthorizationArbiter;
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::rbac::traits::AssignmentStore;
+// `Permission` is an rbac-core trait, but its only users here are the
+// `P: Permission` bounds inside the auth-gated `AuthService` impl, so the
+// import shares that impl's gate to stay used (and compiled) together with
+// them.
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::rbac::traits::Permission;
 use crate::{
