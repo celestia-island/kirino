@@ -11,7 +11,7 @@
 //! | `age:v1:` values decrypt; wrong identity fails without leaking | `sealed_values_decrypt_and_a_wrong_identity_fails_closed` |
 //! | a whole-file `.toml.age` works the same way | `a_whole_encrypted_file_loads` |
 //! | hot reload swaps the snapshot; a broken edit keeps the old one | `reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot` |
-//! | build-time env never feeds a runtime key | `a_build_time_prefix_is_refused_at_schema_time` |
+//! | build-time env never feeds a runtime key (MUT:build-prefix-allowed) | `a_build_time_prefix_is_refused_at_schema_time` |
 //! | the consolidation budget is observable | `env_backed_keys_is_the_consolidation_budget` |
 
 use std::sync::Arc;
@@ -266,6 +266,8 @@ fn reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot() {
 
     // A broken edit fails AND keeps the previous values serving: the failure
     // mode is "old config", never "half-applied" or "empty".
+    // MUT:reload-keep (replacing the snapshot instead of keeping it reds the
+    // assertion below).
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&path, "[server]\nlisten = ").expect("break");
     assert!(store.reload().is_err());
@@ -334,7 +336,9 @@ fn a_build_time_prefix_is_refused_at_schema_time() {
 fn env_backed_keys_is_the_consolidation_budget() {
     // A consolidated service shows exactly its boot roots here; that list is
     // what the migration receipts record and what a regression is measured
-    // against.
+    // against. comment-gate-ok: this pins a reporting contract (what
+    // env_backed_keys returns), not a guard a mutation could remove — the
+    // assertion below IS the behaviour.
     let dir = scratch("budget");
     let path = dir.join("svc.toml");
     std::fs::write(&path, "[server]\nname = \"svc\"\n").expect("write");
