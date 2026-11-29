@@ -1,6 +1,6 @@
 # kirino Threat Model
 
-This document describes the security architecture of **kirino** (v0.5.0), a
+This document describes the security architecture of **kirino**, a
 zero-trust authentication and RBAC framework. It is intended for security
 reviewers, integrators, and downstream maintainers. It is **not** a complete
 formal audit — see [§ External Audit](#5-external-audit).
