@@ -507,3 +507,75 @@ fn the_watcher_reports_a_thread_it_could_not_start() {
     let watcher = store.watch(kirino_config::WatchOptions::default());
     assert!(watcher.is_ok(), "a healthy host starts the watcher");
 }
+
+#[test]
+fn indentation_does_not_flip_a_value_s_meaning() {
+    // Review R2 S3: the envelope check trimmed whitespace but the escape check
+    // did not, so an indented value could reach one and not the other. Both
+    // now see the same trimmed string. MUT:whitespace-asymmetry.
+    let dir = scratch("whitespace");
+    let id = age::x25519::Identity::generate();
+    let key_path = write_identity(&dir, &id);
+    let sealed = kirino_config::seal("trimmed-secret", &id).expect("seal");
+    let path = dir.join("svc.toml");
+    // Both values carry leading spaces; both must still be understood.
+    std::fs::write(
+        &path,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:7011\"\n\n[providers.github]\napp_id = \"   {sealed}\"\napp_secret = \"   {}literal-text\"\n",
+            kirino_config::ENVELOPE_LITERAL_PREFIX
+        ),
+    )
+    .expect("write");
+
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_WS_LISTEN"))
+        .file(&path)
+        .identity_path(&key_path)
+        .load()
+        .expect("load");
+    // The indented ciphertext still decrypts.
+    assert_eq!(
+        store
+            .require_plain("providers.github.app_id")
+            .expect("app_id"),
+        "trimmed-secret"
+    );
+    // …and the indented escape still escapes.
+    assert_eq!(
+        store
+            .require_secret("providers.github.app_secret")
+            .expect("secret")
+            .expose(),
+        "literal-text"
+    );
+}
+
+#[test]
+fn a_non_utf8_config_path_variable_is_an_error() {
+    // Review R2 S3: the file-path leg still used env::var(..).ok(), so a
+    // non-UTF-8 path read as "no file given" and the service silently loaded
+    // from the environment alone. MUT:path-env-notutf8-as-unset.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let name = "KIRINO_LAW_NONUTF8_PATH";
+        // SAFETY: test process, unique variable name.
+        unsafe {
+            std::env::set_var(name, std::ffi::OsString::from_vec(vec![0x2f, 0xff, 0x2f]));
+        }
+        match ConfigStore::builder()
+            .schema(Schema::new(vec![
+                KeySpec::plain("server.name").default_value("svc")
+            ]))
+            .file_from_env(name)
+            .load()
+        {
+            Err(ConfigError::EnvNotUtf8 { name: reported }) => assert_eq!(reported, name),
+            other => panic!("expected EnvNotUtf8, got {other:?}"),
+        }
+        unsafe {
+            std::env::remove_var(name);
+        }
+    }
+}

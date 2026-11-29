@@ -121,8 +121,10 @@ impl ConfigStoreBuilder {
 
         let file = match (self.file.clone(), self.file_env) {
             (Some(path), _) => Some(path),
-            (None, Some(name)) => std::env::var(name)
-                .ok()
+            // The path variable gets the same treatment as every other
+            // environment read: "present but not UTF-8" is an error, not a
+            // silent fall-through to "no file".
+            (None, Some(name)) => read_env(name)?
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty()),
             (None, None) => None,
@@ -284,6 +286,10 @@ fn resolve_raw(
     identity: Option<&age::x25519::Identity>,
     kind: Kind,
 ) -> Result<Loaded, ConfigError> {
+    // Trim once, up front, so both the escape check and the envelope check see
+    // the same string: indented values must not mean different things to the
+    // two of them.
+    let raw = raw.trim();
     let value = if let Some(literal) = raw.strip_prefix(envelope::LITERAL_PREFIX) {
         // The documented escape: a value that genuinely begins with the
         // envelope prefix is written `plain:age:v1:…` and taken literally.

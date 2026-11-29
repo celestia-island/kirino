@@ -47,6 +47,11 @@
 //! app_secret = "age:v1:YWdlLWVuY3J5cHRpb24..."  # age ciphertext, base64
 //! ```
 //!
+//! A value that genuinely begins with `age:v1:` is written `plain:age:v1:…`
+//! and taken literally (see [`ENVELOPE_LITERAL_PREFIX`]); values are trimmed
+//! of surrounding whitespace before either check, so indentation cannot flip
+//! the meaning.
+//!
 //! A whole file may also be encrypted (`<service>.toml.age`, age binary
 //! format, recognised by the extension). Both shapes are supported; a
 //! deployment picks one and does not mix.
