@@ -308,12 +308,33 @@ fn resolve_raw(
 /// Walk the table and collect any leaf whose dotted path is not declared.
 fn collect_unknown(table: &toml::Value, prefix: &str, schema: &Schema, unknown: &mut Vec<String>) {
     if let Some(map) = table.as_table() {
-        // An EMPTY table is a no-op section, not a typo: `[session]` with no
-        // values beneath it configures nothing, and a deployment may leave one
-        // behind while moving values out. Flagging it would be a false
-        // positive; the typo this guard exists for (`[sesion] ttl = 1`) still
-        // produces an undeclared LEAF and is caught below.
+        // An empty table is only legitimate when it is a real SECTION — a
+        // prefix of some declared key (`[session]`, `[auth.relay]`). A
+        // deployment leaves one behind while moving values out, so refusing
+        // those is a false positive.
+        //
+        // It is NOT legitimate when the header prefixes no declared key:
+        // `[auth.relay.cliennt_id]` with no value beneath is a misspelt SCALAR
+        // written as a section, and accepting it would silently drop the
+        // setting. Requiring "prefix of a declared key" keeps the false
+        // positive fixed without opening that hole.
         if map.is_empty() {
+            if prefix.is_empty() {
+                return;
+            }
+            // A declared path written as an empty table is a type mismatch, not
+            // a section: every declared key is a leaf, so `[a.b.c]` with c
+            // declared means "the value for c was meant to go here" and the
+            // load must refuse rather than silently leave c absent.
+            let section_prefix = format!("{prefix}.");
+            if schema
+                .keys()
+                .iter()
+                .any(|spec| spec.path().starts_with(&section_prefix))
+            {
+                return;
+            }
+            unknown.push(prefix.to_string());
             return;
         }
         for (key, value) in map {

@@ -605,6 +605,31 @@ fn an_empty_section_is_a_no_op_not_a_typo() {
 }
 
 #[test]
+fn a_misnamed_empty_section_header_is_still_refused() {
+    // The other half of "empty sections are no-ops": a section is only a no-op
+    // when it is a REAL section (a prefix of a declared key). A misspelt SCALAR
+    // written as a header — `[auth.relay.cliennt_id]` with nothing beneath —
+    // names nothing and prefixes nothing, so accepting it would silently drop
+    // the setting. MUT:empty-section-any-name.
+    let dir = scratch("misnamed-empty-section");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7014\"\n\n[providers.github.app_secret]\n",
+    )
+    .expect("write");
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_EMPTYMIS_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("a misspelt scalar-as-section must refuse");
+    assert!(
+        format!("{error}").contains("providers.github.app_secret"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_misnamed_section_with_a_value_is_still_refused() {
     // The other half of the pair above: allowing empty tables must not weaken
     // the guard, because a misspelt section carrying a value is an undeclared
