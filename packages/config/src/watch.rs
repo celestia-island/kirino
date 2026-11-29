@@ -40,7 +40,10 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub(crate) fn spawn(store: Arc<ConfigStore>, options: WatchOptions) -> Self {
+    pub(crate) fn spawn(
+        store: Arc<ConfigStore>,
+        options: WatchOptions,
+    ) -> Result<Self, crate::ConfigError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
@@ -72,8 +75,11 @@ impl Watcher {
                     }
                 }
             })
-            .ok();
-        Self { stop, handle }
+            .map_err(|source| crate::ConfigError::WatcherSpawn { source })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
     }
 
     /// Stop the poller now (also happens on drop).

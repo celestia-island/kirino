@@ -113,7 +113,16 @@ impl SecretIdentity {
             }
         }
         if let Some(name) = env_name {
-            if let Ok(text) = std::env::var(name) {
+            // `var_os` distinguishes "absent" from "present but not UTF-8"; the
+            // latter is an error, because silently continuing without an
+            // identity turns into a confusing MissingIdentity much later.
+            let text = match std::env::var_os(name) {
+                None => None,
+                Some(raw) => Some(raw.into_string().map_err(|_| ConfigError::EnvNotUtf8 {
+                    name: name.to_string(),
+                })?),
+            };
+            if let Some(text) = text {
                 if !text.trim().is_empty() {
                     let identity = Self::from_text(&text, IdentitySource::Env(name))?;
                     tracing::info!(

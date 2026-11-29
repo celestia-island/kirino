@@ -289,10 +289,12 @@ fn the_watcher_picks_up_a_change_without_the_service_calling_reload() {
             .load()
             .expect("load"),
     );
-    let watcher = store.watch(kirino_config::WatchOptions {
-        interval: std::time::Duration::from_millis(20),
-        max_failures: 3,
-    });
+    let watcher = store
+        .watch(kirino_config::WatchOptions {
+            interval: std::time::Duration::from_millis(20),
+            max_failures: 3,
+        })
+        .expect("watcher thread");
 
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7205\"\n").expect("rewrite");
@@ -355,7 +357,7 @@ fn env_backed_keys_is_the_consolidation_budget() {
     assert_eq!(listen.2, Source::Env);
 
     unsafe {
-        std::env::remove_var("KIRINO_LAW_PRECEDENCE_LISTEN");
+        std::env::remove_var("KIRINO_LAW_BUDGET_LISTEN");
     }
 }
 
@@ -387,4 +389,121 @@ fn a_secret_cannot_be_read_through_the_plain_accessor() {
     );
     // …and the reverse: a plain key is not readable as a secret.
     assert!(store.secret("server.listen").is_none());
+}
+
+#[test]
+fn a_kind_mismatch_names_the_declared_kind() {
+    // Review R1 S3: require_plain on a Secret-declared key used to answer
+    // "not declared by the schema", which is false and sends the reader
+    // looking in the wrong place. MUT:wrong-kind-as-not-declared.
+    let dir = scratch("kind-mismatch");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7008\"\n\n[providers.github]\napp_secret = \"s\"\n",
+    )
+    .expect("write");
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_KIND_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("load");
+
+    match store.require_plain("providers.github.app_secret") {
+        Err(ConfigError::WrongKind {
+            declared,
+            requested,
+            ..
+        }) => {
+            assert_eq!(declared, kirino_config::Kind::Secret);
+            assert_eq!(requested, kirino_config::Kind::Plain);
+        }
+        other => panic!("expected WrongKind, got {other:?}"),
+    }
+    match store.require_secret("server.listen") {
+        Err(ConfigError::WrongKind { declared, .. }) => {
+            assert_eq!(declared, kirino_config::Kind::Plain);
+        }
+        other => panic!("expected WrongKind, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_non_utf8_environment_value_is_an_error_not_unset() {
+    // Review R1 S2: `env::var` conflates absent with not-UTF-8, so a broken
+    // boot root silently fell through to the default. MUT:env-notutf8-as-unset.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = scratch("non-utf8");
+        let path = dir.join("svc.toml");
+        // The key is NOT in the file, so only the environment can supply it.
+        std::fs::write(&path, "[server]\nname = \"svc\"\n").expect("write");
+        let name = "KIRINO_LAW_NONUTF8_LISTEN";
+        // SAFETY: test process, unique variable name.
+        unsafe {
+            std::env::set_var(
+                name,
+                std::ffi::OsString::from_vec(vec![0x31, 0x32, 0x37, 0xff]),
+            );
+        }
+        match ConfigStore::builder()
+            .schema(schema_with_env(name))
+            .file(&path)
+            .load()
+        {
+            Err(ConfigError::EnvNotUtf8 { name: reported }) => assert_eq!(reported, name),
+            other => panic!("expected EnvNotUtf8, got {other:?}"),
+        }
+        unsafe {
+            std::env::remove_var(name);
+        }
+    }
+}
+
+#[test]
+fn a_literal_value_may_start_with_the_envelope_prefix() {
+    // Review R1 S3: without an escape, a credential whose text happens to begin
+    // with `age:v1:` could not be expressed at all. MUT:no-literal-escape.
+    let dir = scratch("literal-escape");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:7009\"\n\n[providers.github]\napp_secret = \"{}age:v1:not-really\"\n",
+            kirino_config::ENVELOPE_LITERAL_PREFIX
+        ),
+    )
+    .expect("write");
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_LITERAL_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("load");
+    assert_eq!(
+        store
+            .require_secret("providers.github.app_secret")
+            .expect("secret")
+            .expose(),
+        "age:v1:not-really"
+    );
+}
+
+#[test]
+fn the_watcher_reports_a_thread_it_could_not_start() {
+    // The signature is the guarantee: `watch` returns a Result, so a caller
+    // cannot end up with a silent no-op watcher believing it has hot reload.
+    // (A spawn failure is not reproducible on demand, so this pins the shape.)
+    let dir = scratch("watch-result");
+    let path = dir.join("svc.toml");
+    std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7010\"\n").expect("write");
+    let store = Arc::new(
+        ConfigStore::builder()
+            .schema(schema_with_env("KIRINO_LAW_WATCHRESULT_LISTEN"))
+            .file(&path)
+            .load()
+            .expect("load"),
+    );
+    let watcher = store.watch(kirino_config::WatchOptions::default());
+    assert!(watcher.is_ok(), "a healthy host starts the watcher");
 }

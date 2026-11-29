@@ -209,9 +209,11 @@ impl Snapshot {
                     continue;
                 }
             }
-            // 2. the declared environment variable
+            // 2. the declared environment variable. A variable that is
+            // present but not UTF-8 is an ERROR, not "unset": falling through
+            // to a default would hide a broken deployment input.
             if let Some(name) = spec.env_name() {
-                if let Ok(raw) = std::env::var(name) {
+                if let Some(raw) = read_env(name)? {
                     if !raw.trim().is_empty() {
                         let value =
                             resolve_raw(spec.path(), &raw, identity_ref.as_deref(), spec.kind())?;
@@ -241,6 +243,21 @@ impl Snapshot {
     }
 }
 
+/// Read an environment variable, distinguishing "absent" from "present but
+/// not UTF-8". The latter is an error: treating it as absent would let a
+/// broken deployment input fall through to a declared default.
+fn read_env(name: &str) -> Result<Option<String>, ConfigError> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(raw) => raw
+            .into_string()
+            .map(Some)
+            .map_err(|_| ConfigError::EnvNotUtf8 {
+                name: name.to_string(),
+            }),
+    }
+}
+
 fn read_table(path: &Path, identity: Option<&SecretIdentity>) -> Result<toml::Value, ConfigError> {
     let encrypted_file = path
         .extension()
@@ -267,7 +284,11 @@ fn resolve_raw(
     identity: Option<&age::x25519::Identity>,
     kind: Kind,
 ) -> Result<Loaded, ConfigError> {
-    let value = if envelope::is_sealed(raw) {
+    let value = if let Some(literal) = raw.strip_prefix(envelope::LITERAL_PREFIX) {
+        // The documented escape: a value that genuinely begins with the
+        // envelope prefix is written `plain:age:v1:…` and taken literally.
+        literal.to_string()
+    } else if envelope::is_sealed(raw) {
         envelope::open(key, raw, identity)?
     } else {
         raw.to_string()
@@ -393,23 +414,50 @@ impl ConfigStore {
         self.identity.as_ref().map(SecretIdentity::source)
     }
 
+    /// The current snapshot.
+    ///
+    /// A poisoned lock means some thread panicked while holding it — but the
+    /// snapshot is only ever replaced wholesale, never mutated in place, so
+    /// the value behind the poison is still a consistent configuration.
+    /// Recovering it (and saying so loudly) is the fail-closed behaviour:
+    /// returning `None` from every read would report "key absent" for a key
+    /// that is present, and leave the service running on silence.
+    fn snapshot(&self) -> Arc<Snapshot> {
+        match self.snapshot.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => {
+                tracing::error!(
+                    "configuration snapshot lock was poisoned; serving the last consistent snapshot"
+                );
+                Arc::clone(&poisoned.into_inner())
+            }
+        }
+    }
+
     /// A non-secret value.
     #[must_use]
     pub fn plain(&self, path: &str) -> Option<String> {
-        self.snapshot.read().ok().and_then(|guard| {
-            guard
-                .values
-                .get(path)
-                .and_then(Loaded::as_plain)
-                .map(str::to_string)
-        })
+        let snapshot = self.snapshot();
+        snapshot
+            .values
+            .get(path)
+            .and_then(Loaded::as_plain)
+            .map(str::to_string)
     }
 
     /// A non-secret value, or an error naming the key.
     pub fn require_plain(&self, path: &str) -> Result<String, ConfigError> {
-        if self.schema.get(path).is_none() {
-            return Err(ConfigError::NotDeclared {
+        let spec = self
+            .schema
+            .get(path)
+            .ok_or_else(|| ConfigError::NotDeclared {
                 key: path.to_string(),
+            })?;
+        if spec.kind() != Kind::Plain {
+            return Err(ConfigError::WrongKind {
+                key: path.to_string(),
+                declared: spec.kind(),
+                requested: Kind::Plain,
             });
         }
         self.plain(path).ok_or_else(|| ConfigError::NotDeclared {
@@ -420,17 +468,27 @@ impl ConfigStore {
     /// A secret value (redacted `Debug`, zeroized on drop).
     #[must_use]
     pub fn secret(&self, path: &str) -> Option<SecretValue> {
-        self.snapshot
-            .read()
-            .ok()
-            .and_then(|guard| guard.values.get(path).and_then(Loaded::as_secret).cloned())
+        let snapshot = self.snapshot();
+        snapshot
+            .values
+            .get(path)
+            .and_then(Loaded::as_secret)
+            .cloned()
     }
 
     /// A secret value, or an error naming the key.
     pub fn require_secret(&self, path: &str) -> Result<SecretValue, ConfigError> {
-        if self.schema.get(path).is_none() {
-            return Err(ConfigError::NotDeclared {
+        let spec = self
+            .schema
+            .get(path)
+            .ok_or_else(|| ConfigError::NotDeclared {
                 key: path.to_string(),
+            })?;
+        if spec.kind() != Kind::Secret {
+            return Err(ConfigError::WrongKind {
+                key: path.to_string(),
+                declared: spec.kind(),
+                requested: Kind::Secret,
             });
         }
         self.secret(path).ok_or_else(|| ConfigError::NotDeclared {
@@ -441,19 +499,14 @@ impl ConfigStore {
     /// Where one key's value came from.
     #[must_use]
     pub fn source(&self, path: &str) -> Option<Source> {
-        self.snapshot
-            .read()
-            .ok()
-            .and_then(|guard| guard.sources.get(path).copied())
+        self.snapshot().sources.get(path).copied()
     }
 
     /// The provenance table a `/api/health` endpoint can publish: key, kind,
     /// source — never a value.
     #[must_use]
     pub fn provenance(&self) -> Vec<(&'static str, Kind, Source)> {
-        let Ok(guard) = self.snapshot.read() else {
-            return Vec::new();
-        };
+        let guard = self.snapshot();
         self.schema
             .keys()
             .iter()
@@ -507,8 +560,12 @@ impl ConfigStore {
             let previous = std::mem::replace(&mut *guard, Arc::new(fresh));
             count_changes(&previous, &guard)
         };
-        if let Ok(mut seen) = self.last_seen.write() {
-            *seen = stamp;
+        match self.last_seen.write() {
+            Ok(mut seen) => *seen = stamp,
+            Err(_) => tracing::warn!(
+                "configuration change stamp lock was poisoned; every reload will rebuild the \
+                 snapshot until the process restarts"
+            ),
         }
         tracing::info!(changed, file = %path.display(), "configuration reloaded");
         Ok(ReloadOutcome::Replaced { changed })
@@ -520,8 +577,12 @@ impl ConfigStore {
     /// services therefore get hot reload by holding the guard; they never
     /// write a filesystem watcher themselves (the ruling puts reloading on
     /// this crate).
-    #[must_use]
-    pub fn watch(self: &Arc<Self>, options: WatchOptions) -> Watcher {
+    /// # Errors
+    ///
+    /// [`ConfigError::WatcherSpawn`] when the thread could not be created — a
+    /// silent no-op watcher would leave the service believing it had hot
+    /// reload.
+    pub fn watch(self: &Arc<Self>, options: WatchOptions) -> Result<Watcher, ConfigError> {
         Watcher::spawn(Arc::clone(self), options)
     }
 }

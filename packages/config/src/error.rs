@@ -121,6 +121,34 @@ pub enum ConfigError {
         /// The key.
         key: String,
     },
+    /// The key exists but was declared with the other kind, so the accessor
+    /// the caller used is the wrong one. Distinct from [`Self::NotDeclared`]
+    /// because "declared as a secret" is a very different fix from "declared
+    /// at all".
+    #[error("configuration key {key:?} is declared as a {declared:?} value, not {requested:?}")]
+    WrongKind {
+        /// The key.
+        key: String,
+        /// How the schema declared it.
+        declared: crate::schema::Kind,
+        /// What the caller asked for.
+        requested: crate::schema::Kind,
+    },
+    /// An environment variable exists but its value is not valid UTF-8. Treated
+    /// as an error rather than as "unset": silently falling through to a
+    /// default would hide a broken deployment input.
+    #[error("environment variable {name:?} is not valid UTF-8")]
+    EnvNotUtf8 {
+        /// The variable.
+        name: String,
+    },
+    /// The background reload thread could not be started.
+    #[error("could not start the configuration watcher thread: {source}")]
+    WatcherSpawn {
+        /// The thread creation failure.
+        #[source]
+        source: std::io::Error,
+    },
     /// A reload failed; the PREVIOUS snapshot is kept and keeps serving, so a
     /// bad edit degrades to "the old values", never to a half-applied mix.
     #[error("reload failed, previous configuration kept: {source}")]

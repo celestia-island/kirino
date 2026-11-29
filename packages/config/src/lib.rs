@@ -88,7 +88,9 @@ mod secret;
 mod store;
 mod watch;
 
-pub use envelope::{identity_to_secret, open, seal, ENVELOPE_PREFIX};
+pub use envelope::{
+    identity_to_secret, open, seal, ENVELOPE_PREFIX, LITERAL_PREFIX as ENVELOPE_LITERAL_PREFIX,
+};
 pub use error::{ConfigError, ReloadOutcome, Source};
 pub use identity::{IdentitySource, SecretIdentity};
 pub use schema::{KeySpec, Kind, Schema, BUILD_ENV_PREFIXES, RUNTIME_ENV_PREFIXES};

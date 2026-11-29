@@ -20,6 +20,15 @@ use crate::error::ConfigError;
 /// The prefix that marks a value as an age ciphertext.
 pub const ENVELOPE_PREFIX: &str = "age:v1:";
 
+/// The escape for a value that genuinely begins with [`ENVELOPE_PREFIX`].
+///
+/// Config values are credential material often enough that "the value happens
+/// to start with `age:v1:`" cannot be a value we simply cannot express: writing
+/// `plain:age:v1:…` stores the literal remainder. Without this, the only way to
+/// carry such a value would be to encode it, which the service would then have
+/// to know about.
+pub const LITERAL_PREFIX: &str = "plain:";
+
 /// Whether a raw configuration value is encrypted.
 #[must_use]
 pub fn is_sealed(raw: &str) -> bool {
