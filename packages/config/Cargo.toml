@@ -1,0 +1,28 @@
+[package]
+name = "kirino-config"
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Declarative service configuration for the Celestia family: one explicit file, age-encrypted values, fail-closed unknown keys, hot reload."
+license-file = "../../LICENSE"
+repository = "https://github.com/celestia-island/kirino"
+documentation = "https://docs.rs/kirino-config"
+keywords = ["configuration", "age-encryption", "secrets", "kirino"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Age-format encryption (Rust reference implementation of the format). Pure
+# Rust with no C bindings, so the same crate tree builds on Linux, macOS and
+# Windows — the cross-platform requirement of the config ruling.
+age = "^0.12"
+# Secret wrappers: `Debug` never prints the value, and the buffer is zeroized
+# on drop.
+secrecy = "^0.10"
+zeroize = "^1"
+serde = { version = "^1", features = ["derive"] }
+toml = "^0.8"
+base64 = "^0.22"
+thiserror = "^2"
+tracing = "^0.1"

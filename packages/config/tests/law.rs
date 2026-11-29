@@ -1,0 +1,390 @@
+//! The ruling's acceptance criteria, run as tests.
+//!
+//! Each test corresponds to one line of the config ruling, so "the facility
+//! behaves as decided" is a re-runnable statement rather than a claim:
+//!
+//! | Criteria | Test |
+//! | --- | --- |
+//! | file > env > default | `precedence_is_file_then_env_then_default` |
+//! | unknown key fails closed (the typo guard, negative control) | `an_undeclared_key_refuses_to_load` |
+//! | required key that resolves to nothing fails | `a_missing_required_key_refuses_to_load` |
+//! | `age:v1:` values decrypt; wrong identity fails without leaking | `sealed_values_decrypt_and_a_wrong_identity_fails_closed` |
+//! | a whole-file `.toml.age` works the same way | `a_whole_encrypted_file_loads` |
+//! | hot reload swaps the snapshot; a broken edit keeps the old one | `reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot` |
+//! | build-time env never feeds a runtime key | `a_build_time_prefix_is_refused_at_schema_time` |
+//! | the consolidation budget is observable | `env_backed_keys_is_the_consolidation_budget` |
+
+use std::sync::Arc;
+
+use kirino_config::{
+    ConfigError, ConfigStore, IdentitySource, KeySpec, ReloadOutcome, Schema, SecretValue, Source,
+    ENVELOPE_PREFIX,
+};
+
+/// A scratch directory per test (the workspace forbids touching a shared
+/// `/tmp` name across tests, and cargo runs them in parallel).
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("kirino-config-law-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// A schema whose boot-root env name is UNIQUE per test: cargo runs the tests
+/// in parallel inside one process, so a shared variable name would let one
+/// test's `set_var` decide another test's outcome.
+fn schema_with_env(listen_env: &'static str) -> Schema {
+    Schema::new(vec![
+        KeySpec::plain("server.listen").env(listen_env).required(),
+        KeySpec::plain("server.name").default_value("unnamed"),
+        KeySpec::secret("providers.github.app_secret"),
+        KeySpec::plain("providers.github.app_id"),
+    ])
+}
+
+#[test]
+fn precedence_is_file_then_env_then_default() {
+    let dir = scratch("precedence");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        r#"
+[server]
+listen = "127.0.0.1:7001"
+"#,
+    )
+    .expect("write");
+
+    // A runtime env var carries a DIFFERENT value for the same key: the file
+    // must win, which is the ruling's `file > env` leg.
+    // SAFETY: test process, unique variable name, single writer in this test.
+    unsafe {
+        std::env::set_var("KIRINO_LAW_PRECEDENCE_LISTEN", "0.0.0.0:9999");
+    }
+
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_PRECEDENCE_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("load");
+
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7001"
+    );
+    assert_eq!(store.source("server.listen"), Some(Source::File));
+    // The default leg: declared but absent everywhere.
+    assert_eq!(store.plain("server.name").as_deref(), Some("unnamed"));
+    assert_eq!(store.source("server.name"), Some(Source::Default));
+
+    unsafe {
+        std::env::remove_var("KIRINO_LAW_PRECEDENCE_LISTEN");
+    }
+}
+
+#[test]
+fn an_undeclared_key_refuses_to_load() {
+    // The typo guard. MUT:unknown-key-ignored (dropping the check turns this
+    // into a successful load, and the service would then run on the default).
+    let dir = scratch("unknown");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        r#"
+[server]
+lisen = "127.0.0.1:7001"
+
+[providers.github]
+app_id = "id"
+app_secret = "s"
+"#,
+    )
+    .expect("write");
+
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_UNKNOWN_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("an unknown key must refuse the load");
+    match error {
+        ConfigError::UnknownKey { key, declared } => {
+            assert_eq!(key, "server.lisen");
+            assert!(declared.contains("server.listen"), "{declared}");
+        }
+        other => panic!("expected UnknownKey, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_required_key_refuses_to_load() {
+    let dir = scratch("missing");
+    let path = dir.join("svc.toml");
+    std::fs::write(&path, "[server]\nname = \"x\"\n").expect("write");
+
+    let error = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_MISSING_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("required key missing");
+    match error {
+        ConfigError::Missing { key, .. } => assert_eq!(key, "server.listen"),
+        other => panic!("expected Missing, got {other:?}"),
+    }
+}
+
+fn identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
+}
+
+fn write_identity(dir: &std::path::Path, id: &age::x25519::Identity) -> std::path::PathBuf {
+    let path = dir.join("age.key");
+    std::fs::write(&path, kirino_config::identity_to_secret(id).expose()).expect("write key");
+    path
+}
+
+#[test]
+fn sealed_values_decrypt_and_a_wrong_identity_fails_closed() {
+    let dir = scratch("sealed");
+    let id = identity();
+    let key_path = write_identity(&dir, &id);
+    let sealed = kirino_config::seal("sentinel-secret-7a1", &id).expect("seal");
+    assert!(sealed.starts_with(ENVELOPE_PREFIX));
+
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:7002"
+
+[providers.github]
+app_id = "id"
+app_secret = "{sealed}"
+"#
+        ),
+    )
+    .expect("write");
+
+    let mut with_secret_key = schema_with_env("KIRINO_LAW_SEALED_LISTEN");
+    with_secret_key = Schema::new(
+        with_secret_key
+            .keys()
+            .iter()
+            .map(|k| {
+                if k.path() == "providers.github.app_secret" {
+                    KeySpec::secret("providers.github.app_secret")
+                } else {
+                    k.clone()
+                }
+            })
+            .collect(),
+    );
+
+    let store = ConfigStore::builder()
+        .schema(with_secret_key.clone())
+        .file(&path)
+        .identity_path(&key_path)
+        .load()
+        .expect("load with the right identity");
+    let secret: SecretValue = store
+        .require_secret("providers.github.app_secret")
+        .expect("secret");
+    assert_eq!(secret.expose(), "sentinel-secret-7a1");
+    assert_eq!(format!("{secret:?}"), "SecretValue(<redacted>)");
+    assert_eq!(
+        store.identity_source(),
+        Some(&IdentitySource::Path(key_path.clone()))
+    );
+
+    // A different identity must fail, and the error must not carry the value.
+    let other_key = write_identity(&dir, &identity());
+    let error = ConfigStore::builder()
+        .schema(with_secret_key)
+        .file(&path)
+        .identity_path(&other_key)
+        .load()
+        .expect_err("wrong identity");
+    let printed = error.to_string();
+    assert!(!printed.contains("sentinel-secret-7a1"), "{printed}");
+    assert!(matches!(error, ConfigError::Decrypt { .. }), "{error:?}");
+}
+
+#[test]
+fn a_whole_encrypted_file_loads() {
+    let dir = scratch("whole-file");
+    let id = identity();
+    let key_path = write_identity(&dir, &id);
+
+    let plaintext = "[server]\nlisten = \"127.0.0.1:7003\"\n";
+    let recipient = id.to_public();
+    let sealed = age::encrypt(&recipient, plaintext.as_bytes()).expect("encrypt file");
+    let path = dir.join("svc.toml.age");
+    std::fs::write(&path, sealed).expect("write");
+
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_WHOLE_LISTEN"))
+        .file(&path)
+        .identity_path(&key_path)
+        .load()
+        .expect("load encrypted file");
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7003"
+    );
+}
+
+#[test]
+fn reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot() {
+    let dir = scratch("reload");
+    let path = dir.join("svc.toml");
+    std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7004\"\n").expect("write");
+
+    let store = Arc::new(
+        ConfigStore::builder()
+            .schema(schema_with_env("KIRINO_LAW_RELOAD_LISTEN"))
+            .file(&path)
+            .load()
+            .expect("load"),
+    );
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7004"
+    );
+
+    // A valid edit is picked up.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7104\"\n").expect("rewrite");
+    match store.reload().expect("reload") {
+        ReloadOutcome::Replaced { changed } => assert!(changed >= 1, "{changed}"),
+        ReloadOutcome::Unchanged => panic!("a changed file must rebuild the snapshot"),
+    }
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7104"
+    );
+
+    // A broken edit fails AND keeps the previous values serving: the failure
+    // mode is "old config", never "half-applied" or "empty".
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, "[server]\nlisten = ").expect("break");
+    assert!(store.reload().is_err());
+    assert_eq!(
+        store.require_plain("server.listen").expect("listen"),
+        "127.0.0.1:7104",
+        "the previous snapshot must keep serving after a failed reload"
+    );
+}
+
+#[test]
+fn the_watcher_picks_up_a_change_without_the_service_calling_reload() {
+    let dir = scratch("watch");
+    let path = dir.join("svc.toml");
+    std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7005\"\n").expect("write");
+
+    let store = Arc::new(
+        ConfigStore::builder()
+            .schema(schema_with_env("KIRINO_LAW_WATCH_LISTEN"))
+            .file(&path)
+            .load()
+            .expect("load"),
+    );
+    let watcher = store.watch(kirino_config::WatchOptions {
+        interval: std::time::Duration::from_millis(20),
+        max_failures: 3,
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(&path, "[server]\nlisten = \"127.0.0.1:7205\"\n").expect("rewrite");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if store.plain("server.listen").as_deref() == Some("127.0.0.1:7205") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher never picked the change up"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    watcher.stop();
+}
+
+#[test]
+fn a_build_time_prefix_is_refused_at_schema_time() {
+    // The ruling's prefix split: build metadata must never feed a runtime key.
+    // MUT:build-prefix-allowed (removing the check makes this load succeed).
+    let bad = Schema::new(vec![KeySpec::plain("server.listen").env("CI_RUNNER_LISTEN")]);
+    match bad.validate() {
+        Err(ConfigError::Schema { reason }) => {
+            assert!(reason.contains("build-time"), "{reason}");
+        }
+        other => panic!("expected a schema refusal, got {other:?}"),
+    }
+
+    // A boot root outside the family namespace stays legal.
+    let boot_root = Schema::new(vec![KeySpec::plain("db.dsn").env("DATABASE_URL")]);
+    assert!(boot_root.validate().is_ok());
+}
+
+#[test]
+fn env_backed_keys_is_the_consolidation_budget() {
+    // A consolidated service shows exactly its boot roots here; that list is
+    // what the migration receipts record and what a regression is measured
+    // against.
+    let dir = scratch("budget");
+    let path = dir.join("svc.toml");
+    std::fs::write(&path, "[server]\nname = \"svc\"\n").expect("write");
+    unsafe {
+        std::env::set_var("KIRINO_LAW_BUDGET_LISTEN", "127.0.0.1:7006");
+    }
+
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_BUDGET_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("load");
+    assert_eq!(store.env_backed_keys(), vec!["server.listen"]);
+
+    let provenance = store.provenance();
+    let listen = provenance
+        .iter()
+        .find(|(path, _, _)| *path == "server.listen")
+        .expect("listen in provenance");
+    assert_eq!(listen.2, Source::Env);
+
+    unsafe {
+        std::env::remove_var("KIRINO_LAW_PRECEDENCE_LISTEN");
+    }
+}
+
+#[test]
+fn a_secret_cannot_be_read_through_the_plain_accessor() {
+    // A caller that forgot the value was a credential gets `None`, not the
+    // secret — the accessor pair is the guard, so a `println!` of the plain
+    // read cannot leak a password.
+    let dir = scratch("accessor-pair");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7007\"\n\n[providers.github]\napp_secret = \"plain-secret\"\n",
+    )
+    .expect("write");
+
+    let store = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_PAIR_LISTEN"))
+        .file(&path)
+        .load()
+        .expect("load");
+    assert!(store.plain("providers.github.app_secret").is_none());
+    assert_eq!(
+        store
+            .require_secret("providers.github.app_secret")
+            .expect("secret")
+            .expose(),
+        "plain-secret"
+    );
+    // …and the reverse: a plain key is not readable as a secret.
+    assert!(store.secret("server.listen").is_none());
+}

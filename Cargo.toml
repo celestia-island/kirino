@@ -18,6 +18,7 @@ workspace = true
 members = [
     "packages/session",
     "packages/kirino-macro",
+    "packages/config",
 ]
 
 [workspace.package]
