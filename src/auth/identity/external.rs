@@ -168,6 +168,32 @@ pub struct LinkedAccount {
     pub last_login_at: Option<DateTime<Utc>>,
 }
 
+impl LinkedAccount {
+    /// Rebuild a stored link from its four persisted fields.
+    ///
+    /// Prefer this over a struct literal when turning a stored row back
+    /// into the type: constructors keep call sites stable while the struct
+    /// grows, so a field added later arrives through a `with_*` builder
+    /// instead of breaking every `LinkedAccount { … }` literal in a
+    /// dependent crate — the same failure class that hit `ProviderMetadata`
+    /// in ledger L970, where a field arrived on a patch release and every
+    /// external literal stopped compiling.
+    #[must_use]
+    pub fn restored(
+        identity: ExternalIdentity,
+        user_id: Uuid,
+        created_at: DateTime<Utc>,
+        last_login_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            identity,
+            user_id,
+            created_at,
+            last_login_at,
+        }
+    }
+}
+
 /// What [`ExternalIdentityStore::link`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkOutcome {
@@ -306,6 +332,24 @@ mod tests {
 
     fn identity(provider: &str, subject: &str) -> ExternalIdentity {
         ExternalIdentity::opaque(provider, subject)
+    }
+
+    #[test]
+    fn restored_matches_the_literal_field_for_field() {
+        let now = Utc::now();
+        let via_ctor =
+            LinkedAccount::restored(identity("github", "u1"), Uuid::nil(), now, Some(now));
+        let via_literal = LinkedAccount {
+            identity: identity("github", "u1"),
+            user_id: Uuid::nil(),
+            created_at: now,
+            last_login_at: Some(now),
+        };
+        assert_eq!(via_ctor, via_literal);
+        assert_eq!(
+            LinkedAccount::restored(identity("g", "u"), Uuid::nil(), now, None).last_login_at,
+            None
+        );
     }
 
     #[tokio::test]

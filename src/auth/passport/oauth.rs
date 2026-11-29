@@ -444,6 +444,30 @@ pub struct CallbackQuery {
     pub error_description: Option<String>,
 }
 
+impl CallbackQuery {
+    /// Assemble the callback from its four parsed query values.
+    ///
+    /// Prefer this over a struct literal: constructors keep call sites
+    /// stable while the struct grows, so a field added later arrives
+    /// through a `with_*` builder instead of breaking every
+    /// `CallbackQuery { … }` literal in a dependent crate (the failure
+    /// mode behind ledger L970).
+    #[must_use]
+    pub fn new(
+        code: Option<String>,
+        state: Option<String>,
+        error: Option<String>,
+        error_description: Option<String>,
+    ) -> Self {
+        Self {
+            code,
+            state,
+            error,
+            error_description,
+        }
+    }
+}
+
 /// Why a callback could not be turned into a login.
 #[derive(Debug, thiserror::Error)]
 pub enum CallbackProblem {
@@ -942,6 +966,23 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn callback_new_matches_the_literal_field_for_field() {
+        let via_ctor = CallbackQuery::new(
+            Some("code".to_owned()),
+            Some("state".to_owned()),
+            None,
+            Some("description".to_owned()),
+        );
+        let via_literal = CallbackQuery {
+            code: Some("code".to_owned()),
+            state: Some("state".to_owned()),
+            error: None,
+            error_description: Some("description".to_owned()),
+        };
+        assert_eq!(via_ctor, via_literal);
+    }
 
     fn meta() -> ProviderMetadata {
         ProviderMetadata::new(
