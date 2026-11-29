@@ -334,9 +334,7 @@ fn a_build_time_prefix_is_refused_at_schema_time() {
 
 #[test]
 fn env_backed_keys_is_the_consolidation_budget() {
-    // A consolidated service shows exactly its boot roots here; that list is what the
-    // migration receipts record and what a regression is measured against.
-    // comment-gate-ok: pins a reporting contract (env_backed_keys' output), not a guard a mutation could remove — the assertion below IS the behaviour.
+    // A consolidated service shows exactly its boot roots here; that list is what the migration receipts record. comment-gate-ok: pins a reporting contract (env_backed_keys' output), not a guard a mutation could remove — the assertion below IS the behaviour.
     let dir = scratch("budget");
     let path = dir.join("svc.toml");
     std::fs::write(&path, "[server]\nname = \"svc\"\n").expect("write");
