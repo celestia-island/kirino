@@ -2,24 +2,36 @@ pub mod policy;
 
 use anyhow::Result;
 use chrono::Utc;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+// `HashSet` is only used inside the `AuthService` impl below, which exists
+// only with password login and JWT minting both enabled — the bare/rbac-only
+// shapes compile without it, and the crate denies warnings.
+#[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
+use std::collections::HashSet;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use self::policy::PasswordLoginPolicy;
-#[cfg(feature = "auth-jwt")]
+// JwtManager is only held by the AuthService struct/impl below, which needs
+// password login and JWT minting together; `auth-jwt` alone leaves it unused
+// and the crate denies warnings.
+#[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::auth::credential::basic::JwtManager;
 use crate::auth::mode::AuthMethod;
-#[cfg(feature = "auth-password")]
+#[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::auth::passport::static_password::{hash_password, verify_password};
-#[cfg(feature = "rbac-dynamic")]
+// The arbiter is only held by the AuthService struct/impl below (same gate as
+// JwtManager) plus the dynamic feature itself.
+#[cfg(all(
+    feature = "rbac-dynamic",
+    feature = "auth-password",
+    feature = "auth-jwt"
+))]
 use crate::rbac::dynamic::arbiter::AuthorizationArbiter;
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::rbac::traits::AssignmentStore;
+#[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
+use crate::rbac::traits::Permission;
 use crate::{
     error::KirinoError,
     models::identity::Identity,
@@ -31,7 +43,6 @@ use crate::{
             registry::{SimpleRole, StaticPermissionRegistry, StaticRoleRegistry},
         },
         subject::StringSubject,
-        traits::Permission,
     },
 };
 
@@ -255,6 +266,9 @@ impl LoginRateLimiter {
     /// builder. `AuthService::with_password_login_policy` uses this to keep its
     /// login limiter in step with the service-level policy without dropping
     /// live lockout windows on the floor.
+    /// Only compiled with its sole callers (the `AuthService` impl below,
+    /// which itself needs password login and JWT minting together).
+    #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
     fn set_policy(&mut self, policy: PasswordLoginPolicy) {
         self.policy = policy;
     }

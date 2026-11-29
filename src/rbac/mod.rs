@@ -47,7 +47,10 @@ pub mod prelude {
     };
     #[cfg(feature = "rbac-dynamic")]
     pub use crate::rbac::store::persistence::PersistentTrustStore;
-    #[cfg(feature = "rbac-constraints")]
+    // Same gate as the `store::persistence` module itself: these names are
+    // re-exports of it, so re-exporting them under any other feature set
+    // leaves the path unresolved (rbac-constraints alone used to fail).
+    #[cfg(any(feature = "rbac-db-session", feature = "rbac-dynamic"))]
     pub use crate::rbac::store::persistence::{
         AssignmentRow, AuditRow, ConstraintRow, PersistentAssignmentStore, PersistentAuditStore,
         PersistentConstraintStore, PersistentRoleStore, PersistentStore, RoleRow,
