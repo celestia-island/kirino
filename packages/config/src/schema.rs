@@ -196,6 +196,23 @@ impl Schema {
                     reason: format!("key path {:?} is declared twice", key.path),
                 });
             }
+            // A path may not be both a leaf and a section: TOML cannot express
+            // `[a.b]` as a string and a table at once, so declaring `a.b` and
+            // `a.b.c` makes one of them unreachable whichever way the file is
+            // written. Refusing the schema beats letting the ambiguity surface
+            // as a confusing load error later.
+            if let Some(other) = self.keys.iter().find(|other| {
+                other.path != key.path
+                    && (other.path.starts_with(&format!("{}.", key.path))
+                        || key.path.starts_with(&format!("{}.", other.path)))
+            }) {
+                return Err(ConfigError::Schema {
+                    reason: format!(
+                        "{:?} and {:?} cannot both be declared: one is a prefix of the other, so the file cannot hold both a value and a section at that path",
+                        key.path, other.path
+                    ),
+                });
+            }
             if let Some(env) = key.env {
                 if BUILD_ENV_PREFIXES.iter().any(|p| env.starts_with(p)) {
                     return Err(ConfigError::Schema {

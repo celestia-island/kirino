@@ -651,3 +651,26 @@ fn a_misnamed_section_with_a_value_is_still_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn a_path_cannot_be_both_a_leaf_and_a_section() {
+    // Review R2 S2: with `a.b` and `a.b.c` both declared, an empty `[a.b]`
+    // table was accepted as a "real section" and the leaf `a.b` silently fell
+    // back. TOML cannot express that shape at all, so the declaration is what
+    // has to be refused. MUT:no-prefix-overlap-guard.
+    let overlapping = Schema::new(vec![KeySpec::plain("a.b"), KeySpec::plain("a.b.c")]);
+    match overlapping.validate() {
+        Err(ConfigError::Schema { reason }) => {
+            assert!(reason.contains("prefix"), "{reason}");
+        }
+        other => panic!("expected a schema refusal, got {other:?}"),
+    }
+
+    // The reverse order must be refused too.
+    let reversed = Schema::new(vec![KeySpec::plain("a.b.c"), KeySpec::plain("a.b")]);
+    assert!(reversed.validate().is_err());
+
+    // A genuine section plus leaf stays legal.
+    let legal = Schema::new(vec![KeySpec::plain("a.b"), KeySpec::plain("a.c")]);
+    assert!(legal.validate().is_ok());
+}

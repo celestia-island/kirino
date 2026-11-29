@@ -322,10 +322,16 @@ fn collect_unknown(table: &toml::Value, prefix: &str, schema: &Schema, unknown: 
             if prefix.is_empty() {
                 return;
             }
-            // A declared path written as an empty table is a type mismatch, not
-            // a section: every declared key is a leaf, so `[a.b.c]` with c
-            // declared means "the value for c was meant to go here" and the
-            // load must refuse rather than silently leave c absent.
+            // A declared path is never a section. Writing it as an empty table
+            // means "the value was meant to go here", and the load must refuse
+            // rather than silently leave the key absent. `Schema::validate`
+            // already rejects a path that is both a leaf and a prefix of
+            // another, so an overlapping declaration cannot defeat this.
+            if schema.get(prefix).is_some() {
+                unknown.push(prefix.to_string());
+                return;
+            }
+            // Otherwise an empty table is fine when it is a real section.
             let section_prefix = format!("{prefix}.");
             if schema
                 .keys()
