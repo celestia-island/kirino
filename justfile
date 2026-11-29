@@ -49,14 +49,21 @@ build *FLAGS='':
 # ============================================================================
 
 # Check compilation
+#
+# `--workspace` makes both recipes below cover every workspace crate:
+# without it the root package (the checkout root carries its own
+# `[package]`) is the only thing `just ci` compiles and lints, and a
+# break in kirino-session or kirino-macro stays invisible until the
+# lint workflows run — their clippy step runs exactly this clippy
+# command, and without `--workspace` the recipes would diverge from it.
 check:
     @echo "Checking compilation..."
-    cargo check --all-targets --all-features
+    cargo check --workspace --all-targets --all-features
 
 # Run Clippy linter
 clippy:
     @echo "Running Clippy..."
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Format all code
 fmt:
