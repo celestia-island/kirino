@@ -47,15 +47,19 @@ fn map_error(key: &str, error: EnvelopeError) -> ConfigError {
         // A prefix that names another version is reported as such, so an
         // operator sees "v9 is not a version I know" rather than "decrypt
         // failed" — the one place the distinction is worth keeping.
-        EnvelopeError::NotUtf8 => ConfigError::Decrypt {
+        // Everything else collapses to one value-free Decrypt: naming
+        // "opened but not UTF-8" would confirm the key was right, which is
+        // an oracle an operator does not need and an attacker might.
+        EnvelopeError::Malformed(_)
+        | EnvelopeError::Decrypt
+        | EnvelopeError::Base64
+        | EnvelopeError::NotUtf8 => ConfigError::Decrypt {
             key: key.to_string(),
         },
-        EnvelopeError::Malformed(_) | EnvelopeError::Decrypt | EnvelopeError::Base64 => {
-            ConfigError::Decrypt {
-                key: key.to_string(),
-            }
-        }
         EnvelopeError::BadKey => ConfigError::BadIdentity,
+        EnvelopeError::Read(_) => ConfigError::Decrypt {
+            key: key.to_string(),
+        },
     }
 }
 
@@ -109,8 +113,15 @@ pub fn open_file(
     let identity = identity.ok_or(ConfigError::MissingIdentity {
         hint: "the store's identity (the file itself is sealed)",
     })?;
-    let bytes = kirino_envelope::open_file(path, identity)
-        .map_err(|e| map_error(&path.display().to_string(), e))?;
+    let bytes = kirino_envelope::open_file(path, identity).map_err(|e| match e {
+        // A missing or unreadable file is a READ problem, not a decryption
+        // one: the operator checks the path and its permissions, not the key.
+        EnvelopeError::Read(source) => ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => map_error(&path.display().to_string(), other),
+    })?;
     String::from_utf8(bytes).map_err(|_| ConfigError::Decrypt {
         key: path.display().to_string(),
     })

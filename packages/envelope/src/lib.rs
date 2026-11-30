@@ -35,6 +35,7 @@ use hkdf::Hkdf;
 use rand::Rng;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 /// The protocol domain-separation tag, bound into the HKDF info and the AEAD's
 /// associated data. A seal produced here can never be opened as an age stanza
@@ -76,6 +77,11 @@ pub enum EnvelopeError {
     #[cfg(feature = "base64")]
     #[error("envelope base64 is malformed")]
     Base64,
+    /// The file could not be read. The OS error is carried so the caller can
+    /// report a read problem (missing, permissions) rather than a decryption
+    /// failure — those are different operator actions.
+    #[error("sealed file could not be read: {0}")]
+    Read(#[from] std::io::Error),
 }
 
 /// A secret identity: the X25519 static secret plus its public key.
@@ -96,9 +102,11 @@ impl Identity {
     }
 
     /// From the 32-byte X25519 scalar (clamped by `StaticSecret`).
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+    pub fn from_bytes(mut bytes: [u8; 32]) -> Self {
         let secret = StaticSecret::from(bytes);
         let public = PublicKey::from(&secret);
+        // `StaticSecret::from` copies; the caller's scalar is ours to clear.
+        bytes.zeroize();
         Self { secret, public }
     }
 
@@ -207,7 +215,12 @@ fn derive_key(
     let mut key = [0u8; 32];
     hk.expand(&info, &mut key)
         .map_err(|_| EnvelopeError::Malformed("hkdf expand"))?;
-    Key::try_from(key.as_slice()).map_err(|_| EnvelopeError::Malformed("key length"))
+    // The AEAD key is an owned copy; the stack bytes it was cut from are ours
+    // to clear, not dalek's.
+    let aead_key =
+        Key::try_from(key.as_slice()).map_err(|_| EnvelopeError::Malformed("key length"))?;
+    key.zeroize();
+    Ok(aead_key)
 }
 
 /// Seal `plaintext` to `recipient`: `ephemeral_pk || ciphertext`.
@@ -297,8 +310,7 @@ pub use text::{is_sealed, open_text, seal_text};
 
 /// Read a whole file that is a binary seal (the `<service>.toml.kx` shape).
 pub fn open_file(path: &std::path::Path, identity: &Identity) -> Result<Vec<u8>, EnvelopeError> {
-    let bytes =
-        std::fs::read(path).map_err(|_| EnvelopeError::Malformed("file could not be read"))?;
+    let bytes = std::fs::read(path)?;
     open(&bytes, identity)
 }
 
@@ -368,15 +380,13 @@ mod tests {
         assert!(open(&[], &id).is_err());
     }
 
-    /// A ciphertext from another construction cannot be read as ours: the
-    /// domain tag is in both the HKDF info and the AEAD's associated data.
-    #[test]
-    fn a_foreign_ciphertext_is_rejected() {
-        let id = id();
-        // Same shape, but sealed without our domain: derive with no tag.
+    /// Seal with our shape but WITHOUT the domain tag in the HKDF info,
+    /// keeping the AAD exactly ours — so the ONLY difference from a genuine
+    /// seal is the info binding.
+    fn seal_without_info_binding(plaintext: &[u8], recipient: &PublicKey) -> Vec<u8> {
         let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
         let ephemeral_pk = PublicKey::from(&ephemeral);
-        let shared = ephemeral.diffie_hellman(id.public());
+        let shared = ephemeral.diffie_hellman(recipient);
         let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
         let mut key = [0u8; 32];
         hk.expand(ephemeral_pk.as_bytes(), &mut key)
@@ -386,13 +396,59 @@ mod tests {
             .encrypt(
                 &Nonce::from([0u8; 12]),
                 Payload {
-                    msg: b"x",
+                    msg: plaintext,
+                    aad: DOMAIN,
+                },
+            )
+            .expect("encrypt");
+        let mut out = ephemeral_pk.as_bytes().to_vec();
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    /// Seal with our shape but WITHOUT the domain tag in the AAD, keeping the
+    /// info exactly ours — isolates the AAD half.
+    fn seal_without_aad_binding(plaintext: &[u8], recipient: &PublicKey) -> Vec<u8> {
+        let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
+        let ephemeral_pk = PublicKey::from(&ephemeral);
+        let shared = ephemeral.diffie_hellman(recipient);
+        let mut info = Vec::with_capacity(DOMAIN.len() + EPHEMERAL_LEN);
+        info.extend_from_slice(DOMAIN);
+        info.extend_from_slice(ephemeral_pk.as_bytes());
+        let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
+        let mut key = [0u8; 32];
+        hk.expand(&info, &mut key).expect("expand");
+        let ct = ChaCha20Poly1305::new_from_slice(&key)
+            .expect("key")
+            .encrypt(
+                &Nonce::from([0u8; 12]),
+                Payload {
+                    msg: plaintext,
                     aad: b"",
                 },
             )
             .expect("encrypt");
-        let mut foreign = ephemeral_pk.as_bytes().to_vec();
-        foreign.extend_from_slice(&ct);
+        let mut out = ephemeral_pk.as_bytes().to_vec();
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    /// A ciphertext from another construction cannot be read as ours. The
+    /// domain tag is in BOTH the HKDF info and the AEAD's associated data, and
+    /// each half is pinned on its own: the first cut of this test varied both
+    /// at once, and removing DOMAIN from the info left the whole suite green
+    /// (measured in review). Each helper changes exactly one thing.
+    #[test]
+    fn a_seal_without_the_info_binding_is_rejected() {
+        let id = id();
+        let foreign = seal_without_info_binding(b"x", id.public());
+        assert!(matches!(open(&foreign, &id), Err(EnvelopeError::Decrypt)));
+    }
+
+    #[test]
+    fn a_seal_without_the_aad_binding_is_rejected() {
+        let id = id();
+        let foreign = seal_without_aad_binding(b"x", id.public());
         assert!(matches!(open(&foreign, &id), Err(EnvelopeError::Decrypt)));
     }
 

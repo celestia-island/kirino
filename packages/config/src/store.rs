@@ -293,6 +293,21 @@ fn resolve_raw(
     let value = if let Some(literal) = raw.strip_prefix(envelope::LITERAL_PREFIX) {
         // The documented escape: a value that genuinely begins with the
         // envelope prefix is written `plain:kx:v1:…` and taken literally.
+        // The RETIRED age prefix is refused here too: without this the
+        // escape would hand back an `age:v1:…` ciphertext as if it were the
+        // value (review caught exactly that — the guard in `open` never ran
+        // because the escape branch comes first).
+        if literal.trim_start().starts_with("age:") {
+            return Err(ConfigError::EnvelopeVersion {
+                key: key.to_string(),
+                version: literal
+                    .trim_start()
+                    .split(':')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            });
+        }
         literal.to_string()
     } else if envelope::is_sealed(raw) {
         envelope::open(key, raw, identity)?

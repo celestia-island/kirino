@@ -236,6 +236,58 @@ fn a_whole_encrypted_file_loads() {
     );
 }
 
+/// A missing `.kx` file is a READ error, not a decryption one — the operator
+/// checks the path and its permissions, not the key. Review caught the
+/// adapter flattening the OS error into `Decrypt`.
+#[test]
+fn a_missing_sealed_file_is_a_read_error_not_a_decrypt_error() {
+    let dir = scratch("whole-file-missing");
+    let id = identity();
+    let key_path = write_identity(&dir, &id);
+    let path = dir.join("absent.toml.kx");
+
+    let err = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_MISSING_LISTEN"))
+        .file(&path)
+        .identity_path(&key_path)
+        .load()
+        .expect_err("missing file");
+    assert!(
+        matches!(err, ConfigError::Read { ref path, .. } if path.ends_with("absent.toml.kx")),
+        "a missing sealed file must surface as Read, got {err:?}"
+    );
+}
+
+/// The documented escape must not smuggle a retired age value through: the
+/// escape branch runs BEFORE the sealed check, so `plain:age:v1:…` would
+/// otherwise hand back the ciphertext as the value (review caught exactly
+/// that). It must fail loudly as an unknown version instead.
+#[test]
+fn the_literal_escape_refuses_a_retired_age_value() {
+    // MUT:no-literal-escape-for-retired-prefix — remove the guard in
+    // `resolve_raw`'s escape branch and this passes a ciphertext through.
+    let dir = scratch("escape-retired");
+    let path = dir.join("svc.toml");
+    std::fs::write(
+        &path,
+        "[server]\nlisten = \"127.0.0.1:7011\"\n\n[providers.github]\napp_secret = \"plain:age:v1:not-really\"\n",
+    )
+    .expect("write");
+
+    let err = ConfigStore::builder()
+        .schema(schema_with_env("KIRINO_LAW_ESCAPE_RETIRED_LISTEN"))
+        .file(&path)
+        .load()
+        .expect_err("retired prefix through the escape");
+    match err {
+        ConfigError::EnvelopeVersion { key, version } => {
+            assert_eq!(key, "providers.github.app_secret");
+            assert_eq!(version, "age:v1");
+        }
+        other => panic!("expected EnvelopeVersion, got {other:?}"),
+    }
+}
+
 #[test]
 fn reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot() {
     let dir = scratch("reload");
