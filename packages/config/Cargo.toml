@@ -16,7 +16,12 @@ workspace = true
 # Age-format encryption (Rust reference implementation of the format). Pure
 # Rust with no C bindings, so the same crate tree builds on Linux, macOS and
 # Windows — the cross-platform requirement of the config ruling.
-age = "^0.12"
+# rage `main` rather than the published 0.12.1: the release pins ml-kem 0.2,
+# whose `kem 0.3.0-pre.0` requirement collides with the kem 0.3 that any
+# consumer already carrying ml-kem 0.3 (evernight's PQ signing) resolves to.
+# The upstream workspace already sits on ml-kem 0.3; the fix simply has not
+# been released. x25519 is all this crate uses, so the bump is inert here.
+age = { git = "https://github.com/str4d/rage", branch = "main" }
 # Secret wrappers: `Debug` never prints the value, and the buffer is zeroized
 # on drop.
 secrecy = "^0.10"
