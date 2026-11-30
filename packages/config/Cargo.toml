@@ -21,7 +21,9 @@ workspace = true
 # consumer already carrying ml-kem 0.3 (evernight's PQ signing) resolves to.
 # The upstream workspace already sits on ml-kem 0.3; the fix simply has not
 # been released. x25519 is all this crate uses, so the bump is inert here.
-age = { git = "https://github.com/str4d/rage", branch = "main" }
+# Pinned to the reviewed commit: kirino tracks no lockfile, so a branch float
+# would re-resolve to whatever upstream main is on every fresh build.
+age = { git = "https://github.com/str4d/rage", rev = "11c93ccd835302b94cacda33c480dc0327ac40b6" }
 # Secret wrappers: `Debug` never prints the value, and the buffer is zeroized
 # on drop.
 secrecy = "^0.10"
