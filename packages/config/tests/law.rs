@@ -8,8 +8,8 @@
 //! | file > env > default | `precedence_is_file_then_env_then_default` |
 //! | unknown key fails closed (the typo guard, negative control) | `an_undeclared_key_refuses_to_load` |
 //! | required key that resolves to nothing fails | `a_missing_required_key_refuses_to_load` |
-//! | `age:v1:` values decrypt; wrong identity fails without leaking | `sealed_values_decrypt_and_a_wrong_identity_fails_closed` |
-//! | a whole-file `.toml.age` works the same way | `a_whole_encrypted_file_loads` |
+//! | `kx:v1:` values decrypt; wrong identity fails without leaking | `sealed_values_decrypt_and_a_wrong_identity_fails_closed` |
+//! | a whole-file `.toml.kx` works the same way | `a_whole_encrypted_file_loads` |
 //! | hot reload swaps the snapshot; a broken edit keeps the old one | `reload_swaps_and_a_broken_edit_keeps_the_previous_snapshot` |
 //! | build-time env never feeds a runtime key (MUT:build-prefix-allowed) | `a_build_time_prefix_is_refused_at_schema_time` |
 //! | the consolidation budget is observable | `env_backed_keys_is_the_consolidation_budget` |
@@ -20,6 +20,7 @@ use kirino_config::{
     ConfigError, ConfigStore, IdentitySource, KeySpec, ReloadOutcome, Schema, SecretValue, Source,
     ENVELOPE_PREFIX,
 };
+use kirino_envelope::{Identity, Recipient};
 
 /// A scratch directory per test (the workspace forbids touching a shared
 /// `/tmp` name across tests, and cargo runs them in parallel).
@@ -132,12 +133,12 @@ fn a_missing_required_key_refuses_to_load() {
     }
 }
 
-fn identity() -> age::x25519::Identity {
-    age::x25519::Identity::generate()
+fn identity() -> Identity {
+    Identity::generate()
 }
 
-fn write_identity(dir: &std::path::Path, id: &age::x25519::Identity) -> std::path::PathBuf {
-    let path = dir.join("age.key");
+fn write_identity(dir: &std::path::Path, id: &Identity) -> std::path::PathBuf {
+    let path = dir.join("kirino.key");
     std::fs::write(&path, kirino_config::identity_to_secret(id).expose()).expect("write key");
     path
 }
@@ -147,7 +148,8 @@ fn sealed_values_decrypt_and_a_wrong_identity_fails_closed() {
     let dir = scratch("sealed");
     let id = identity();
     let key_path = write_identity(&dir, &id);
-    let sealed = kirino_config::seal("sentinel-secret-7a1", &id).expect("seal");
+    let sealed =
+        kirino_config::seal("sentinel-secret-7a1", &Recipient::from_identity(&id)).expect("seal");
     assert!(sealed.starts_with(ENVELOPE_PREFIX));
 
     let path = dir.join("svc.toml");
@@ -217,9 +219,9 @@ fn a_whole_encrypted_file_loads() {
     let key_path = write_identity(&dir, &id);
 
     let plaintext = "[server]\nlisten = \"127.0.0.1:7003\"\n";
-    let recipient = id.to_public();
-    let sealed = age::encrypt(&recipient, plaintext.as_bytes()).expect("encrypt file");
-    let path = dir.join("svc.toml.age");
+    let sealed = kirino_envelope::seal(plaintext.as_bytes(), &Recipient::from_identity(&id))
+        .expect("seal file");
+    let path = dir.join("svc.toml.kx");
     std::fs::write(&path, sealed).expect("write");
 
     let store = ConfigStore::builder()
@@ -464,13 +466,13 @@ fn a_non_utf8_environment_value_is_an_error_not_unset() {
 #[test]
 fn a_literal_value_may_start_with_the_envelope_prefix() {
     // Review R1 S3: without an escape, a credential whose text happens to begin
-    // with `age:v1:` could not be expressed at all. MUT:no-literal-escape.
+    // with `kx:v1:` could not be expressed at all. MUT:no-literal-escape.
     let dir = scratch("literal-escape");
     let path = dir.join("svc.toml");
     std::fs::write(
         &path,
         format!(
-            "[server]\nlisten = \"127.0.0.1:7009\"\n\n[providers.github]\napp_secret = \"{}age:v1:not-really\"\n",
+            "[server]\nlisten = \"127.0.0.1:7009\"\n\n[providers.github]\napp_secret = \"{}kx:v1:not-really\"\n",
             kirino_config::ENVELOPE_LITERAL_PREFIX
         ),
     )
@@ -485,7 +487,7 @@ fn a_literal_value_may_start_with_the_envelope_prefix() {
             .require_secret("providers.github.app_secret")
             .expect("secret")
             .expose(),
-        "age:v1:not-really"
+        "kx:v1:not-really"
     );
 }
 
@@ -514,9 +516,10 @@ fn indentation_does_not_flip_a_value_s_meaning() {
     // did not, so an indented value could reach one and not the other. Both
     // now see the same trimmed string. MUT:whitespace-asymmetry.
     let dir = scratch("whitespace");
-    let id = age::x25519::Identity::generate();
+    let id = Identity::generate();
     let key_path = write_identity(&dir, &id);
-    let sealed = kirino_config::seal("trimmed-secret", &id).expect("seal");
+    let sealed =
+        kirino_config::seal("trimmed-secret", &Recipient::from_identity(&id)).expect("seal");
     let path = dir.join("svc.toml");
     // Both values carry leading spaces; both must still be understood.
     std::fs::write(

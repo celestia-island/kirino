@@ -79,7 +79,7 @@ pub enum ConfigError {
         /// The environment variable that was also consulted, if any.
         env_clause: String,
     },
-    /// A value carried the `age:v1:` envelope but could not be decrypted.
+    /// A value carried a sealed envelope but could not be opened.
     /// The message deliberately contains neither the ciphertext nor the
     /// plaintext.
     #[error(
@@ -104,8 +104,8 @@ pub enum ConfigError {
         /// The knob to set.
         hint: &'static str,
     },
-    /// The identity's text is not a valid age secret key.
-    #[error("the encryption identity is not a valid age secret key")]
+    /// The identity's text is not a valid secret key.
+    #[error("the encryption identity is not a valid secret key")]
     BadIdentity,
     /// A schema declaration mixes the build-time and runtime vocabularies, or
     /// names an empty/malformed key.

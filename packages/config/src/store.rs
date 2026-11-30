@@ -263,7 +263,7 @@ fn read_env(name: &str) -> Result<Option<String>, ConfigError> {
 fn read_table(path: &Path, identity: Option<&SecretIdentity>) -> Result<toml::Value, ConfigError> {
     let encrypted_file = path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("age"));
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("kx"));
     let text = if encrypted_file {
         envelope::open_file(path, identity.map(SecretIdentity::shared).as_deref())?
     } else {
@@ -283,7 +283,7 @@ fn read_table(path: &Path, identity: Option<&SecretIdentity>) -> Result<toml::Va
 fn resolve_raw(
     key: &str,
     raw: &str,
-    identity: Option<&age::x25519::Identity>,
+    identity: Option<&envelope::Identity>,
     kind: Kind,
 ) -> Result<Loaded, ConfigError> {
     // Trim once, up front, so both the escape check and the envelope check see
@@ -292,7 +292,7 @@ fn resolve_raw(
     let raw = raw.trim();
     let value = if let Some(literal) = raw.strip_prefix(envelope::LITERAL_PREFIX) {
         // The documented escape: a value that genuinely begins with the
-        // envelope prefix is written `plain:age:v1:…` and taken literally.
+        // envelope prefix is written `plain:kx:v1:…` and taken literally.
         literal.to_string()
     } else if envelope::is_sealed(raw) {
         envelope::open(key, raw, identity)?

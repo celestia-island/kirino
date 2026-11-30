@@ -1,0 +1,37 @@
+[package]
+name = "kirino-envelope"
+# First release: the family's own sealed-value envelope, replacing the age
+# dependency kirino-config carried. age's published release pins ml-kem 0.2,
+# whose kem 0.3.0-pre.0 requirement collides with the kem 0.3 any consumer
+# already on ml-kem 0.3 resolves to (evernight's PQ signing), so the
+# dependency could not be carried through a registry graph at all. This crate
+# is the X25519 + ChaCha20-Poly1305 construction age's x25519 recipient
+# inspired, with its own domain separation and key text, and no ml-kem.
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Sealed-value envelope for the kirino family: X25519 + ChaCha20-Poly1305"
+license-file = "../../LICENSE"
+repository = "https://github.com/celestia-island/kirino"
+documentation = "https://docs.rs/kirino-envelope"
+keywords = ["encryption", "envelope", "x25519", "kirino"]
+
+[lints]
+workspace = true
+
+[dependencies]
+x25519-dalek = { version = "^3", features = ["static_secrets"] }
+chacha20poly1305 = "^0.11"
+hkdf = "^0.13"
+sha2 = "^0.11"
+bech32 = "^0.12"
+rand = "^0.10"
+zeroize = { version = "^1", features = ["zeroize_derive"] }
+thiserror = "^2"
+base64 = { version = "^0.22", optional = true }
+
+[features]
+default = ["base64"]
+# The `kx:v1:` text envelope (base64 of the binary seal) — what kirino-config
+# stores in a TOML value. Off, the crate still exposes the binary seal/open.
+base64 = ["dep:base64"]
