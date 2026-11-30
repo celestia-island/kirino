@@ -19,6 +19,7 @@ members = [
     "packages/session",
     "packages/kirino-macro",
     "packages/config",
+    "packages/envelope",
 ]
 
 [workspace.package]
@@ -121,6 +122,9 @@ required-features = ["auth-password", "auth-jwt"]
 [[example]]
 name = "password_policy"
 required-features = ["auth-password"]
+
+[workspace.dependencies]
+kirino-envelope = { path = "packages/envelope", version = "0.9" }
 
 [workspace.lints.rust]
 warnings = "deny"

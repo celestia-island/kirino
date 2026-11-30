@@ -34,4 +34,5 @@ npm = "0.9.12"
 
 [exempt.cargo]
 "packages/session" = "independent 0.8.x line by design since the 2026-11-03 PQ release (previously the 0.7.0 park; rationale in packages/session/Cargo.toml) — hardcoded version intentionally not tied to the root track"
-"packages/config" = "independent 0.9.x line: 0.9.1 ships the age rev pin (kirino #235) that the already-published 0.9.0 manifest cannot carry — hardcoded version intentionally not tied to the root track"
+"packages/config" = "independent 0.9.x line: 0.9.1 replaces the age dependency with kirino-envelope (the already-published 0.9.0 manifest still names age) — hardcoded version intentionally not tied to the root track"
+"packages/envelope" = "independent 0.9.x line, first release: the family's own sealed-value envelope (X25519 + ChaCha20-Poly1305) replacing age — hardcoded version intentionally not tied to the root track"

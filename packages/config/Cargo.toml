@@ -16,14 +16,11 @@ workspace = true
 # Age-format encryption (Rust reference implementation of the format). Pure
 # Rust with no C bindings, so the same crate tree builds on Linux, macOS and
 # Windows — the cross-platform requirement of the config ruling.
-# rage `main` rather than the published 0.12.1: the release pins ml-kem 0.2,
-# whose `kem 0.3.0-pre.0` requirement collides with the kem 0.3 that any
-# consumer already carrying ml-kem 0.3 (evernight's PQ signing) resolves to.
-# The upstream workspace already sits on ml-kem 0.3; the fix simply has not
-# been released. x25519 is all this crate uses, so the bump is inert here.
-# Pinned to the reviewed commit: kirino tracks no lockfile, so a branch float
-# would re-resolve to whatever upstream main is on every fresh build.
-age = { git = "https://github.com/str4d/rage", rev = "11c93ccd835302b94cacda33c480dc0327ac40b6" }
+# The family's own sealed-value envelope (X25519 + ChaCha20-Poly1305), which
+# replaced the `age` dependency: age's published release pins ml-kem 0.2, whose
+# kem requirement collides with any consumer on ml-kem 0.3. Pure Rust, no
+# ml-kem — the cross-platform constraint that first chose age holds here too.
+kirino-envelope = { workspace = true }
 # Secret wrappers: `Debug` never prints the value, and the buffer is zeroized
 # on drop.
 secrecy = "^0.10"

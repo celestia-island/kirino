@@ -1,4 +1,4 @@
-//! Discovering the age identity — the one secret this crate needs, and the
+//! Discovering the sealing identity — the one secret this crate needs, and the
 //! reason it must never come from the configuration file itself.
 //!
 //! The search order is fixed and logged, so "which key was actually used" is
@@ -13,8 +13,8 @@
 //! 3. **An environment variable** (`IdentitySource::Env`) — the fallback for
 //!    hosts where neither of the above exists.
 //!
-//! Whichever shape is used, the value is a single line of age secret-key text
-//! (`AGE-SECRET-KEY-1…`).
+//! Whichever shape is used, the value is a single line of secret-key text
+//! (`kirino-secret-key-1…`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,20 +52,20 @@ impl IdentitySource {
 /// The parsed identity plus where it came from.
 #[derive(Clone)]
 pub struct SecretIdentity {
-    inner: Arc<age::x25519::Identity>,
+    inner: Arc<envelope::Identity>,
     source: IdentitySource,
 }
 
 impl SecretIdentity {
     /// The identity, for [`crate::envelope::open`] / [`crate::envelope::seal`].
     #[must_use]
-    pub fn identity(&self) -> &age::x25519::Identity {
+    pub fn identity(&self) -> &envelope::Identity {
         &self.inner
     }
 
     /// The identity as an `Arc`, for the envelope helpers.
     #[must_use]
-    pub fn shared(&self) -> Arc<age::x25519::Identity> {
+    pub fn shared(&self) -> Arc<envelope::Identity> {
         Arc::clone(&self.inner)
     }
 
@@ -182,7 +182,7 @@ mod tests {
         let dir = std::env::temp_dir().join("kirino-config-identity-path");
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("key.txt");
-        let generated = age::x25519::Identity::generate();
+        let generated = envelope::Identity::generate();
         std::fs::write(
             &path,
             crate::envelope::identity_to_secret(&generated).expose(),
@@ -193,14 +193,14 @@ mod tests {
             .expect("discover")
             .expect("present");
         assert!(matches!(found.source(), IdentitySource::Path(_)));
-        assert_eq!(found.identity().to_public(), generated.to_public());
+        assert_eq!(found.identity().public(), generated.public());
     }
 
     #[test]
     fn falls_through_to_the_credentials_dir() {
         let dir = std::env::temp_dir().join("kirino-config-identity-dir");
         std::fs::create_dir_all(&dir).expect("dir");
-        let generated = age::x25519::Identity::generate();
+        let generated = envelope::Identity::generate();
         std::fs::write(
             dir.join("age.key"),
             crate::envelope::identity_to_secret(&generated).expose(),
@@ -211,7 +211,7 @@ mod tests {
             .expect("discover")
             .expect("present");
         assert!(matches!(found.source(), IdentitySource::CredentialsDir(_)));
-        assert_eq!(found.identity().to_public(), generated.to_public());
+        assert_eq!(found.identity().public(), generated.public());
     }
 
     #[test]
@@ -233,12 +233,12 @@ mod tests {
 
     #[test]
     fn debug_keeps_the_material_out() {
-        let generated = age::x25519::Identity::generate();
+        let generated = envelope::Identity::generate();
         let text = crate::envelope::identity_to_secret(&generated);
         let found = SecretIdentity::from_text(text.expose(), IdentitySource::Env("KIRINO_KEY"))
             .expect("ok");
         let printed = format!("{found:?}");
-        assert!(!printed.contains("AGE-SECRET-KEY"), "{printed}");
+        assert!(!printed.contains("kirino-secret-key-1"), "{printed}");
         assert!(printed.contains("env:KIRINO_KEY"), "{printed}");
     }
 
