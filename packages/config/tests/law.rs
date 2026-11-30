@@ -237,8 +237,10 @@ fn a_whole_encrypted_file_loads() {
 }
 
 /// A missing `.kx` file is a READ error, not a decryption one — the operator
-/// checks the path and its permissions, not the key. Review caught the
-/// adapter flattening the OS error into `Decrypt`.
+/// checks the path and its permissions, not the key. Measured in review: the
+/// first adapter cut flattened the OS error into `Decrypt`.
+/// MUT:read-error-flattened — map `EnvelopeError::Read` to `Decrypt` and this
+/// test reddens.
 #[test]
 fn a_missing_sealed_file_is_a_read_error_not_a_decrypt_error() {
     let dir = scratch("whole-file-missing");
@@ -260,8 +262,9 @@ fn a_missing_sealed_file_is_a_read_error_not_a_decrypt_error() {
 
 /// The documented escape must not smuggle a retired age value through: the
 /// escape branch runs BEFORE the sealed check, so `plain:age:v1:…` would
-/// otherwise hand back the ciphertext as the value (review caught exactly
-/// that). It must fail loudly as an unknown version instead.
+/// otherwise hand back the ciphertext as the value. Measured in review: with
+/// the guard removed the store handed the operator a ciphertext as a value.
+/// MUT:escape-guard-removed — drop the guard and this test reddens.
 #[test]
 fn the_literal_escape_refuses_a_retired_age_value() {
     // MUT:no-literal-escape-for-retired-prefix — remove the guard in
