@@ -117,25 +117,41 @@ impl Identity {
     }
 
     /// The secret as `KIRINO-SECRET-KEY-1…` text.
+    ///
+    /// Every intermediate copy of the scalar is cleared before returning:
+    /// `to_bytes` hands back a value, and bech32 keeps a heap copy of the
+    /// payload it is handed — neither is ours to leave on the stack or in
+    /// the allocator (review caught both).
     #[must_use]
     pub fn to_secret_text(&self) -> SecretKeyText {
-        let text =
-            bech32::encode::<bech32::Bech32>(hrp(SECRET_HRP), self.secret.to_bytes().as_slice())
-                .expect("valid HRP and payload length");
+        let mut scalar = self.secret.to_bytes();
+        let mut payload = scalar.to_vec();
+        scalar.zeroize();
+        let text = bech32::encode::<bech32::Bech32>(hrp(SECRET_HRP), payload.as_slice())
+            .expect("valid HRP and payload length");
+        payload.zeroize();
         SecretKeyText(text)
     }
 
     /// Parse a `KIRINO-SECRET-KEY-1…` secret key text.
     pub fn from_secret_text(text: &str) -> Result<Self, EnvelopeError> {
-        let (parsed, data) = bech32::decode(text.trim()).map_err(|_| EnvelopeError::BadKey)?;
+        let (parsed, mut data) = bech32::decode(text.trim()).map_err(|_| EnvelopeError::BadKey)?;
         if parsed != hrp(SECRET_HRP) {
+            data.zeroize();
             return Err(EnvelopeError::BadKey);
         }
-        let bytes: [u8; 32] = data
-            .as_slice()
-            .try_into()
-            .map_err(|_| EnvelopeError::BadKey)?;
-        Ok(Self::from_bytes(bytes))
+        // `try_into` on a slice borrows `data`; convert through a checked
+        // length first so `data` can be cleared on every exit path.
+        let bytes: [u8; 32] = match data.as_slice().try_into() {
+            Ok(b) => b,
+            Err(_) => {
+                data.zeroize();
+                return Err(EnvelopeError::BadKey);
+            }
+        };
+        data.zeroize();
+        let identity = Self::from_bytes(bytes);
+        Ok(identity)
     }
 }
 
@@ -186,6 +202,16 @@ impl SecretKeyText {
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+/// The text is cleared on drop. `String`'s `Zeroize` zeroes the bytes and
+/// truncates, which is the most a heap string allows (the allocator may have
+/// moved it; the crate cannot follow). An operator writes the text to a 0600
+/// file and drops the handle — the file is the secret's real home.
+impl Drop for SecretKeyText {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -490,6 +516,23 @@ mod tests {
             Identity::from_secret_text("not-a-key"),
             Err(EnvelopeError::BadKey)
         ));
+    }
+
+    /// Clearing the intermediate copies must not touch the identity: the
+    /// secret text still round-trips and the identity still opens seals made
+    /// before the text was rendered (guards against a future edit zeroizing
+    /// `self.secret` by mistake).
+    #[test]
+    fn rendering_the_secret_text_leaves_the_identity_intact() {
+        let id = id();
+        let before = seal(b"still-me", &Recipient::from_identity(&id)).expect("seal");
+        let text = id.to_secret_text();
+        let _printed = format!("{text:?}");
+        drop(text);
+        assert_eq!(open(&before, &id).expect("opens after render"), b"still-me");
+        let again = id.to_secret_text();
+        let reparsed = Identity::from_secret_text(again.expose()).expect("reparse");
+        assert_eq!(reparsed.public(), id.public());
     }
 
     #[test]
