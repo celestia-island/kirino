@@ -44,15 +44,16 @@
 //! app_id = "Ov23li..."                       # plain
 //!
 //! [providers.github.credentials]
-//! app_secret = "age:v1:YWdlLWVuY3J5cHRpb24..."  # age ciphertext, base64
+//! app_secret = "kx:v1:a2lyaW5vLWVudmVsb3Bl..."  # sealed, base64
 //! ```
 //!
-//! A value that genuinely begins with `age:v1:` is written `plain:age:v1:…`
+//! A value that genuinely begins with `kx:v1:` is written `plain:kx:v1:…`
 //! and taken literally (see [`ENVELOPE_LITERAL_PREFIX`]); values are trimmed
 //! of surrounding whitespace before either check, so indentation cannot flip
-//! the meaning.
+//! the meaning. The retired `age:v1:` prefix is an unknown version, not a
+//! plaintext value — a leftover must be re-sealed.
 //!
-//! A whole file may also be encrypted (`<service>.toml.age`, age binary
+//! A whole file may also be sealed (`<service>.toml.kx`, the binary seal
 //! format, recognised by the extension). Both shapes are supported; a
 //! deployment picks one and does not mix.
 //!
