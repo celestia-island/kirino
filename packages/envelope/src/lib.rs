@@ -232,8 +232,10 @@ pub fn seal(plaintext: &[u8], recipient: &Recipient) -> Result<Vec<u8>, Envelope
     let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
     let ephemeral_pk = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient.0);
-    let key = derive_key(&shared, &ephemeral_pk)?;
+    let mut key = derive_key(&shared, &ephemeral_pk)?;
     let cipher = ChaCha20Poly1305::new(&key);
+    // The cipher owns its key schedule from here; the `Key` copy is ours.
+    key.as_mut_slice().zeroize();
     let ciphertext = cipher
         .encrypt(
             &Nonce::from([0u8; 12]),
@@ -257,8 +259,9 @@ pub fn open(sealed: &[u8], identity: &Identity) -> Result<Vec<u8>, EnvelopeError
     let (ephemeral_bytes, ciphertext) = sealed.split_at(EPHEMERAL_LEN);
     let ephemeral_pk = PublicKey::from(<[u8; 32]>::try_from(ephemeral_bytes).expect("32 bytes"));
     let shared = identity.secret.diffie_hellman(&ephemeral_pk);
-    let key = derive_key(&shared, &ephemeral_pk)?;
+    let mut key = derive_key(&shared, &ephemeral_pk)?;
     let cipher = ChaCha20Poly1305::new(&key);
+    key.as_mut_slice().zeroize();
     cipher
         .decrypt(
             &Nonce::from([0u8; 12]),
@@ -320,6 +323,22 @@ mod tests {
 
     fn id() -> Identity {
         Identity::generate()
+    }
+
+    /// The AEAD key and cipher state must wipe on drop. This is a
+    /// COMPILE-TIME property: `chacha20poly1305` gates its `ZeroizeOnDrop`
+    /// impls behind a non-default `zeroize` feature, so if the manifest ever
+    /// drops that feature this test stops compiling — which is the point
+    /// (review found the key copies outliving the stack array we clear
+    /// ourselves, by exactly this probe).
+    #[test]
+    fn the_aead_key_and_cipher_wipe_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        // The cipher wipes its own key schedule on drop. The `Key` type is NOT
+        // on-drop (hybrid-array's `Zeroize` impl is behind a feature this
+        // graph does not enable), which is why `seal`/`open` clear their copy
+        // by hand through `as_mut_slice` after handing it to the cipher.
+        assert_zeroize_on_drop::<ChaCha20Poly1305>();
     }
 
     #[test]

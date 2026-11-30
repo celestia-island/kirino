@@ -57,8 +57,13 @@ fn map_error(key: &str, error: EnvelopeError) -> ConfigError {
             key: key.to_string(),
         },
         EnvelopeError::BadKey => ConfigError::BadIdentity,
-        EnvelopeError::Read(_) => ConfigError::Decrypt {
-            key: key.to_string(),
+        // Only `open_file` produces `Read`, and it intercepts the variant
+        // before reaching this helper; if a future caller ever routes one
+        // here, refuse to flatten it back into a decryption failure — that
+        // is the very confusion the Read variant exists to prevent.
+        EnvelopeError::Read(_) => ConfigError::Read {
+            path: std::path::PathBuf::from(key),
+            source: std::io::Error::other("sealed value could not be read"),
         },
     }
 }
