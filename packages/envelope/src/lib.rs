@@ -345,6 +345,12 @@ pub fn open_file(path: &std::path::Path, identity: &Identity) -> Result<Vec<u8>,
 
 #[cfg(test)]
 mod tests {
+    //! Every security property here is an executed assertion, and each one
+    //! names the mutation that turns it red:
+    //! MUT:domain-info-dropped · MUT:domain-aad-dropped ·
+    //! MUT:zeroize-feature-dropped · MUT:escape-guard-removed.
+    //! A test whose mutation survives is not a test — that was the review's
+    //! first finding, and it is why the domain separation is pinned twice.
     use super::*;
 
     fn id() -> Identity {
