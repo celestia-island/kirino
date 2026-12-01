@@ -816,6 +816,10 @@ fn run_unsettled_child(with_subscriber: bool) -> (String, String) {
 /// variable is absent (i.e. when run as part of a normal `cargo test`).
 #[test]
 fn unset_child_mode() {
+    // Absent → an ordinary `cargo test` run selected this by name: nothing
+    // to do, return before any load. Present → the parent named a mode, and
+    // an unknown value panics below (rc 101) so the parent's status check
+    // fails rather than reading a skipped child as a pass.
     let Some(mode) = std::env::var(UNSET_CHILD).ok() else {
         return;
     };
@@ -854,8 +858,7 @@ fn unset_child_mode() {
     }
 }
 
-/// The smallest subscriber that records event messages — no
-/// `tracing-subscriber` dependency needed. `install` runs `f` under
+/// The smallest subscriber that records event messages. `install` runs `f` under
 /// `with_default` and hands back every message the events carried.
 struct RecordingSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
