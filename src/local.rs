@@ -103,6 +103,39 @@ impl LocalJwt {
 mod tests {
     use super::*;
 
+    #[test]
+    #[should_panic(expected = "LocalJwt secret material must be non-empty")]
+    fn an_empty_secret_material_panics() {
+        // jsonwebtoken 12 rejects empty HMAC key material; the contract
+        // documented on `from_secret` pins the panic instead of letting a
+        // silently-unkeyed ticket mint happen.
+        LocalJwt::from_secret(Vec::<u8>::new());
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct TestClaims {
+        sub: String,
+        exp: i64,
+    }
+
+    impl ExpClaims for TestClaims {
+        fn exp(&self) -> i64 {
+            self.exp
+        }
+    }
+
+    #[test]
+    fn non_empty_material_signs_and_verifies() {
+        let jwt = LocalJwt::from_secret([7u8; 32]);
+        let claims = TestClaims {
+            sub: "u".into(),
+            exp: 9_999_999_999,
+        };
+        let token = jwt.sign(&claims).expect("sign");
+        let round: TestClaims = jwt.verify_lenient(&token).expect("verify");
+        assert_eq!(round, claims);
+    }
+
     #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
     struct AppClaims {
         sub: String,

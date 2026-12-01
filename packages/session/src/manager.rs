@@ -745,6 +745,41 @@ impl TokenManager {
 mod tests {
     use super::*;
 
+    fn claims() -> TokenClaims {
+        TokenClaims::new(
+            uuid::Uuid::new_v4(),
+            "u".into(),
+            TokenType::Access,
+            3_600,
+            "kirino",
+        )
+    }
+
+    #[test]
+    fn an_empty_secret_becomes_a_loud_broken_keyset() {
+        // SessionConfig::new is infallible on purpose (an empty secret
+        // only warns), and jsonwebtoken 12 refuses to key from empty
+        // material — the keyset resolves to Broken and every operation
+        // reports the same reason instead of aborting the process.
+        let manager = TokenManager::new(SessionConfig::new(""));
+        let err = manager
+            .sign(&claims())
+            .expect_err("an empty secret must refuse to sign");
+        assert!(
+            format!("{err}").contains("session secret is empty"),
+            "unexpected error: {err}"
+        );
+        assert!(manager.verify("anything").is_err());
+        assert!(manager.jwks()["keys"].as_array().is_some());
+    }
+
+    #[test]
+    fn a_present_secret_keys_the_shared_profile() {
+        let manager = TokenManager::new(SessionConfig::new("a-plain-secret-long-enough"));
+        let signed = manager.sign(&claims()).expect("a present secret signs");
+        assert!(manager.verify(&signed).is_ok());
+    }
+
     /// Static throwaway keypairs (openssl genpkey -algorithm ed25519),
     /// fixtures for tests only — no deployment uses them.
     const ED_PRIV_A: &str = concat!(

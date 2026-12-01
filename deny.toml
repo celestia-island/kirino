@@ -71,11 +71,11 @@ feature-depth = 1
 # output a note when they are encountered.
 #
 # RUSTSEC-2023-0071 (rsa) and RUSTSEC-2026-0387 (crypto-bigint) rode
-#   jsonwebtoken 11's rust_crypto feature and LEFT the graph with the
-#   jsonwebtoken 12 bump (rsa 0.10 / the crypto-bigint line unmatched);
-#   their ignore entries were removed as dead on 2026-12-01. If a future
-#   feature re-introduces the rsa path, re-add the entries with a fresh
-#   analysis.
+#   jsonwebtoken 11's rust_crypto feature; both leave the ADVISORY list
+#   with the jsonwebtoken 12 bump (rsa 0.10.0 and crypto-bigint 0.7.11
+#   are past their patch lines), so the ignore entries were removed as
+#   dead on 2026-12-01. If a future feature re-introduces a vulnerable
+#   line, re-add the entries with a fresh analysis.
 #
 # RUSTSEC-2026-0543 (chrono unmaintained, issued 2026-11-17): chrono is a direct
 #   dependency while the family migration to jiff is in flight (plan:
