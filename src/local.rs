@@ -39,12 +39,16 @@ pub enum LocalJwtError {
 }
 
 impl LocalJwt {
-    /// 以对称密钥构造（HS256）。密钥材料由调用方派生与保管。
+    /// 以对称密钥构造（HS256）。密钥材料由调用方派生与保管；jsonwebtoken
+    /// 12 起拒绝空密钥（InvalidKeyFormat），而派生材料恒为定长非空——空串
+    /// 只可能是调用方Bug，故在此显式断言而不是把 Result 传染给调用方。
     pub fn from_secret(secret: impl Into<Vec<u8>>) -> Self {
         let secret = secret.into();
         Self {
-            encoding: EncodingKey::from_secret(&secret),
-            decoding: DecodingKey::from_secret(&secret),
+            encoding: EncodingKey::from_secret(&secret)
+                .expect("LocalJwt secret material must be non-empty"),
+            decoding: DecodingKey::from_secret(&secret)
+                .expect("LocalJwt secret material must be non-empty"),
         }
     }
 

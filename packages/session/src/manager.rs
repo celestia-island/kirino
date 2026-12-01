@@ -135,9 +135,15 @@ impl KeySet {
             );
         }
         if ed.verifying_pems.is_empty() {
+            // jsonwebtoken 12 rejects an empty HS secret at construction;
+            // the session secret is operator-provisioned and non-empty by
+            // the time the keyset resolves (an empty one fails earlier in
+            // the config path), so the fallible form is unwrapped here.
             return Self::SharedSecret {
-                encoding: EncodingKey::from_secret(secret.as_bytes()),
-                decoding: DecodingKey::from_secret(secret.as_bytes()),
+                encoding: EncodingKey::from_secret(secret.as_bytes())
+                    .expect("session secret must be non-empty"),
+                decoding: DecodingKey::from_secret(secret.as_bytes())
+                    .expect("session secret must be non-empty"),
             };
         }
         let mut decoding = Vec::with_capacity(ed.verifying_pems.len());
@@ -1217,7 +1223,7 @@ mod tests {
         validation.leeway = 0;
         assert!(jsonwebtoken::decode::<TokenClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret").expect("non-empty test secret"),
             &validation,
         )
         .is_err());
