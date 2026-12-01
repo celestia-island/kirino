@@ -746,7 +746,11 @@ fn a_path_cannot_be_both_a_leaf_and_a_section() {
 fn an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber() {
     const CHILD: &str = "KIRINO_CONFIG_LAW_UNSET_CHILD";
     const VAR: &str = "KIRINO_CONFIG_LAW_UNSET_VAR";
-    if std::env::var_os(CHILD).is_some() {
+    // Both the marker AND the exact-name flag: a marker leaking in from a
+    // parent's environment must not turn the parent test into a silent
+    // no-spawn pass.
+    let child_mode = std::env::var_os(CHILD).is_some() && std::env::args().any(|a| a == "--exact");
+    if child_mode {
         // Child: a schema whose file comes from a variable that is NOT set,
         // and no subscriber — the exact production shape.
         std::env::remove_var(VAR);

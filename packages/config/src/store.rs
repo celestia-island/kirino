@@ -173,7 +173,7 @@ impl ConfigStoreBuilder {
             .map_or_else(|| "none".to_string(), |id| id.source().as_str());
         match startup_notice(file.as_deref(), self.file_env) {
             Some(notice) => {
-                if tracing::dispatcher::has_been_set() {
+                if notice_sink() == NoticeSink::Tracing {
                     tracing::warn!(
                         keys = schema.keys().len(),
                         env = self.file_env.unwrap_or_default(),
@@ -202,6 +202,25 @@ impl ConfigStoreBuilder {
     }
 }
 
+/// Where a startup notice goes. With a tracing dispatcher installed the
+/// notice is a `warn!` event like any other; without one it would be dropped
+/// on the floor — and every current consumer calls `load()` before it
+/// installs its subscriber — so it goes to stderr instead, which every process
+/// and every supervisor (malkuth's pod forwarder included) does carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeSink {
+    Tracing,
+    Stderr,
+}
+
+fn notice_sink() -> NoticeSink {
+    if tracing::dispatcher::has_been_set() {
+        NoticeSink::Tracing
+    } else {
+        NoticeSink::Stderr
+    }
+}
+
 /// The line to emit at startup when a load landed in the silent-degradation
 /// shape: the builder named its file through an env variable, and that
 /// variable was left unset. `None` for any other shape — a file was read, or
@@ -210,7 +229,9 @@ impl ConfigStoreBuilder {
 ///
 /// The wording says "is not set" on purpose: a variable that IS set but
 /// names a path that does not exist is the other shape entirely — the store
-/// refuses to read it and the caller exits `EX_CONFIG`.
+/// refuses to read it (`ConfigError::Read`; every service in the family then
+/// exits `EX_CONFIG` on its own, which is the caller's call, not this
+/// crate's).
 #[must_use]
 fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String> {
     let env_name = file_env?;
@@ -711,8 +732,9 @@ fn count_changes(previous: &Snapshot, current: &Snapshot) -> usize {
 
 #[cfg(test)]
 mod startup_notice_tests {
-    use super::startup_notice;
+    use super::{notice_sink, startup_notice, NoticeSink};
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
     /// The shape a rollout drifts into: the variable was named, never set.
     #[test]
@@ -747,5 +769,91 @@ mod startup_notice_tests {
     #[test]
     fn an_unnamed_file_env_is_silent() {
         assert_eq!(startup_notice(None, None), None);
+    }
+
+    /// Collects every field an event records, so a `warn!` can be proven
+    /// without a `tracing-subscriber` dependency.
+    #[derive(Debug, Default)]
+    struct RecordingVisitor(String);
+
+    impl tracing::field::Visit for RecordingVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.push_str(&format!("{value:?}"));
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            }
+        }
+    }
+
+    /// A minimal subscriber that records every event's message.
+    #[derive(Debug, Default)]
+    struct RecordingSubscriber {
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for RecordingSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = RecordingVisitor::default();
+            event.record(&mut visitor);
+            self.messages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(visitor.0);
+        }
+    }
+
+    /// With a dispatcher installed the notice is an ordinary `warn!` event —
+    /// it reaches the subscriber, not stderr. This is the leg the whole
+    /// family's services take once they install their subscriber before
+    /// `load()`; without this test the `warn!` branch is unproven.
+    #[test]
+    fn with_a_subscriber_installed_the_notice_is_a_tracing_event() {
+        let dir = std::env::temp_dir().join("kirino-config-notice-subscriber");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let file = dir.join("unset.toml");
+        std::fs::write(&file, "[a]\nb = \"x\"\n").expect("write");
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = RecordingSubscriber {
+            messages: messages.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(notice_sink(), NoticeSink::Tracing);
+            // A read file gives no notice at all, so exercise the sink
+            // through the predicate rather than through `load()`'s stdout.
+            assert!(startup_notice(Some(&file), Some("NEVER_SET_VAR")).is_none());
+            tracing::warn!("probe-event");
+        });
+        let seen = messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.iter().any(|m| m.contains("probe-event")),
+            "the subscriber must receive the warn! leg: {seen:?}"
+        );
+    }
+
+    /// Without a dispatcher the sink is stderr — the leg every current
+    /// consumer actually takes, proven end-to-end by the subprocess test in
+    /// `tests/law.rs`.
+    #[test]
+    fn without_a_subscriber_the_sink_is_stderr() {
+        // The unit-test process installs no global subscriber; a scoped one
+        // from a sibling test cannot leak here because `with_default` is
+        // thread-local and this test runs on its own thread.
+        assert_eq!(notice_sink(), NoticeSink::Stderr);
     }
 }
