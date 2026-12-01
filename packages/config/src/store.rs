@@ -732,9 +732,8 @@ fn count_changes(previous: &Snapshot, current: &Snapshot) -> usize {
 
 #[cfg(test)]
 mod startup_notice_tests {
-    use super::{notice_sink, startup_notice, NoticeSink};
+    use super::startup_notice;
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
 
     /// The shape a rollout drifts into: the variable was named, never set.
     #[test]
@@ -771,89 +770,10 @@ mod startup_notice_tests {
         assert_eq!(startup_notice(None, None), None);
     }
 
-    /// Collects every field an event records, so a `warn!` can be proven
-    /// without a `tracing-subscriber` dependency.
-    #[derive(Debug, Default)]
-    struct RecordingVisitor(String);
-
-    impl tracing::field::Visit for RecordingVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push_str(&format!("{value:?}"));
-            }
-        }
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "message" {
-                self.0.push_str(value);
-            }
-        }
-    }
-
-    /// A minimal subscriber that records every event's message.
-    #[derive(Debug, Default)]
-    struct RecordingSubscriber {
-        messages: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl tracing::Subscriber for RecordingSubscriber {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut visitor = RecordingVisitor::default();
-            event.record(&mut visitor);
-            self.messages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(visitor.0);
-        }
-    }
-
-    /// With a dispatcher installed the notice is an ordinary `warn!` event —
-    /// it reaches the subscriber, not stderr. This is the leg the whole
-    /// family's services take once they install their subscriber before
-    /// `load()`; without this test the `warn!` branch is unproven.
-    #[test]
-    fn with_a_subscriber_installed_the_notice_is_a_tracing_event() {
-        let dir = std::env::temp_dir().join("kirino-config-notice-subscriber");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let file = dir.join("unset.toml");
-        std::fs::write(&file, "[a]\nb = \"x\"\n").expect("write");
-
-        let messages = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = RecordingSubscriber {
-            messages: messages.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            assert_eq!(notice_sink(), NoticeSink::Tracing);
-            // A read file gives no notice at all, so exercise the sink
-            // through the predicate rather than through `load()`'s stdout.
-            assert!(startup_notice(Some(&file), Some("NEVER_SET_VAR")).is_none());
-            tracing::warn!("probe-event");
-        });
-        let seen = messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        assert!(
-            seen.iter().any(|m| m.contains("probe-event")),
-            "the subscriber must receive the warn! leg: {seen:?}"
-        );
-    }
-
-    /// Without a dispatcher the sink is stderr — the leg every current
-    /// consumer actually takes, proven end-to-end by the subprocess test in
-    /// `tests/law.rs`.
-    #[test]
-    fn without_a_subscriber_the_sink_is_stderr() {
-        // The unit-test process installs no global subscriber; a scoped one
-        // from a sibling test cannot leak here because `with_default` is
-        // thread-local and this test runs on its own thread.
-        assert_eq!(notice_sink(), NoticeSink::Stderr);
-    }
+    // Both legs of `notice_sink()` are proven end-to-end in `tests/law.rs`,
+    // each in its own subprocess. `has_been_set()` reads a PROCESS-wide flag
+    // that any scoped `with_default` sets for every thread, so a unit test
+    // asserting "no subscriber" in this process would be flaky by
+    // construction — and a recording subscriber here would prove nothing
+    // about `load()`, which it would not drive.
 }

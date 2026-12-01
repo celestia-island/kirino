@@ -735,53 +735,172 @@ fn a_path_cannot_be_both_a_leaf_and_a_section() {
 
 /// | the silent-degradation shape is announced where the process can hear it |
 /// `an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber` |
+/// `an_unset_config_file_variable_is_a_warn_event_with_a_subscriber` |
 ///
 /// Every service in the family calls `load()` before it installs its tracing
 /// subscriber, so a `warn!` alone would be dropped exactly where it matters
-/// (scepter-demo ran eight hours on 2026-12-01 with its chat log silently off).
-/// The notice must therefore reach stderr on its own. A tracing capture cannot
-/// prove a negative ("no subscriber"), so this re-executes the test binary as
-/// a child that installs nothing and reads what the child printed.
+/// (scepter-demo ran eight hours on 2026-12-01 with its chat log silently
+/// off). The notice must reach stderr on its own — and once a subscriber IS
+/// up, it must be an ordinary event instead, never stderr noise.
+///
+/// Both legs are proven in a subprocess, because `has_been_set()` reads a
+/// PROCESS-wide flag that any scoped `with_default` sets for every thread:
+/// an in-process assertion about "no subscriber" would be flaky by
+/// construction, and an in-process recording subscriber would not be driving
+/// the real `load()` path. The child's mode rides an env variable the parent
+/// sets explicitly; the child never sees the parent's `--exact`, and the
+/// parent never infers child mode from its own arguments.
 #[test]
 fn an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber() {
-    const CHILD: &str = "KIRINO_CONFIG_LAW_UNSET_CHILD";
-    const VAR: &str = "KIRINO_CONFIG_LAW_UNSET_VAR";
-    // Both the marker AND the exact-name flag: a marker leaking in from a
-    // parent's environment must not turn the parent test into a silent
-    // no-spawn pass.
-    let child_mode = std::env::var_os(CHILD).is_some() && std::env::args().any(|a| a == "--exact");
-    if child_mode {
-        // Child: a schema whose file comes from a variable that is NOT set,
-        // and no subscriber — the exact production shape.
-        std::env::remove_var(VAR);
-        let schema = Schema::new(vec![KeySpec::plain("a.b").default_value("d")]);
-        let store = ConfigStore::builder()
-            .schema(schema)
-            .file_from_env(VAR)
-            .load()
-            .expect("an unset file variable still loads");
-        assert_eq!(store.plain("a.b").as_deref(), Some("d"));
-        return;
-    }
+    let (_stdout, stderr) = run_unsettled_child(false);
+    assert!(
+        stderr.contains(&format!("{UNSET_VAR} is not set")),
+        "with no subscriber the notice must reach stderr; got:
+{stderr}"
+    );
+}
+
+#[test]
+fn an_unset_config_file_variable_is_a_warn_event_with_a_subscriber() {
+    let (stdout, stderr) = run_unsettled_child(true);
+    assert!(
+        stdout.contains("EVENT: ") && stdout.contains(&format!("{UNSET_VAR} is not set")),
+        "with a subscriber the notice must be a warn event the subscriber sees; got:
+{stdout}
+{stderr}"
+    );
+    assert!(
+        !stderr.contains("no configuration file"),
+        "with a subscriber up the notice must NOT go to stderr; got:
+{stderr}"
+    );
+}
+
+const UNSET_CHILD: &str = "KIRINO_CONFIG_LAW_UNSET_CHILD_MODE";
+const UNSET_VAR: &str = "KIRINO_CONFIG_LAW_UNSET_VAR";
+
+/// Spawn this test binary as a child that loads with `UNSET_VAR` unset, in
+/// the requested subscriber mode, and return (stdout, stderr).
+fn run_unsettled_child(with_subscriber: bool) -> (String, String) {
+    let mode = if with_subscriber {
+        "subscriber"
+    } else {
+        "bare"
+    };
     let exe = std::env::current_exe().expect("test binary path");
     let out = std::process::Command::new(exe)
         .args([
             "--exact",
-            "an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber",
+            "unset_child_mode",
             "--nocapture",
+            "--test-threads=1",
         ])
-        .env(CHILD, "1")
-        .env_remove(VAR)
+        .env(UNSET_CHILD, mode)
+        .env_remove(UNSET_VAR)
         .output()
         .expect("spawn the child");
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
         out.status.success(),
-        "child failed ({:?}):\n{stderr}",
+        "child ({mode}) failed ({:?}):
+{stdout}
+{stderr}",
         out.status
     );
-    assert!(
-        stderr.contains(&format!("{VAR} is not set")),
-        "the notice must reach stderr with no subscriber; got:\n{stderr}"
-    );
+    (stdout, stderr)
+}
+
+/// The child's entry: a test that is never selected by name from the parent,
+/// only through `--exact unset_child_mode`. Returns early when the mode
+/// variable is absent (i.e. when run as part of a normal `cargo test`).
+#[test]
+fn unset_child_mode() {
+    let Some(mode) = std::env::var(UNSET_CHILD).ok() else {
+        return;
+    };
+    std::env::remove_var(UNSET_VAR);
+    let load = || {
+        let store = ConfigStore::builder()
+            .schema(Schema::new(vec![KeySpec::plain("a.b").default_value("d")]))
+            .file_from_env(UNSET_VAR)
+            .load()
+            .expect("an unset file variable still loads");
+        assert_eq!(store.plain("a.b").as_deref(), Some("d"));
+    };
+    match mode.as_str() {
+        // Bare: nothing installed; the notice goes to stderr. The parent
+        // reads it off this child's stderr. Exactly one load, so exactly
+        // one notice.
+        "bare" => load(),
+        // Subscriber installed BEFORE load: the notice must be a warn event
+        // the subscriber sees, and must not touch stderr. The subscriber
+        // echoes what it saw on stdout so the parent can assert on it.
+        "subscriber" => {
+            let seen = RecordingSubscriber::install(|| {
+                let store = ConfigStore::builder()
+                    .schema(Schema::new(vec![KeySpec::plain("a.b").default_value("d")]))
+                    .file_from_env(UNSET_VAR)
+                    .load()
+                    .expect("still loads with a subscriber up");
+                assert_eq!(store.plain("a.b").as_deref(), Some("d"));
+            });
+            // Echo what the subscriber saw so the parent can assert on it.
+            for message in &seen {
+                println!("EVENT: {message}");
+            }
+        }
+        other => panic!("unknown child mode {other:?}"),
+    }
+}
+
+/// The smallest subscriber that records event messages — no
+/// `tracing-subscriber` dependency needed. `install` runs `f` under
+/// `with_default` and hands back every message the events carried.
+struct RecordingSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl RecordingSubscriber {
+    fn install<T>(f: impl FnOnce() -> T) -> Vec<String> {
+        let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sub = Self(messages.clone());
+        tracing::subscriber::with_default(sub, f);
+        let guard = messages.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+}
+
+impl tracing::Subscriber for RecordingSubscriber {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = MessageVisitor(String::new());
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(visitor.0);
+    }
+}
+
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0.push_str(&format!("{value:?}"));
+        }
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0.push_str(value);
+        }
+    }
 }
