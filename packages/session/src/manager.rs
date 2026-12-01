@@ -135,9 +135,23 @@ impl KeySet {
             );
         }
         if ed.verifying_pems.is_empty() {
+            // jsonwebtoken 12 rejects an empty HS secret at construction.
+            // `SessionConfig::new` is infallible on purpose — an empty
+            // secret only leaves a tracing warning behind — so this keyset
+            // keeps that posture: the profile is loud-broken instead of
+            // aborting the process on a config the host used to tolerate.
+            if secret.is_empty() {
+                return Self::Broken(
+                    "the session secret is empty: HS256 cannot be keyed, \
+                     and jsonwebtoken 12 refuses to construct a key from it"
+                        .into(),
+                );
+            }
             return Self::SharedSecret {
-                encoding: EncodingKey::from_secret(secret.as_bytes()),
-                decoding: DecodingKey::from_secret(secret.as_bytes()),
+                encoding: EncodingKey::from_secret(secret.as_bytes())
+                    .expect("the empty case is routed to Broken above"),
+                decoding: DecodingKey::from_secret(secret.as_bytes())
+                    .expect("the empty case is routed to Broken above"),
             };
         }
         let mut decoding = Vec::with_capacity(ed.verifying_pems.len());
@@ -731,6 +745,41 @@ impl TokenManager {
 mod tests {
     use super::*;
 
+    fn claims() -> TokenClaims {
+        TokenClaims::new(
+            uuid::Uuid::new_v4(),
+            "u".into(),
+            TokenType::Access,
+            3_600,
+            "kirino",
+        )
+    }
+
+    #[test]
+    fn an_empty_secret_becomes_a_loud_broken_keyset() {
+        // SessionConfig::new is infallible on purpose (an empty secret
+        // only warns), and jsonwebtoken 12 refuses to key from empty
+        // material — the keyset resolves to Broken and every operation
+        // reports the same reason instead of aborting the process.
+        let manager = TokenManager::new(SessionConfig::new(""));
+        let err = manager
+            .sign(&claims())
+            .expect_err("an empty secret must refuse to sign");
+        assert!(
+            format!("{err}").contains("session secret is empty"),
+            "unexpected error: {err}"
+        );
+        assert!(manager.verify("anything").is_err());
+        assert!(manager.jwks()["keys"].as_array().is_some());
+    }
+
+    #[test]
+    fn a_present_secret_keys_the_shared_profile() {
+        let manager = TokenManager::new(SessionConfig::new("a-plain-secret-long-enough"));
+        let signed = manager.sign(&claims()).expect("a present secret signs");
+        assert!(manager.verify(&signed).is_ok());
+    }
+
     /// Static throwaway keypairs (openssl genpkey -algorithm ed25519),
     /// fixtures for tests only — no deployment uses them.
     const ED_PRIV_A: &str = concat!(
@@ -1217,7 +1266,7 @@ mod tests {
         validation.leeway = 0;
         assert!(jsonwebtoken::decode::<TokenClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret").expect("non-empty test secret"),
             &validation,
         )
         .is_err());

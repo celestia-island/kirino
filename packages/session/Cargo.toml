@@ -25,7 +25,7 @@ workspace = true
 serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"
 base64 = "^0.22"
-jsonwebtoken = { version = "^11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "^12", features = ["rust_crypto"] }
 uuid = { version = "^1", features = ["v4", "v7", "serde"] }
 chrono = { version = "^0.4", features = ["serde"] }
 tokio = { version = "^1", features = ["sync", "rt"] }
@@ -37,7 +37,7 @@ hex = "^0.4"
 # The browser-session orchestration (`relay_session`) runs the relying-
 # party core, which lives in the root crate. Session is a layer above
 # kirino, never the reverse (the root does not depend on this crate).
-kirino = { path = "../..", version = "0.10", features = ["auth-oauth"], optional = true }
+kirino = { path = "../..", version = "0.11", features = ["auth-oauth"], optional = true }
 # Session lifetimes read from one explicit configuration file. Optional so a
 # host that configures the session from the environment keeps its tree.
 kirino-config = { path = "../config", version = "0.9", optional = true }

@@ -40,11 +40,20 @@ pub enum LocalJwtError {
 
 impl LocalJwt {
     /// 以对称密钥构造（HS256）。密钥材料由调用方派生与保管。
+    ///
+    /// # Panics
+    ///
+    /// jsonwebtoken 12 拒绝空密钥（InvalidKeyFormat）：`secret` 为空时本函数
+    /// panic。空材料只可能是派生逻辑的 Bug（访客票据的种子恒为 32 字节），
+    /// 属调用方错误而非运行期条件——与 `SessionConfig::new` 刻意不失败、由
+    /// 调用面报错的分工一致。
     pub fn from_secret(secret: impl Into<Vec<u8>>) -> Self {
         let secret = secret.into();
         Self {
-            encoding: EncodingKey::from_secret(&secret),
-            decoding: DecodingKey::from_secret(&secret),
+            encoding: EncodingKey::from_secret(&secret)
+                .expect("LocalJwt secret material must be non-empty"),
+            decoding: DecodingKey::from_secret(&secret)
+                .expect("LocalJwt secret material must be non-empty"),
         }
     }
 
@@ -93,6 +102,39 @@ impl LocalJwt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "LocalJwt secret material must be non-empty")]
+    fn an_empty_secret_material_panics() {
+        // jsonwebtoken 12 rejects empty HMAC key material; the contract
+        // documented on `from_secret` pins the panic instead of letting a
+        // silently-unkeyed ticket mint happen.
+        LocalJwt::from_secret(Vec::<u8>::new());
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct TestClaims {
+        sub: String,
+        exp: i64,
+    }
+
+    impl ExpClaims for TestClaims {
+        fn exp(&self) -> i64 {
+            self.exp
+        }
+    }
+
+    #[test]
+    fn non_empty_material_signs_and_verifies() {
+        let jwt = LocalJwt::from_secret([7u8; 32]);
+        let claims = TestClaims {
+            sub: "u".into(),
+            exp: 9_999_999_999,
+        };
+        let token = jwt.sign(&claims).expect("sign");
+        let round: TestClaims = jwt.verify_lenient(&token).expect("verify");
+        assert_eq!(round, claims);
+    }
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
     struct AppClaims {

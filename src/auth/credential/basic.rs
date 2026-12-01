@@ -106,8 +106,12 @@ impl JwtManager {
              must supply a shared RevocationBackend for cross-replica revocation"
         );
         Ok(Self {
-            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+            // jsonwebtoken 12 made the key constructors fallible (an empty
+            // secret is rejected as InvalidKeyFormat); `new` already fails
+            // for short secrets, so the zero-length case rides the same
+            // anyhow channel.
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())?,
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())?,
             expiration_hours,
             revocation: Arc::new(MemoryRevocationBackend::default()),
         })

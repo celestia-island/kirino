@@ -70,19 +70,12 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 #
-# RUSTSEC-2023-0071 (rsa, Marvin Attack): pulled in by jsonwebtoken 11's
-#   rust_crypto feature for RS256/RS384/RS512 signing support. kirino only
-#   issues HS256 tokens (Validation::new(Algorithm::HS256)) and never calls
-#   the RSA decrypt/unpadding path the timing side channel applies to.
-#   Tracked upstream: https://github.com/RustCrypto/RSA/issues/626
-#
-# RUSTSEC-2026-0387 (constant-time ops timing variability): pulled in by
-#   jsonwebtoken 11 → p256 0.13 → elliptic-curve → crypto-bigint 0.5.5.
-#   Same chain and same disposition as evernight's P0-E closure (#359:
-#   risk accepted, re-review below) — kirino's token paths never exercise
-#   the ECDSA scalar arithmetic the advisory applies to (HS256-only, same
-#   reasoning as RUSTSEC-2023-0071 above). RE-REVIEW: 2026-12-01
-#   (aligned with evernight).
+# RUSTSEC-2023-0071 (rsa) and RUSTSEC-2026-0387 (crypto-bigint) rode
+#   jsonwebtoken 11's rust_crypto feature; both leave the ADVISORY list
+#   with the jsonwebtoken 12 bump (rsa 0.10.0 and crypto-bigint 0.7.11
+#   are past their patch lines), so the ignore entries were removed as
+#   dead on 2026-12-01. If a future feature re-introduces a vulnerable
+#   line, re-add the entries with a fresh analysis.
 #
 # RUSTSEC-2026-0543 (chrono unmaintained, issued 2026-11-17): chrono is a direct
 #   dependency while the family migration to jiff is in flight (plan:
@@ -91,8 +84,6 @@ feature-depth = 1
 #   wave by wave. Remove this ignore when this repository's last direct chrono
 #   declaration is gone. EXPIRY: 2027-01-31.
 ignore = [
-    "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0543",
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
