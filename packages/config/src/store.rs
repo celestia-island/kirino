@@ -152,16 +152,38 @@ impl ConfigStoreBuilder {
             identity.as_ref(),
         )?);
 
-        tracing::info!(
-            keys = schema.keys().len(),
-            file = file
-                .as_ref()
-                .map_or_else(|| "<none>".to_string(), |p| p.display().to_string()),
-            identity = identity
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |id| id.source().as_str()),
-            "configuration loaded"
-        );
+        // A deployment that names its file through an env variable and then
+        // leaves that variable unset gets every key on its default with no
+        // file — and until now, no word either. That is the shape a rollout
+        // drifts into when it forgets to carry the file (scepter-demo ran
+        // eight hours on 2026-12-01 with its chat log and catalog source
+        // silently off). A caller that never named a file at all (tests,
+        // `.file(&path)` only) is not this case and stays at info.
+        let file_display = file
+            .as_ref()
+            .map_or_else(|| "<none>".to_string(), |p| p.display().to_string());
+        let identity_source = identity
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |id| id.source().as_str());
+        let degraded = self
+            .file_env
+            .filter(|_| startup_is_degraded(file.as_deref(), self.file_env));
+        if let Some(env_name) = degraded {
+            tracing::warn!(
+                keys = schema.keys().len(),
+                env = env_name,
+                identity = identity_source,
+                "no configuration file: every key is on its built-in default \
+                 (set {env_name}=/path/to/the-file.toml to supply values)"
+            );
+        } else {
+            tracing::info!(
+                keys = schema.keys().len(),
+                file = file_display,
+                identity = identity_source,
+                "configuration loaded"
+            );
+        }
 
         Ok(ConfigStore {
             schema,
@@ -171,6 +193,15 @@ impl ConfigStoreBuilder {
             last_seen: RwLock::new(None),
         })
     }
+}
+
+/// Whether a load landed in the silent-degradation shape: the builder named
+/// its file through an env variable, and that variable was left unset. A
+/// caller that never named a file (tests, `.file(&path)` only) is not this
+/// case. Pure, so the rule is testable without a tracing capture.
+#[must_use]
+fn startup_is_degraded(file: Option<&Path>, file_env: Option<&str>) -> bool {
+    file.is_none() && file_env.is_some()
 }
 
 impl Snapshot {
@@ -657,4 +688,32 @@ fn count_changes(previous: &Snapshot, current: &Snapshot) -> usize {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod startup_notice_tests {
+    use super::startup_is_degraded;
+    use std::path::Path;
+
+    /// The shape a rollout drifts into: the variable was named, never set.
+    #[test]
+    fn a_named_but_unset_file_env_is_degraded() {
+        assert!(startup_is_degraded(None, Some("SCEPTER_CONFIG")));
+    }
+
+    /// A file that was read is the ordinary load, never a warning.
+    #[test]
+    fn a_read_file_is_not_degraded() {
+        assert!(!startup_is_degraded(
+            Some(Path::new("/etc/x.toml")),
+            Some("SCEPTER_CONFIG")
+        ));
+    }
+
+    /// A caller that never named a file at all (`.file(&path)` only, or a
+    /// bare schema) is not the deployment shape and must not be warned about.
+    #[test]
+    fn an_unnamed_file_env_is_not_degraded() {
+        assert!(!startup_is_degraded(None, None));
+    }
 }
