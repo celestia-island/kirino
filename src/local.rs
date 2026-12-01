@@ -39,9 +39,14 @@ pub enum LocalJwtError {
 }
 
 impl LocalJwt {
-    /// 以对称密钥构造（HS256）。密钥材料由调用方派生与保管；jsonwebtoken
-    /// 12 起拒绝空密钥（InvalidKeyFormat），而派生材料恒为定长非空——空串
-    /// 只可能是调用方Bug，故在此显式断言而不是把 Result 传染给调用方。
+    /// 以对称密钥构造（HS256）。密钥材料由调用方派生与保管。
+    ///
+    /// # Panics
+    ///
+    /// jsonwebtoken 12 拒绝空密钥（InvalidKeyFormat）：`secret` 为空时本函数
+    /// panic。空材料只可能是派生逻辑的 Bug（访客票据的种子恒为 32 字节），
+    /// 属调用方错误而非运行期条件——与 `SessionConfig::new` 刻意不失败、由
+    /// 调用面报错的分工一致。
     pub fn from_secret(secret: impl Into<Vec<u8>>) -> Self {
         let secret = secret.into();
         Self {

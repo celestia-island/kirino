@@ -135,15 +135,23 @@ impl KeySet {
             );
         }
         if ed.verifying_pems.is_empty() {
-            // jsonwebtoken 12 rejects an empty HS secret at construction;
-            // the session secret is operator-provisioned and non-empty by
-            // the time the keyset resolves (an empty one fails earlier in
-            // the config path), so the fallible form is unwrapped here.
+            // jsonwebtoken 12 rejects an empty HS secret at construction.
+            // `SessionConfig::new` is infallible on purpose — an empty
+            // secret only leaves a tracing warning behind — so this keyset
+            // keeps that posture: the profile is loud-broken instead of
+            // aborting the process on a config the host used to tolerate.
+            if secret.is_empty() {
+                return Self::Broken(
+                    "the session secret is empty: HS256 cannot be keyed, \
+                     and jsonwebtoken 12 refuses to construct a key from it"
+                        .into(),
+                );
+            }
             return Self::SharedSecret {
                 encoding: EncodingKey::from_secret(secret.as_bytes())
-                    .expect("session secret must be non-empty"),
+                    .expect("the empty case is routed to Broken above"),
                 decoding: DecodingKey::from_secret(secret.as_bytes())
-                    .expect("session secret must be non-empty"),
+                    .expect("the empty case is routed to Broken above"),
             };
         }
         let mut decoding = Vec::with_capacity(ed.verifying_pems.len());
