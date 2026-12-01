@@ -763,8 +763,9 @@ fn an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber() {
 #[test]
 fn an_unset_config_file_variable_is_a_warn_event_with_a_subscriber() {
     let (stdout, stderr) = run_unsettled_child(true);
-    // One assertion, not two: libtest's own harness prints to stdout too, so
-    // "EVENT: " alone proves nothing — the whole echoed line must be there.
+    // This stdout check is ONE match, not two: libtest's own harness prints
+    // to stdout too, so "EVENT: " alone proves nothing — the whole echoed
+    // line must be there. (The stderr check below is the second, separate guard.)
     assert!(
         stdout.contains(&format!(
             "EVENT: no configuration file: {UNSET_VAR} is not set"
