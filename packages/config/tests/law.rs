@@ -732,3 +732,52 @@ fn a_path_cannot_be_both_a_leaf_and_a_section() {
     let legal = Schema::new(vec![KeySpec::plain("a.b"), KeySpec::plain("a.c")]);
     assert!(legal.validate().is_ok());
 }
+
+/// | the silent-degradation shape is announced where the process can hear it |
+/// `an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber` |
+///
+/// Every service in the family calls `load()` before it installs its tracing
+/// subscriber, so a `warn!` alone would be dropped exactly where it matters
+/// (scepter-demo ran eight hours on 2026-12-01 with its chat log silently off).
+/// The notice must therefore reach stderr on its own. A tracing capture cannot
+/// prove a negative ("no subscriber"), so this re-executes the test binary as
+/// a child that installs nothing and reads what the child printed.
+#[test]
+fn an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber() {
+    const CHILD: &str = "KIRINO_CONFIG_LAW_UNSET_CHILD";
+    const VAR: &str = "KIRINO_CONFIG_LAW_UNSET_VAR";
+    if std::env::var_os(CHILD).is_some() {
+        // Child: a schema whose file comes from a variable that is NOT set,
+        // and no subscriber — the exact production shape.
+        std::env::remove_var(VAR);
+        let schema = Schema::new(vec![KeySpec::plain("a.b").default_value("d")]);
+        let store = ConfigStore::builder()
+            .schema(schema)
+            .file_from_env(VAR)
+            .load()
+            .expect("an unset file variable still loads");
+        assert_eq!(store.plain("a.b").as_deref(), Some("d"));
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "an_unset_config_file_variable_is_announced_on_stderr_without_a_subscriber",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove(VAR)
+        .output()
+        .expect("spawn the child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed ({:?}):\n{stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains(&format!("{VAR} is not set")),
+        "the notice must reach stderr with no subscriber; got:\n{stderr}"
+    );
+}

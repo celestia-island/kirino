@@ -159,30 +159,37 @@ impl ConfigStoreBuilder {
         // eight hours on 2026-12-01 with its chat log and catalog source
         // silently off). A caller that never named a file at all (tests,
         // `.file(&path)` only) is not this case and stays at info.
+        //
+        // Every current consumer calls `load()` before it installs its own
+        // tracing subscriber, so a plain `warn!` here would be dropped on
+        // the floor exactly where it is needed. Hence the fallback: with no
+        // subscriber set, the same line goes to stderr, which every process
+        // and every supervisor (malkuth's pod forwarder included) does carry.
         let file_display = file
             .as_ref()
             .map_or_else(|| "<none>".to_string(), |p| p.display().to_string());
         let identity_source = identity
             .as_ref()
             .map_or_else(|| "none".to_string(), |id| id.source().as_str());
-        let degraded = self
-            .file_env
-            .filter(|_| startup_is_degraded(file.as_deref(), self.file_env));
-        if let Some(env_name) = degraded {
-            tracing::warn!(
-                keys = schema.keys().len(),
-                env = env_name,
-                identity = identity_source,
-                "no configuration file: every key is on its built-in default \
-                 (set {env_name}=/path/to/the-file.toml to supply values)"
-            );
-        } else {
-            tracing::info!(
+        match startup_notice(file.as_deref(), self.file_env) {
+            Some(notice) => {
+                if tracing::dispatcher::has_been_set() {
+                    tracing::warn!(
+                        keys = schema.keys().len(),
+                        env = self.file_env.unwrap_or_default(),
+                        identity = identity_source,
+                        "{notice}"
+                    );
+                } else {
+                    eprintln!("{notice}");
+                }
+            }
+            None => tracing::info!(
                 keys = schema.keys().len(),
                 file = file_display,
                 identity = identity_source,
                 "configuration loaded"
-            );
+            ),
         }
 
         Ok(ConfigStore {
@@ -195,13 +202,25 @@ impl ConfigStoreBuilder {
     }
 }
 
-/// Whether a load landed in the silent-degradation shape: the builder named
-/// its file through an env variable, and that variable was left unset. A
-/// caller that never named a file (tests, `.file(&path)` only) is not this
-/// case. Pure, so the rule is testable without a tracing capture.
+/// The line to emit at startup when a load landed in the silent-degradation
+/// shape: the builder named its file through an env variable, and that
+/// variable was left unset. `None` for any other shape — a file was read, or
+/// the caller never named one (tests, `.file(&path)` only). Pure, so the
+/// rule and the wording are testable without a tracing capture.
+///
+/// The wording says "is not set" on purpose: a variable that IS set but
+/// names a path that does not exist is the other shape entirely — the store
+/// refuses to read it and the caller exits `EX_CONFIG`.
 #[must_use]
-fn startup_is_degraded(file: Option<&Path>, file_env: Option<&str>) -> bool {
-    file.is_none() && file_env.is_some()
+fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String> {
+    let env_name = file_env?;
+    if file.is_some() {
+        return None;
+    }
+    Some(format!(
+        "no configuration file: {env_name} is not set, so every key is on its \
+         built-in default (set {env_name}=/path/to/the-file.toml to supply values)"
+    ))
 }
 
 impl Snapshot {
@@ -692,28 +711,41 @@ fn count_changes(previous: &Snapshot, current: &Snapshot) -> usize {
 
 #[cfg(test)]
 mod startup_notice_tests {
-    use super::startup_is_degraded;
+    use super::startup_notice;
     use std::path::Path;
 
     /// The shape a rollout drifts into: the variable was named, never set.
     #[test]
-    fn a_named_but_unset_file_env_is_degraded() {
-        assert!(startup_is_degraded(None, Some("SCEPTER_CONFIG")));
+    fn a_named_but_unset_file_env_announces_itself() {
+        let notice = startup_notice(None, Some("SCEPTER_CONFIG")).expect("a notice");
+        assert!(notice.starts_with("no configuration file:"), "{notice}");
+        assert!(
+            notice.contains("SCEPTER_CONFIG is not set"),
+            "must name the variable and say it is unset: {notice}"
+        );
+        assert!(
+            notice.contains("built-in default"),
+            "must state the consequence: {notice}"
+        );
+        assert!(
+            notice.contains("SCEPTER_CONFIG="),
+            "must show how to fix it: {notice}"
+        );
     }
 
-    /// A file that was read is the ordinary load, never a warning.
+    /// A file that was read is the ordinary load — no notice.
     #[test]
-    fn a_read_file_is_not_degraded() {
-        assert!(!startup_is_degraded(
-            Some(Path::new("/etc/x.toml")),
-            Some("SCEPTER_CONFIG")
-        ));
+    fn a_read_file_is_silent() {
+        assert_eq!(
+            startup_notice(Some(Path::new("/etc/x.toml")), Some("SCEPTER_CONFIG")),
+            None
+        );
     }
 
     /// A caller that never named a file at all (`.file(&path)` only, or a
     /// bare schema) is not the deployment shape and must not be warned about.
     #[test]
-    fn an_unnamed_file_env_is_not_degraded() {
-        assert!(!startup_is_degraded(None, None));
+    fn an_unnamed_file_env_is_silent() {
+        assert_eq!(startup_notice(None, None), None);
     }
 }
