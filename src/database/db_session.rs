@@ -1,4 +1,8 @@
 use anyhow::Result;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use uuid::Uuid;
 
 use async_trait::async_trait;
@@ -10,41 +14,267 @@ use crate::{
     rbac::store::persistence::{PersistentSessionStore, SessionRow},
 };
 
+/// Subject-version anchor table (schema contract).
+///
+/// ```sql
+/// CREATE TABLE IF NOT EXISTS kirino_subject_versions (
+///     subject_id TEXT PRIMARY KEY,
+///     version    BIGINT NOT NULL,
+///     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+/// );
+/// ```
+///
+/// This is where a subject's *current* version lives. It used to be inferred
+/// from the subject's session rows, which cannot work: the kill switch deletes
+/// every one of those rows, so the counter it had just written was deleted with
+/// them, `current_version` fell back to 0, and a session the caller already
+/// held (`version == 0`) still compared as not-stale. A separate anchor row
+/// survives the delete, and the row-count-independent bump below is what makes
+/// revocation reach a session that is no longer in the table.
+pub const SUBJECT_VERSIONS_TABLE: &str = "kirino_subject_versions";
+
+/// Transaction-scoped advisory lock key serialising the schema warm-up across
+/// replicas booting together (spelled `kirino` + `sv` in ASCII; arbitrary, it
+/// only has to be stable and not collide with another advisory-lock user in
+/// the same database).
+///
+/// Mirrors `db_consumable` / `db_totp_replay`: `CREATE TABLE IF NOT EXISTS` is
+/// not safe against concurrent creators, and replicas booting together is
+/// exactly the deployment this store exists for.
+const SCHEMA_WARMUP_LOCK_KEY: i64 = 0x6b69_7269_6e6f_5f73;
+
 #[derive(Debug, Clone)]
 pub struct DbSessionStore {
     conn: PgExecutor,
+    /// Shared so cloning the store does not re-run the warm-up on every
+    /// replica-local copy; this is a process-local latch, not a durability
+    /// boundary.
+    schema_ready: Arc<AtomicBool>,
 }
 
 impl DbSessionStore {
     pub fn new(conn: PgExecutor) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            schema_ready: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    /// Deletes every session row of `subject_id` and reports how many were
-    /// deleted. One statement, so replicas revoking the same subject
-    /// concurrently cannot interleave a read of the ids with the delete.
-    async fn delete_sessions_of(conn: &PgExecutor, subject_id: &str) -> Result<usize> {
+    /// Creates the anchor table if it is absent. Idempotent and safe to call
+    /// from several replicas at once: the DDL runs inside a transaction that
+    /// first takes a transaction-scoped advisory lock, so the replicas
+    /// serialise and the losers find the table already there.
+    ///
+    /// The advisory lock is selected as `::text`. Without the cast PostgreSQL
+    /// hands back a `VOID` column, which the driver cannot decode - the defect
+    /// that keeps `db_totp_replay`'s warm-up from running at all.
+    ///
+    /// Hosts do not have to call this: the store runs it lazily the first time
+    /// it touches the anchor, so a host that upgraded without adding a
+    /// migration still works. Call it explicitly at boot to pay the cost once,
+    /// ahead of traffic.
+    ///
+    /// # Errors
+    ///
+    /// The database error when the DDL fails.
+    pub async fn ensure_schema(&self) -> Result<()> {
+        if self.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut txn = self.conn.begin().await?;
+        txn.execute(&raw::sql(
+            "SELECT pg_advisory_xact_lock($1)::text AS locked",
+            vec![Value::I64(SCHEMA_WARMUP_LOCK_KEY)],
+        ))
+        .await?;
+        txn.execute(&raw::sql(
+            format!(
+                "CREATE TABLE IF NOT EXISTS {SUBJECT_VERSIONS_TABLE} ( \
+                    subject_id TEXT PRIMARY KEY, \
+                    version BIGINT NOT NULL, \
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() \
+                )"
+            ),
+            Vec::new(),
+        ))
+        .await?;
+        txn.commit().await?;
+        self.schema_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Runs [`ensure_schema`](Self::ensure_schema) once per store instance,
+    /// before any statement that touches the anchor table.
+    ///
+    /// Security semantics: a failed warm-up propagates. It must not be skipped
+    /// to "keep the store usable", because the next statement would then fail
+    /// anyway - and failing here names the cause.
+    async fn ensure_anchor(&self) -> Result<()> {
+        self.ensure_schema().await
+    }
+
+    /// Reads the subject's anchored version; `Ok(None)` means no bump has ever
+    /// been recorded for that subject.
+    ///
+    /// This is the only authority for [`bump_version`](PersistentSessionStore::bump_version);
+    /// it does not depend on the subject having any session rows.
+    async fn read_anchor(&self, subject_id: &str) -> Result<Option<u64>> {
+        self.ensure_anchor().await?;
         let cmd = raw::sql(
-            "DELETE FROM rbac_sessions WHERE subject_id = $1",
+            format!("SELECT version FROM {SUBJECT_VERSIONS_TABLE} WHERE subject_id = $1"),
             vec![Value::Text(subject_id.to_string())],
         );
-        let deleted = raw::affected(&conn.execute(&cmd).await?);
-        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+        match raw::first_row(&self.conn.execute(&cmd).await?) {
+            Some((columns, row)) => {
+                let version = raw::as_i64(raw::cell(columns, row, "version")?)?;
+                Ok(Some(u64::try_from(version).map_err(|_| {
+                    anyhow::anyhow!(
+                        "negative anchored version {version} for subject {subject_id:?}"
+                    )
+                })?))
+            }
+            None => Ok(None),
+        }
     }
 }
 
-/// The `INSERT` used by [`DbSessionStore::save_session`], alone so a test can
-/// check its shape without a database.
+/// The columns `save_session` writes, in binding order.
 ///
-/// One column list, one placeholder per column: `$5` is the row's `version`
-/// and `$7` its `created_at`. The row's own timestamps are authoritative - a
-/// `NOW()` in the `created_at` slot would silently re-date a session that was
-/// restored from elsewhere - and `updated_at` is the only column left to the
-/// database.
+/// Kept next to the statement (and checked by an offline test) because the
+/// defect this replaces was exactly a mismatch between this list and the value
+/// list: six columns named, seven expressions supplied.
+const SAVE_SESSION_COLUMNS: [&str; 7] = [
+    "id",
+    "subject_id",
+    "active_roles",
+    "context",
+    "version",
+    "expires_at",
+    "created_at",
+];
+
+/// What the values of [`save_session_sql`] must be, position by position.
+///
+/// `$n` means "bind the n-th bound parameter", and the entries are ordered so
+/// that column *i* and value *i* pair up: `version` gets `$5` and `created_at`
+/// gets `$7`. A statement that binds the same parameters in a different order
+/// (say `$7, $6, $5`) is still arity-correct and still uses each placeholder
+/// once, so only an **ordered** comparison catches it - which is what this
+/// list makes possible. `NOW()` is a deliberate marker: a database-side default
+/// in this statement would re-date a restored session.
+#[cfg(test)]
+const SAVE_SESSION_VALUES: [&str; 7] = ["$1", "$2", "$3", "$4", "$5", "$6", "$7"];
+
+/// The `INSERT` used by [`DbSessionStore::save_session`].
+///
+/// One column list, one placeholder per column, in the same order as
+/// [`SAVE_SESSION_COLUMNS`] / [`SAVE_SESSION_VALUES`]. The row's own timestamps
+/// are authoritative - a `NOW()` in the `created_at` slot would silently re-date
+/// a session that was restored from elsewhere - and `updated_at` is the only
+/// column left to the database.
 fn save_session_sql() -> String {
-    "INSERT INTO rbac_sessions (id, subject_id, active_roles, context, version, expires_at, \
-     created_at) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)"
-        .to_string()
+    format!(
+        "INSERT INTO rbac_sessions ({}) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)",
+        SAVE_SESSION_COLUMNS.join(", ")
+    )
+}
+
+/// Checks a `save_session`-shaped `INSERT` against the expected sequences and
+/// returns the reason it is wrong, or `Ok(())`.
+///
+/// Split out from the test so the test's own coverage can be checked: a checker
+/// that accepts everything is worse than no checker, so a meta-test feeds it
+/// broken statements and requires a complaint. Every comparison is **ordered**:
+/// equal counts with swapped placeholders is the failure mode an unordered set
+/// comparison walks straight past.
+#[cfg(test)]
+fn check_save_session_sql(
+    sql: &str,
+    expected_columns: &[&str],
+    expected_values: &[&str],
+) -> std::result::Result<(), String> {
+    let open = sql
+        .find('(')
+        .ok_or_else(|| format!("no column list in {sql}"))?;
+    let close = open
+        + sql[open..]
+            .find(')')
+            .ok_or_else(|| format!("unterminated column list in {sql}"))?;
+    let columns: Vec<&str> = sql[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    if columns != expected_columns {
+        return Err(format!(
+            "columns must be exactly {expected_columns:?} in that order, got {columns:?}: {sql}"
+        ));
+    }
+
+    let values_at = sql
+        .find("VALUES")
+        .ok_or_else(|| format!("no VALUES clause in {sql}"))?;
+    let values = &sql[values_at + "VALUES".len()..];
+    if values.to_ascii_uppercase().contains("NOW()") {
+        return Err(format!(
+            "no column may be overridden by a database-side default: {sql}"
+        ));
+    }
+    let placeholders: Vec<String> = values
+        .split(['(', ')'])
+        .flat_map(|group| group.split(','))
+        .map(|item| item.trim().trim_end_matches("::jsonb").trim())
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if placeholders.len() != expected_values.len() {
+        return Err(format!(
+            "column list and VALUES must have the same arity: {columns:?} vs {placeholders:?}"
+        ));
+    }
+    for (index, (column, (got, want))) in columns
+        .iter()
+        .zip(placeholders.iter().zip(expected_values.iter()))
+        .enumerate()
+    {
+        if got != want {
+            return Err(format!(
+                "column {column:?} (position {}) must bind {want}, got {got:?}: {sql}",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The anchor `UPSERT`: writes `version` for `subject_id`, never moving it
+/// backwards.
+///
+/// `GREATEST(existing, excluded)` is what keeps two concurrent bumps from
+/// undoing each other: both compute `current + 1` from the same read, and the
+/// loser must not write the lower value over the winner's.
+fn anchor_upsert_sql(subject_id: &str, version: u64) -> lacrymira::Command {
+    raw::sql(
+        format!(
+            "INSERT INTO {SUBJECT_VERSIONS_TABLE} (subject_id, version) VALUES ($1, $2) \
+             ON CONFLICT (subject_id) DO UPDATE SET \
+                version = GREATEST({SUBJECT_VERSIONS_TABLE}.version, EXCLUDED.version), \
+                updated_at = NOW()"
+        ),
+        vec![
+            Value::Text(subject_id.to_string()),
+            Value::I64(i64::try_from(version).unwrap_or(i64::MAX)),
+        ],
+    )
+}
+
+/// `DELETE` every session row of `subject_id`; the reply reports how many.
+fn delete_sessions_sql(subject_id: &str) -> lacrymira::Command {
+    raw::sql(
+        "DELETE FROM rbac_sessions WHERE subject_id = $1",
+        vec![Value::Text(subject_id.to_string())],
+    )
 }
 
 #[async_trait]
@@ -157,13 +387,27 @@ impl PersistentSessionStore for DbSessionStore {
         Ok(n as usize)
     }
 
+    /// Reads the subject's *current* version from the anchor table and reports
+    /// it as a metadata row.
+    ///
+    /// The subject's latest session row is still returned (callers use it for
+    /// the id and roles), but its `version` field is overwritten with the
+    /// anchored value. The anchor, not the session row, is the authority: the
+    /// row's own version is what the session was minted with, which is
+    /// deliberately different from - and older than - the current version
+    /// after a bump.
+    ///
+    /// `Ok(None)` means the subject has never been bumped *and* has no session
+    /// row; a subject with rows but no anchor reports those rows with
+    /// version 0, which is the same "no invalidation yet" reading.
     async fn load_session_metadata(&self, subject_id: &str) -> Result<Option<SessionRow>> {
+        let anchored = self.read_anchor(subject_id).await?;
         let cmd = raw::sql(
             "SELECT id, subject_id, active_roles, context, version, expires_at, created_at FROM rbac_sessions WHERE subject_id = $1 ORDER BY created_at DESC LIMIT 1",
             vec![Value::Text(subject_id.to_string())],
         );
         if let Some((columns, row)) = raw::first_row(&self.conn.execute(&cmd).await?) {
-            let version: i64 = raw::as_i64(raw::cell(columns, row, "version")?)?;
+            let row_version: i64 = raw::as_i64(raw::cell(columns, row, "version")?)?;
             Ok(Some(SessionRow {
                 id: raw::as_uuid(raw::cell(columns, row, "id")?)?,
                 subject_id: raw::as_text(raw::cell(columns, row, "subject_id")?)?,
@@ -175,7 +419,7 @@ impl PersistentSessionStore for DbSessionStore {
                 context: raw::as_opt_text(raw::cell(columns, row, "context")?)?
                     .map(|s| serde_json::from_str(&s))
                     .transpose()?,
-                version: version as u64,
+                version: anchored.unwrap_or(u64::try_from(row_version).unwrap_or(0)),
                 expires_at: chrono::DateTime::parse_from_rfc3339(&raw::as_text(raw::cell(
                     columns,
                     row,
@@ -190,19 +434,27 @@ impl PersistentSessionStore for DbSessionStore {
                 .with_timezone(&chrono::Utc),
             }))
         } else {
-            Ok(None)
+            // No session row: the anchor alone is the answer. Without one the
+            // subject has never been bumped, which reads as version 0.
+            Ok(anchored.map(|version| SessionRow {
+                id: Uuid::nil(),
+                subject_id: subject_id.to_string(),
+                active_roles: Vec::new(),
+                context: None,
+                version,
+                expires_at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                created_at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+            }))
         }
     }
 
+    /// Writes the subject's anchor. Never moves it backwards, and does not
+    /// touch session rows.
     async fn bump_version(&self, subject_id: &str, version: u64) -> Result<()> {
-        let cmd = raw::sql(
-            "UPDATE rbac_sessions SET version = $1 WHERE subject_id = $2",
-            vec![
-                Value::I64(version as i64),
-                Value::Text(subject_id.to_string()),
-            ],
-        );
-        self.conn.execute(&cmd).await?;
+        self.ensure_anchor().await?;
+        self.conn
+            .execute(&anchor_upsert_sql(subject_id, version))
+            .await?;
         Ok(())
     }
 
@@ -210,35 +462,29 @@ impl PersistentSessionStore for DbSessionStore {
     /// revoking at once cannot race between a read of the ids and a delete of
     /// them.
     async fn end_sessions_for_subject(&self, subject_id: &str) -> Result<usize> {
-        Self::delete_sessions_of(&self.conn, subject_id).await
+        let deleted = raw::affected(&self.conn.execute(&delete_sessions_sql(subject_id)).await?);
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 
-    /// Both halves of a revocation in one transaction: the subject's rows go
-    /// and the version lands, or neither happens.
+    /// Both halves of a revocation in one transaction: the subject's session
+    /// rows go and the subject's anchor advances, or neither happens.
     ///
-    /// The atomicity is the point. A client holding a session reloads it by id,
-    /// so only the delete alone would look sufficient - but a replica that had
-    /// already loaded the row keeps honouring it until it compares versions, and
-    /// an uncommitted-or-half-applied pair leaves exactly that gap open. One
-    /// commit closes both.
+    /// The two statements are not interchangeable and neither is redundant.
+    /// The `DELETE` is what makes the session unreachable by id on every
+    /// replica. The anchor `UPSERT` is what makes a session that a caller (or
+    /// another replica) already holds - and that therefore never re-reads the
+    /// row - compare as stale, which is the case the delete alone cannot
+    /// reach. Writing the anchor *before* the delete would be fine for the
+    /// same reason; what would not be fine is writing it onto the rows being
+    /// deleted, which is the defect this replaces: `UPDATE ... WHERE
+    /// subject_id` after `DELETE ... WHERE subject_id` matches nothing.
     async fn end_sessions_and_bump_version(&self, subject_id: &str, version: u64) -> Result<usize> {
+        self.ensure_anchor().await?;
         let mut txn = self.conn.begin().await?;
-        let delete = raw::sql(
-            "DELETE FROM rbac_sessions WHERE subject_id = $1",
-            vec![Value::Text(subject_id.to_string())],
-        );
-        let ended =
-            usize::try_from(raw::affected(&txn.execute(&delete).await?)).unwrap_or(usize::MAX);
-        let bump = raw::sql(
-            "UPDATE rbac_sessions SET version = $1 WHERE subject_id = $2",
-            vec![
-                Value::I64(version as i64),
-                Value::Text(subject_id.to_string()),
-            ],
-        );
-        txn.execute(&bump).await?;
+        let ended = raw::affected(&txn.execute(&delete_sessions_sql(subject_id)).await?);
+        txn.execute(&anchor_upsert_sql(subject_id, version)).await?;
         txn.commit().await?;
-        Ok(ended)
+        Ok(usize::try_from(ended).unwrap_or(usize::MAX))
     }
 }
 
@@ -266,9 +512,17 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{save_session_sql, DbSessionStore};
+    use lacrymira_pg::PgExecutor;
+
+    use super::{
+        check_save_session_sql, save_session_sql, DbSessionStore, SAVE_SESSION_COLUMNS,
+        SAVE_SESSION_VALUES,
+    };
     use crate::{
-        database::pg_test_support::{connect, pg_guard, setup_schema, to_stored_precision},
+        database::{
+            pg_test_support::{connect, pg_guard, setup_schema, to_stored_precision},
+            raw,
+        },
         rbac::store::persistence::{PersistentSessionStore, SessionRow},
     };
 
@@ -285,55 +539,67 @@ mod tests {
     }
 
     /// (e) The one test here that needs no database: `save_session`'s
-    /// statement must bind exactly the columns it names. The regression this
-    /// guards was a VALUES list one item longer than the column list, which
-    /// PostgreSQL rejects outright - and which the normal `cargo test` run
-    /// never noticed because every other test in this module is `#[ignore]`'d.
+    /// statement must bind every named column exactly once **in order**. The
+    /// regression this guards was a VALUES list one item longer than the column
+    /// list, which PostgreSQL rejects outright - and which the normal
+    /// `cargo test` run never noticed because every other test in this module is
+    /// `#[ignore]`'d.
     #[test]
     fn pg_session_save_session_sql_binds_every_named_column_once() {
-        let sql = save_session_sql();
-        let open = sql.find('(').expect("column list");
-        let close = open
-            + sql[open..]
-                .find(')')
-                .expect("closing paren of the column list");
-        let columns: Vec<&str> = sql[open + 1..close]
-            .split(',')
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .collect();
-        assert!(
-            columns.contains(&"version"),
-            "the INSERT must persist `version`, else a reloaded session always reads 0: {sql}"
-        );
+        check_save_session_sql(
+            &save_session_sql(),
+            &SAVE_SESSION_COLUMNS,
+            &SAVE_SESSION_VALUES,
+        )
+        .expect("save_session's INSERT must match the column/value contract");
+    }
 
-        let values_at = sql.find("VALUES").expect("VALUES clause");
-        let values = &sql[values_at + "VALUES".len()..];
-        let placeholders: Vec<&str> = values
-            .split(['(', ')'])
-            .flat_map(|group| group.split(','))
-            .map(str::trim)
-            .map(|item| item.trim_end_matches("::jsonb").trim())
-            .filter(|item| item.starts_with('$'))
-            .collect();
-        assert_eq!(
-            columns.len(),
-            placeholders.len(),
-            "column list and VALUES must have the same arity: {columns:?} vs {placeholders:?}"
-        );
+    /// A checker that passes everything is not a check, so the canary above is
+    /// itself tested: each of these statements is wrong in a way that a
+    /// count-only or set-only comparison would wave through, and the checker
+    /// must name it.
+    #[test]
+    fn pg_session_canary_rejects_misaligned_or_incomplete_inserts() {
+        let good = save_session_sql();
+        check_save_session_sql(&good, &SAVE_SESSION_COLUMNS, &SAVE_SESSION_VALUES)
+            .expect("the shipped statement is the positive control");
 
-        let mut expected: Vec<String> = (1..=columns.len()).map(|n| format!("${n}")).collect();
-        expected.sort();
-        let mut seen: Vec<String> = placeholders.iter().map(|p| (*p).to_string()).collect();
-        seen.sort();
-        assert_eq!(
-            seen, expected,
-            "each column must bind its own placeholder exactly once: {sql}"
-        );
-        assert!(
-            !values.to_ascii_uppercase().contains("NOW()"),
-            "no column may be overridden by a database-side default: {sql}"
-        );
+        let cases: [(&str, &str); 4] = [
+            // The original defect: six columns, seven expressions.
+            (
+                "INSERT INTO rbac_sessions (id, subject_id, active_roles, context, expires_at, \
+                 created_at) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, NOW())",
+                "columns",
+            ),
+            // Arity is fine and every placeholder appears once, but `version`
+            // is bound to the created_at parameter: only an ordered comparison
+            // sees it.
+            (
+                "INSERT INTO rbac_sessions (id, subject_id, active_roles, context, version, \
+                 expires_at, created_at) VALUES ($1, $2, $3::jsonb, $4::jsonb, $7, $6, $5)",
+                "must bind",
+            ),
+            // Placeholders are in order but `version` is not persisted at all.
+            (
+                "INSERT INTO rbac_sessions (id, subject_id, active_roles, context, expires_at, \
+                 created_at) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6)",
+                "columns",
+            ),
+            // A database-side default sneaks the timestamp past the list.
+            (
+                "INSERT INTO rbac_sessions (id, subject_id, active_roles, context, version, \
+                 expires_at, created_at) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, NOW())",
+                "database-side default",
+            ),
+        ];
+        for (sql, reason) in cases {
+            let error = check_save_session_sql(sql, &SAVE_SESSION_COLUMNS, &SAVE_SESSION_VALUES)
+                .expect_err(&format!("this statement must be rejected: {sql}"));
+            assert!(
+                error.contains(reason),
+                "the complaint must mention {reason:?}, got: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -381,7 +647,7 @@ mod tests {
     /// session that has already been handed to a caller.
     #[tokio::test]
     #[ignore = "requires a live PostgreSQL instance (see module docs)"]
-    async fn pg_session_bump_version_is_read_back_by_load_session() {
+    async fn pg_session_bump_version_advances_the_subject_anchor() {
         let _guard = pg_guard().await;
         let conn = connect().await;
         setup_schema(&conn).await;
@@ -397,16 +663,41 @@ mod tests {
             0,
             "a freshly saved session starts at version 0"
         );
+        // With a row but no anchor yet, the metadata reports the row's mint
+        // version (0): "nothing has been bumped", not "no such subject".
+        assert_eq!(
+            store
+                .load_session_metadata("subject-1")
+                .await
+                .unwrap()
+                .expect("the row is still metadata")
+                .version,
+            0,
+            "nothing has been bumped yet"
+        );
 
         store
             .bump_version("subject-1", 3)
             .await
             .expect("bump_version");
 
-        let loaded = store.load_session(id).await.unwrap().unwrap();
+        // The bump lands on the subject anchor, not on the row: the row records
+        // the version the session was *minted* with (0), the anchor records the
+        // subject's *current* one (3). Conflating them is what made a bump
+        // invisible to a session that had already been handed out.
+        let anchored = store
+            .load_session_metadata("subject-1")
+            .await
+            .expect("load_session_metadata")
+            .expect("the bump must record an anchor");
         assert_eq!(
-            loaded.version, 3,
-            "load_session must read the bumped version back"
+            anchored.version, 3,
+            "load_session_metadata must read the bumped current version back"
+        );
+        assert_eq!(
+            store.load_session(id).await.unwrap().unwrap().version,
+            0,
+            "the row keeps the version the session was minted with"
         );
     }
 
@@ -515,7 +806,7 @@ mod tests {
         );
     }
 
-    /// `delete_sessions_of` is the SQL behind
+    /// The bulk delete is the SQL behind
     /// `DbSessionManager::revoke_all_for_subject`: it must take that subject's
     /// rows and nothing else.
     #[tokio::test]
@@ -536,9 +827,10 @@ mod tests {
             store.save_session(row).await.expect("save_session");
         }
 
-        let ended = DbSessionStore::delete_sessions_of(&store.conn, "subject-1")
+        let ended = store
+            .end_sessions_for_subject("subject-1")
             .await
-            .expect("delete_sessions_of");
+            .expect("end_sessions_for_subject");
         assert_eq!(ended, 2, "both sessions of the subject must be deleted");
         assert!(store.load_session(first.id).await.unwrap().is_none());
         assert!(store.load_session(second.id).await.unwrap().is_none());
@@ -547,12 +839,127 @@ mod tests {
             "another subject's session must survive"
         );
         assert_eq!(
-            DbSessionStore::delete_sessions_of(&store.conn, "subject-1")
+            store
+                .end_sessions_for_subject("subject-1")
                 .await
                 .expect("second end is a no-op"),
             0,
             "ending a subject with no sessions succeeds and deletes nothing"
         );
+    }
+
+    /// The anchor is where a subject's version lives precisely so that it
+    /// survives the deletion of every session row - and so that a *different*
+    /// store instance reads the same value.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_subject_version_survives_having_no_session_rows() {
+        let _guard = pg_guard().await;
+        let url = crate::database::pg_test_support::database_url();
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        let store = DbSessionStore::new(conn.clone());
+
+        assert!(
+            store
+                .load_session_metadata("user1")
+                .await
+                .unwrap()
+                .is_none(),
+            "a subject that was never bumped has no anchor"
+        );
+
+        store.bump_version("user1", 4).await.expect("bump_version");
+
+        // No `rbac_sessions` row for this subject exists at any point here: the
+        // anchor alone must answer, and must answer the same way through a
+        // fresh store (a different `ensure_schema` latch, a different process in
+        // production).
+        let meta = store
+            .load_session_metadata("user1")
+            .await
+            .unwrap()
+            .expect("the anchor must be readable without any session row");
+        assert_eq!(meta.version, 4);
+        assert_eq!(meta.subject_id, "user1");
+
+        let fresh =
+            DbSessionStore::new(PgExecutor::connect(&url).await.expect("second connection"));
+        assert_eq!(
+            fresh
+                .load_session_metadata("user1")
+                .await
+                .unwrap()
+                .expect("a second store instance must see the same anchor")
+                .version,
+            4
+        );
+    }
+
+    /// Two bumps must not undo each other: the anchor only moves forward.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_bump_version_never_moves_the_anchor_backwards() {
+        let _guard = pg_guard().await;
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        let store = DbSessionStore::new(conn);
+        store.bump_version("user1", 5).await.expect("bump up");
+        store.bump_version("user1", 2).await.expect("bump down");
+
+        assert_eq!(
+            store
+                .load_session_metadata("user1")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            5,
+            "the loser of two concurrent bumps must not lower the anchor"
+        );
+    }
+
+    /// `ensure_schema` runs on every fresh store, so it has to be a no-op the
+    /// second time and safe when several replicas boot at once - the
+    /// `CREATE TABLE IF NOT EXISTS` failure mode it guards against.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_ensure_schema_is_idempotent_and_concurrent_safe() {
+        let _guard = pg_guard().await;
+        let url = crate::database::pg_test_support::database_url();
+        let conn = connect().await;
+        // Deliberately drop the table rather than create it: the warm-up must
+        // work on a database that has never seen it (an upgraded host that ran
+        // no migration).
+        conn.execute(&raw::sql(
+            "DROP TABLE IF EXISTS kirino_subject_versions",
+            Vec::new(),
+        ))
+        .await
+        .expect("drop anchor table");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let url = url.clone();
+            handles.push(tokio::spawn(async move {
+                let store = DbSessionStore::new(PgExecutor::connect(&url).await?);
+                store.ensure_schema().await
+            }));
+        }
+        for handle in handles {
+            handle
+                .await
+                .expect("join")
+                .expect("concurrent ensure_schema must not fail");
+        }
+
+        // And a second warm-up on an existing table is still a no-op.
+        let store = DbSessionStore::new(connect().await);
+        store.ensure_schema().await.expect("second ensure_schema");
+        store
+            .bump_version("user1", 1)
+            .await
+            .expect("the anchor table is usable after the warm-up");
     }
 
     #[tokio::test]

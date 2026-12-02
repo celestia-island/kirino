@@ -151,13 +151,29 @@ pub trait PersistentSessionStore: Send + Sync {
     /// expired.
     async fn cleanup_expired(&self) -> anyhow::Result<usize>;
     /// Loads the version/metadata row for a subject, used to detect stale
-    /// sessions. `Ok(None)` means no version is recorded and callers read that
-    /// as version 0, i.e. no invalidation has happened yet.
+    /// sessions. `Ok(None)` means the store has nothing recorded for that
+    /// subject, and callers read that as version 0.
+    ///
+    /// Security semantics: the version this returns is the subject's *current*
+    /// one, and it must be sourced from something that survives the deletion of
+    /// the subject's session rows. Deriving it from those rows - e.g. the newest
+    /// row's `version` - is wrong in exactly the case this method exists for:
+    /// once the rows are gone (see
+    /// [`end_sessions_and_bump_version`](Self::end_sessions_and_bump_version)),
+    /// the counter would read back as 0 and a session the caller already holds
+    /// would compare as current. `Ok(None)` therefore means "this subject has
+    /// never been bumped", never "the rows are missing".
     async fn load_session_metadata(&self, subject_id: &str) -> anyhow::Result<Option<SessionRow>>;
     /// Persists the subject's new version counter. Every session created
     /// before this write becomes stale, so the implementation must apply it
     /// durably and atomically; a partial update could leave some replicas
     /// honouring the old sessions.
+    ///
+    /// Security semantics: this must record the counter somewhere that is
+    /// independent of the subject's session rows, because the kill switch
+    /// deletes those rows and a counter stored among them dies with them. It
+    /// also must not move backwards: two concurrent bumps read the same current
+    /// value and the slower writer must not undo the faster one.
     async fn bump_version(&self, subject_id: &str, version: u64) -> anyhow::Result<()>;
 
     /// Deletes every session row of `subject_id` and reports how many were
@@ -191,15 +207,21 @@ pub trait PersistentSessionStore: Send + Sync {
     /// another replica, and a bump whose delete is lost leaves the rows behind.
     /// An implementation should therefore run both in one transaction.
     ///
-    /// The default composes the two existing primitives - delete the subject's
-    /// rows, then [`bump_version`](Self::bump_version) - which is correct for a
-    /// store that can do both but not atomic unless it overrides this with one
-    /// transaction. A store that cannot delete by subject still fails closed,
-    /// because its [`end_sessions_for_subject`](Self::end_sessions_for_subject)
-    /// default returns an error before any bump is attempted.
+    /// The default is **two independent calls, in this order**: first
+    /// [`end_sessions_for_subject`](Self::end_sessions_for_subject), then
+    /// [`bump_version`](Self::bump_version). It is correct when both calls
+    /// succeed and it is not atomic when they do not - a crash or error between
+    /// them leaves the rows deleted and the counter unmoved, during which an
+    /// already-held session still compares as current. A store that can do both
+    /// in one transaction must override this; this crate's `DbSessionStore`
+    /// does. A store that cannot delete by subject fails closed, because the
+    /// default `end_sessions_for_subject` returns an error before any bump is
+    /// attempted.
     ///
     /// Security semantics: same as the other revocation primitives - an error
-    /// must surface, never a partial success.
+    /// must surface, never a partial success, and a caller that receives `Err`
+    /// must treat the revocation as not done rather than retry the two halves
+    /// on its own.
     async fn end_sessions_and_bump_version(
         &self,
         subject_id: &str,
