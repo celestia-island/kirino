@@ -1,13 +1,14 @@
-# Development PostgreSQL instance for kirino's `rbac-pg-session` integration tests.
+# Development PostgreSQL instance for kirino's `rbac-db-session` integration tests.
 #
 # Usage:
 #   docker compose up -d
 #   export DATABASE_URL=postgres://kirino:kirino@localhost:5432/kirino_test
-#   cargo test --lib --features rbac-pg-session -- --ignored pg_session
+#   cargo test --lib --features rbac-db-session -- --include-ignored pg_session
+#   cargo test --lib --features rbac-db-session -- --include-ignored pg_revoke
 #   docker compose down -v   # tear down (also removes the data volume)
 #
-# The schema (rbac_sessions table) is created by the integration tests in
-# src/database/pg_session.rs before each run.
+# The schema (rbac_sessions table) is created by the shared test fixture in
+# src/database/pg_test_support.rs before each run.
 
 services:
   postgres:

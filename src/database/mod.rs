@@ -3,6 +3,12 @@ pub mod memory;
 #[cfg(feature = "rbac-db-session")]
 pub mod db_session;
 
+/// Fixtures for the PostgreSQL integration tests (`#[cfg(test)]` only): one
+/// connection policy, one `rbac_sessions` DDL, one serialising lock, shared by
+/// every suite that talks to the database.
+#[cfg(all(test, feature = "rbac-db-session"))]
+pub(crate) mod pg_test_support;
+
 /// Audit kirino-R1-SESS-4: DB-backed revocation backend (feature
 /// `rbac-db-session`).
 #[cfg(feature = "rbac-db-session")]

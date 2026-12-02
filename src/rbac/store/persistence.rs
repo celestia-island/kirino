@@ -159,6 +159,56 @@ pub trait PersistentSessionStore: Send + Sync {
     /// durably and atomically; a partial update could leave some replicas
     /// honouring the old sessions.
     async fn bump_version(&self, subject_id: &str, version: u64) -> anyhow::Result<()>;
+
+    /// Deletes every session row of `subject_id` and reports how many were
+    /// deleted. The bulk form of [`delete_session`](Self::delete_session), used
+    /// by [`revoke_all_for_subject`](crate::rbac::session::SessionManager::revoke_all_for_subject);
+    /// it must be durable before returning and idempotent (a subject with no
+    /// sessions deletes none and succeeds).
+    ///
+    /// Security semantics: ending sessions is how a revocation becomes visible
+    /// to clients holding them, so a failure here must surface as an error and
+    /// never as "no sessions to delete" - which is why the default below fails
+    /// closed instead of reporting `Ok(0)`. An implementation that cannot delete
+    /// in bulk without a race should override this; the default returns an
+    /// internal error naming the missing override, so no caller can mistake it
+    /// for a completed revocation.
+    async fn end_sessions_for_subject(&self, subject_id: &str) -> anyhow::Result<usize> {
+        Err(anyhow::anyhow!(
+            "this PersistentSessionStore cannot end the sessions of {subject_id:?}: \
+             implement end_sessions_for_subject before relying on bulk revocation"
+        ))
+    }
+
+    /// Deletes every session row of `subject_id` **and** records the subject's
+    /// version as `version`, reporting how many rows were deleted.
+    ///
+    /// This is the pair
+    /// [`revoke_all_for_subject`](crate::rbac::session::SessionManager::revoke_all_for_subject)
+    /// needs. It exists as one method because the two halves are useless apart:
+    /// a delete that lands without its bump leaves a client holding a session
+    /// that reloads with the old version and passes the staleness check on
+    /// another replica, and a bump whose delete is lost leaves the rows behind.
+    /// An implementation should therefore run both in one transaction.
+    ///
+    /// The default composes the two existing primitives - delete the subject's
+    /// rows, then [`bump_version`](Self::bump_version) - which is correct for a
+    /// store that can do both but not atomic unless it overrides this with one
+    /// transaction. A store that cannot delete by subject still fails closed,
+    /// because its [`end_sessions_for_subject`](Self::end_sessions_for_subject)
+    /// default returns an error before any bump is attempted.
+    ///
+    /// Security semantics: same as the other revocation primitives - an error
+    /// must surface, never a partial success.
+    async fn end_sessions_and_bump_version(
+        &self,
+        subject_id: &str,
+        version: u64,
+    ) -> anyhow::Result<usize> {
+        let ended = self.end_sessions_for_subject(subject_id).await?;
+        self.bump_version(subject_id, version).await?;
+        Ok(ended)
+    }
 }
 
 /// SPI for persisting role assignments to an external store (e.g. PostgreSQL, Redis).
