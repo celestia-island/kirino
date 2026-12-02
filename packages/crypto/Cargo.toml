@@ -1,0 +1,107 @@
+[package]
+name = "kirino-crypto"
+# First release. The family's one entry point for "which algorithm turns these
+# bytes into those bytes": classical (SHA-2/SHA-1, HMAC, AES-GCM,
+# ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id) and, behind a
+# default-off feature, the ShangMi set (SM2/SM3/SM4). Post-quantum algorithms
+# have their identifiers and registry slots declared here; the implementations
+# land in a later slice.
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "One facade for the kirino family's encryption: classical, ShangMi, and post-quantum algorithms behind identifiers"
+license-file = "../../LICENSE"
+repository = "https://github.com/celestia-island/kirino"
+documentation = "https://docs.rs/kirino-crypto"
+keywords = ["crypto", "facade", "sm2", "sm3", "sm4"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "^2"
+# Wiping key material and derived intermediates. Used by both algorithm
+# families, so it rides on them rather than being unconditional.
+zeroize = { version = "^1", optional = true }
+
+# --- classical ------------------------------------------------------------
+sha2 = { version = "^0.11", optional = true }
+sha1 = { version = "^0.11", optional = true }
+hmac = { version = "^0.13", optional = true }
+chacha20poly1305 = { version = "^0.11", features = ["zeroize"], optional = true }
+ed25519-dalek = { version = "^3", optional = true }
+p256 = { version = "^0.14", features = ["ecdsa"], optional = true }
+x25519-dalek = { version = "^3", features = ["static_secrets"], optional = true }
+argon2 = { version = "^0.5", optional = true }
+# OS randomness. `getrandom` is the crate `rand_core` itself is built on,
+# so this adds no new supply chain; the `sys_rng` feature is what exposes the
+# `SysRng` type over `rand_core 0.10` (the line the rest of the tree uses).
+getrandom = { version = "^0.4", features = ["sys_rng"], optional = true }
+
+# AES-256-GCM. `aes-gcm` is declared with `default-features = false`: the
+# default set would pull `aes` (the AES *block* cipher's non-hardware path) and
+# `zeroize` again; the `aes` feature here is exactly the hardware/portable
+# choice. SM4 must NOT be routed through this type — its rustdoc forbids any
+# block cipher but AES, which is why `aead/sm4-gcm` is built here directly.
+aes-gcm = { version = "^0.11", default-features = false, features = ["aes", "zeroize"], optional = true }
+
+# --- ShangMi (default off) ------------------------------------------------
+# Per the 2026-12-03 feasibility facts (`_reports/gbt22239-l3-feasibility-*`):
+# `sm2 0.14` has no default user id and no `der` feature — DER signature
+# encoding is reachable through `pkcs8` (which also brings `pem`); SM2 key
+# exchange (GB/T 32918.3) is not implemented upstream at all.
+sm2 = { version = "^0.14", features = ["dsa", "pke", "pkcs8", "getrandom"], optional = true }
+sm3 = { version = "^0.5", optional = true }
+sm4 = { version = "^0.6", optional = true }
+ctr = { version = "^0.10", optional = true }
+# `alloc` is what exposes `encrypt_padded_vec` / `decrypt_padded_vec`,
+# the by-value forms this crate uses to keep the plaintext off extra buffers.
+cbc = { version = "^0.2", features = ["alloc"], optional = true }
+ghash = { version = "^0.6", optional = true }
+cipher = { version = "^0.5", features = ["alloc"], optional = true }
+subtle = { version = "^2", optional = true }
+
+[dev-dependencies]
+hex = "^0.4"
+cipher = "^0.5"
+
+[features]
+default = ["classic"]
+# The algorithms the family already carried before ShangMi: zero new supply
+# chain for a consumer that wants them — every crate below is already in the
+# workspace graph.
+classic = [
+    "dep:zeroize",
+    "dep:sha2",
+    "dep:sha1",
+    "dep:hmac",
+    "dep:chacha20poly1305",
+    "dep:ed25519-dalek",
+    "dep:p256",
+    "dep:x25519-dalek",
+    "dep:argon2",
+    "dep:getrandom",
+    "dep:aes-gcm",
+]
+# SM2/SM3/SM4. Default off: a consumer that does not need ShangMi carries none
+# of `elliptic-curve`/`fiat-crypto`/`sm4`, and "which crate opened ShangMi" stays
+# auditable from a manifest (`features = ["sm"]`).
+# `hmac` backs SM4-CBC-ETM's tag, and `getrandom` backs SM2-PKE's ephemeral
+# scalar, so both belong to this family even though `classic` also uses them.
+sm = [
+    "dep:zeroize",
+    "dep:hmac",
+    "dep:getrandom",
+    "dep:sm2",
+    "dep:sm3",
+    "dep:sm4",
+    "dep:ctr",
+    "dep:cbc",
+    "dep:ghash",
+    "dep:cipher",
+    "dep:subtle",
+]
+# Post-quantum. Empty on purpose for this slice: the identifiers and the
+# registry slots exist (see `pq_slots`), the implementations do not.
+pq = []
+full = ["classic", "sm", "pq"]
