@@ -152,16 +152,45 @@ impl ConfigStoreBuilder {
             identity.as_ref(),
         )?);
 
-        tracing::info!(
-            keys = schema.keys().len(),
-            file = file
-                .as_ref()
-                .map_or_else(|| "<none>".to_string(), |p| p.display().to_string()),
-            identity = identity
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |id| id.source().as_str()),
-            "configuration loaded"
-        );
+        // A deployment that names its file through an env variable and then
+        // leaves that variable unset gets every key on its default with no
+        // file — and until now, no word either. That is the shape a rollout
+        // drifts into when it forgets to carry the file (scepter-demo ran
+        // eight hours on 2026-12-01 with its chat log and catalog source
+        // silently off). A caller that never named a file at all (tests,
+        // `.file(&path)` only) is not this case and stays at info.
+        //
+        // Every current consumer calls `load()` before it installs its own
+        // tracing subscriber, so a plain `warn!` here would be dropped on
+        // the floor exactly where it is needed. Hence the fallback: with no
+        // subscriber set, the same line goes to stderr, which every process
+        // and every supervisor (malkuth's pod forwarder included) does carry.
+        let file_display = file
+            .as_ref()
+            .map_or_else(|| "<none>".to_string(), |p| p.display().to_string());
+        let identity_source = identity
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |id| id.source().as_str());
+        match startup_notice(file.as_deref(), self.file_env) {
+            Some(notice) => {
+                if notice_sink() == NoticeSink::Tracing {
+                    tracing::warn!(
+                        keys = schema.keys().len(),
+                        env = self.file_env.unwrap_or_default(),
+                        identity = identity_source,
+                        "{notice}"
+                    );
+                } else {
+                    eprintln!("{notice}");
+                }
+            }
+            None => tracing::info!(
+                keys = schema.keys().len(),
+                file = file_display,
+                identity = identity_source,
+                "configuration loaded"
+            ),
+        }
 
         Ok(ConfigStore {
             schema,
@@ -171,6 +200,48 @@ impl ConfigStoreBuilder {
             last_seen: RwLock::new(None),
         })
     }
+}
+
+/// Where a startup notice goes. With a tracing dispatcher installed the
+/// notice is a `warn!` event like any other; without one it would be dropped
+/// on the floor — and every current consumer calls `load()` before it
+/// installs its subscriber — so it goes to stderr instead, which every process
+/// and every supervisor (malkuth's pod forwarder included) does carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeSink {
+    Tracing,
+    Stderr,
+}
+
+fn notice_sink() -> NoticeSink {
+    if tracing::dispatcher::has_been_set() {
+        NoticeSink::Tracing
+    } else {
+        NoticeSink::Stderr
+    }
+}
+
+/// The line to emit at startup when a load landed in the silent-degradation
+/// shape: the builder named its file through an env variable, and that
+/// variable was left unset. `None` for any other shape — a file was read, or
+/// the caller never named one (tests, `.file(&path)` only). Pure, so the
+/// rule and the wording are testable without a tracing capture.
+///
+/// The wording says "is not set" on purpose: a variable that IS set but
+/// names a path that does not exist is the other shape entirely — the store
+/// refuses to read it (`ConfigError::Read`; every service in the family then
+/// exits `EX_CONFIG` on its own, which is the caller's call, not this
+/// crate's).
+#[must_use]
+fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String> {
+    let env_name = file_env?;
+    if file.is_some() {
+        return None;
+    }
+    Some(format!(
+        "no configuration file: {env_name} is not set, so every key is on its \
+         built-in default (set {env_name}=/path/to/the-file.toml to supply values)"
+    ))
 }
 
 impl Snapshot {
@@ -657,4 +728,52 @@ fn count_changes(previous: &Snapshot, current: &Snapshot) -> usize {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod startup_notice_tests {
+    use super::startup_notice;
+    use std::path::Path;
+
+    /// The shape a rollout drifts into: the variable was named, never set.
+    #[test]
+    fn a_named_but_unset_file_env_announces_itself() {
+        let notice = startup_notice(None, Some("SCEPTER_CONFIG")).expect("a notice");
+        assert!(notice.starts_with("no configuration file:"), "{notice}");
+        assert!(
+            notice.contains("SCEPTER_CONFIG is not set"),
+            "must name the variable and say it is unset: {notice}"
+        );
+        assert!(
+            notice.contains("built-in default"),
+            "must state the consequence: {notice}"
+        );
+        assert!(
+            notice.contains("SCEPTER_CONFIG="),
+            "must show how to fix it: {notice}"
+        );
+    }
+
+    /// A file that was read is the ordinary load — no notice.
+    #[test]
+    fn a_read_file_is_silent() {
+        assert_eq!(
+            startup_notice(Some(Path::new("/etc/x.toml")), Some("SCEPTER_CONFIG")),
+            None
+        );
+    }
+
+    /// A caller that never named a file at all (`.file(&path)` only, or a
+    /// bare schema) is not the deployment shape and must not be warned about.
+    #[test]
+    fn an_unnamed_file_env_is_silent() {
+        assert_eq!(startup_notice(None, None), None);
+    }
+
+    // Both legs of `notice_sink()` are proven end-to-end in `tests/law.rs`,
+    // each in its own subprocess. `has_been_set()` reads a PROCESS-wide flag
+    // that any scoped `with_default` sets for every thread, so a unit test
+    // asserting "no subscriber" in this process would be flaky by
+    // construction — and a recording subscriber here would prove nothing
+    // about `load()`, which it would not drive.
 }
