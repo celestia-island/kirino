@@ -160,7 +160,11 @@ fn auth_hash(
 }
 
 /// `E_K(inc32(J0))` applied as a CTR keystream to `data`.
-fn counter_mode(key: &[u8; SM4_KEY_LEN], j0: &[u8; SM4_BLOCK_LEN], data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn counter_mode(
+    key: &[u8; SM4_KEY_LEN],
+    j0: &[u8; SM4_BLOCK_LEN],
+    data: &[u8],
+) -> Result<Vec<u8>> {
     // inc32: add one to the low 32 bits, big-endian, wrapping. GCM reserves
     // this counter field for exactly this.
     let mut iv = *j0;
@@ -431,6 +435,88 @@ mod tests {
 
     /// Boundary: empty plaintext and empty AAD still round-trip and still
     /// produce a tag. (GCM defines this; SM2-PKE, by contrast, rejects it.)
+    /// The counter field is 32 bits: only those bytes move, and a block whose
+    /// counter sits at `u32::MAX` is refused rather than wrapped onto `J0`
+    /// (which would reuse `E_K(J0)` as keystream and break GCM).
+    ///
+    /// A `J0` this close to the wrap is unreachable in practice (64 GiB per
+    /// key/nonce pair), so it can only be probed by handing the counter mode a
+    /// synthetic `J0` — which is why this test exists: a refactor would
+    /// otherwise change the wrap behaviour with no red test anywhere.
+    #[test]
+    fn the_counter_field_wraps_only_where_gcm_allows_it() {
+        let key = [0x2b; SM4_KEY_LEN];
+
+        // A counter one below the ceiling still works, and the call leaves the
+        // J0 it was handed untouched.
+        let mut j0 = [0u8; SM4_BLOCK_LEN];
+        j0[0..12].copy_from_slice(&[0xAA; 12]);
+        j0[12..16].copy_from_slice(&(u32::MAX - 1).to_be_bytes());
+        let before = j0;
+        let out = counter_mode(&key, &j0, &[0u8; SM4_BLOCK_LEN])
+            .expect("a counter below the ceiling is usable");
+        assert_eq!(out.len(), SM4_BLOCK_LEN);
+        assert_eq!(
+            j0, before,
+            "counter_mode must not mutate the J0 it was given"
+        );
+
+        // At the ceiling it must refuse rather than wrap onto J0.
+        let mut at_ceiling = [0u8; SM4_BLOCK_LEN];
+        at_ceiling[0..12].copy_from_slice(&[0xAA; 12]);
+        at_ceiling[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            counter_mode(&key, &at_ceiling, &[0u8; SM4_BLOCK_LEN]).is_err(),
+            "a counter at u32::MAX must be refused, not wrapped onto J0"
+        );
+
+        // Consecutive counters must produce different keystreams: if `inc32`
+        // became a no-op every block would reuse the first keystream block,
+        // and this catches that without a 64 GiB input.
+        let mut low = [0u8; SM4_BLOCK_LEN];
+        low[0..12].copy_from_slice(&[0xAA; 12]);
+        low[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut high = low;
+        high[12..16].copy_from_slice(&2u32.to_be_bytes());
+        let a = counter_mode(&key, &low, &[0u8; SM4_BLOCK_LEN]).unwrap();
+        let b = counter_mode(&key, &high, &[0u8; SM4_BLOCK_LEN]).unwrap();
+        assert_ne!(
+            a, b,
+            "consecutive counters must produce different keystreams"
+        );
+
+        // The first keystream block must be E_K(inc32(J0)), NOT E_K(J0):
+        // starting at J0 itself would reuse the counter-block mask that GCM
+        // reserves (and that the tag is masked with). Pin it directly by
+        // comparing against a hand-built counter block.
+        let mut j0_for_stream = [0u8; SM4_BLOCK_LEN];
+        j0_for_stream[0..12].copy_from_slice(&[0x11; 12]);
+        j0_for_stream[12..16].copy_from_slice(&7u32.to_be_bytes());
+        let mut expected_first = j0_for_stream;
+        expected_first[12..16].copy_from_slice(&8u32.to_be_bytes());
+        let keystream = counter_mode(&key, &j0_for_stream, &[0u8; SM4_BLOCK_LEN]).unwrap();
+        let mut expected = [0u8; SM4_BLOCK_LEN];
+        {
+            let cipher = sm4::Sm4::new((&key).into());
+            let mut block = Block::<sm4::Sm4>::default();
+            block.copy_from_slice(&expected_first);
+            cipher.encrypt_block(&mut block);
+            expected.copy_from_slice(&block);
+        }
+        assert_eq!(
+            keystream, expected,
+            "the first keystream block must come from inc32(J0), not J0"
+        );
+
+        // And two blocks in one call must not repeat each other.
+        let two = counter_mode(&key, &low, &[0u8; SM4_BLOCK_LEN * 2]).unwrap();
+        assert_ne!(
+            &two[..SM4_BLOCK_LEN],
+            &two[SM4_BLOCK_LEN..],
+            "consecutive blocks must not reuse a keystream block"
+        );
+    }
+
     #[test]
     fn empty_plaintext_round_trips() {
         let sealed = Sm4Gcm.seal(&[7u8; 16], &[9u8; 12], b"", b"").unwrap();
