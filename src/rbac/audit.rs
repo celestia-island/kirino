@@ -7,6 +7,12 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+#[cfg(feature = "audit-chain")]
+pub mod chain;
+
+#[cfg(feature = "audit-chain")]
+pub use chain::{AuditSeal, ChainBreak, ChainStatus};
+
 type AlertHook = Box<dyn Fn(AuditAlert) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +39,17 @@ pub struct AuditEntry {
     pub created_at: DateTime<Utc>,
     /// Risk verdict when the entry was scored; `None` means unscored, never "safe".
     pub verdict: Option<AuditVerdict>,
+    /// Tamper-evidence seal: the hash of the entry before this one in the log,
+    /// plus this entry's own hash. Only a hash-chaining sink fills it in; see
+    /// [`crate::rbac::audit::chain`] for what the chain proves and what it does
+    /// not.
+    ///
+    /// Defaults to `None`, and a sink that does not
+    /// chain leaves it that way: an unsealed entry is honestly labelled as
+    /// "this record was never chained", **not** as "this record is the first
+    /// one". Unsealed entries are excluded from chain verification.
+    #[serde(default)]
+    pub seal: Option<AuditSeal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +297,20 @@ pub trait AuditSink: Send + Sync {
     async fn query(&self, filter: &AuditFilter) -> Vec<AuditEntry>;
     /// Count matching entries without materializing them.
     async fn count(&self, filter: &AuditFilter) -> u64;
+
+    /// This sink as an [`AuditChainSink`], or `None` when it does not maintain a
+    /// tamper-evidence chain.
+    ///
+    /// A capability query rather than another `async fn` for two reasons: a
+    /// non-chaining sink answers "I do not chain" without inventing a
+    /// verification result, and downstream implementors of this trait keep
+    /// compiling unchanged — the default below is the honest answer for every
+    /// sink that has not opted in. Written by hand because `async_trait`
+    /// cannot expand a non-async default.
+    #[cfg(feature = "audit-chain")]
+    fn audit_chain_sink(&self) -> Option<Arc<dyn AuditChainSink>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -303,6 +334,24 @@ pub struct AuditFilter {
     pub min_risk: Option<f64>,
     /// Cap on returned entries, applied after sorting newest first; `count` ignores it.
     pub limit: Option<usize>,
+}
+
+/// A sink that can verify its own tamper-evidence chain.
+///
+/// An extension trait rather than more methods on [`AuditSink`]: a sink that
+/// does not chain (the in-memory ring buffer, a test double) must not have to
+/// implement a method whose only honest answer is "I cannot". `AuditLogger`
+/// exposes it as `AuditLogger::verify_chain`, which reports that the installed
+/// sink does not chain rather than answering for it.
+///
+/// The contract is the [`chain`] module's: an `Intact` verdict is a statement
+/// about the records that were checked, not about the log as a whole. Read
+/// [`ChainStatus`] for what it excludes.
+#[cfg(feature = "audit-chain")]
+#[async_trait::async_trait]
+pub trait AuditChainSink: AuditSink {
+    /// Re-verify the chain over `filter`'s selection, oldest first.
+    async fn verify_chain(&self, filter: &AuditFilter) -> Result<ChainStatus>;
 }
 
 /// Evaluates [`AuditRule`]s against entries and reports the ones that fired.
@@ -726,8 +775,20 @@ pub struct AuditLogger {
 impl AuditLogger {
     /// Build a logger over `sink`, with no policy engine and no analyzer yet.
     pub fn new(sink: impl AuditSink + 'static) -> Self {
+        Self::new_shared(Arc::new(sink))
+    }
+
+    /// Build a logger over a sink the host already holds as a trait object.
+    ///
+    /// The shareable form of [`AuditLogger::new`], for the case the concrete type
+    /// does not exist: a [`PersistentAuditSink`] wraps a
+    /// `dyn PersistentAuditStore`, and a host that keeps operator handles
+    /// (`prune_before`, verification) holds the same `Arc` for the logger and for
+    /// itself.
+    #[must_use]
+    pub fn new_shared(sink: Arc<dyn AuditSink>) -> Self {
         Self {
-            sink: Arc::new(sink),
+            sink,
             policy_engine: None,
             analyzer: None,
             alert_hooks: Arc::new(RwLock::new(Vec::new())),
@@ -802,6 +863,25 @@ impl AuditLogger {
         self.sink.count(filter).await
     }
 
+    /// Re-verify the tamper-evidence chain over `filter`'s selection.
+    ///
+    /// `Ok(None)` means the installed sink does not chain at all (it does not
+    /// implement [`AuditChainSink`]) — which is not a verification result and
+    /// must not be read as one. A chaining sink answers `Ok(Some(..))`; see
+    /// [`ChainStatus`] for what an `Intact` verdict does and does not prove.
+    ///
+    /// # Errors
+    ///
+    /// The sink's read error, propagated rather than reported as an `Intact`
+    /// chain: a store that cannot be read has proven nothing.
+    #[cfg(feature = "audit-chain")]
+    pub async fn verify_chain(&self, filter: &AuditFilter) -> Result<Option<ChainStatus>> {
+        let chaining = self.sink.audit_chain_sink().ok_or(anyhow::anyhow!(
+            "the installed audit sink does not chain entries"
+        ))?;
+        chaining.verify_chain(filter).await.map(Some)
+    }
+
     /// Query the sink and analyze the result; `None` when no analyzer is attached.
     ///
     /// Runs over one snapshot, so entries appended afterwards are not reflected and
@@ -851,6 +931,7 @@ mod tests {
                 evidence: vec![],
                 mitigation: None,
             }),
+            seal: None,
         }
     }
 
@@ -1302,6 +1383,7 @@ mod tests {
             granted: false,
             created_at: Utc::now(),
             verdict: None,
+            seal: None,
         };
 
         let cond = AuditCondition::HighRisk { threshold: 0.5 };
