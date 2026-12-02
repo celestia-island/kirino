@@ -153,8 +153,9 @@ impl ConfigStoreBuilder {
         )?);
 
         // A deployment that names its file through an env variable and then
-        // leaves that variable unset gets every key on its default with no
-        // file — and until now, no word either. That is the shape a rollout
+        // leaves that variable unset resolves every key from its env, else
+        // its default, else nothing (Absent) — with no file, and until now,
+        // no word either. That is the shape a rollout
         // drifts into when it forgets to carry the file (scepter-demo ran
         // eight hours on 2026-12-01 with its chat log and catalog source
         // silently off). A caller that never named a file at all (tests,
