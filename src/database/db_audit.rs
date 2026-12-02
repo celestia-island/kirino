@@ -90,7 +90,8 @@ use crate::{
     database::raw,
     rbac::{
         audit::{
-            chain::{self, AuditSeal, ChainBreak, ChainStatus, CHAIN_HASH_LEN},
+            chain::{self, ChainBreak, ChainStatus},
+            seal::{self, AuditSeal, CHAIN_HASH_LEN},
             AuditChainSink, AuditEntry, AuditFilter, AuditSink, AuditVerdict,
         },
         store::persistence::{AuditRow, PersistentAuditStore},
@@ -488,7 +489,7 @@ impl PersistentAuditStore for DbAuditStore {
         let previous = Self::head_hash(&mut txn).await?;
 
         let entry = entry_from_row(row)?;
-        let prev_hash = previous.unwrap_or(chain::GENESIS_PREV_HASH);
+        let prev_hash = previous.unwrap_or(seal::GENESIS_PREV_HASH);
         let seal = AuditSeal::following(&prev_hash, &entry);
         let risk = entry.verdict.as_ref().map(|v| v.risk_score);
         let autonomy = entry.verdict.as_ref().map(|v| v.autonomy_level.clone());
@@ -641,7 +642,7 @@ fn entry_from_row(row: &AuditRow) -> Result<AuditEntry> {
         // exactly the stored value. Without this every row whose `created_at`
         // carried sub-microsecond digits would fail to recompute — which is
         // 999 in 1000 rows, since `Utc::now()` has nanosecond resolution.
-        created_at: chain::truncate_to_stored_precision(row.created_at),
+        created_at: seal::truncate_to_stored_precision(row.created_at),
         verdict,
         seal: row.seal,
     })
@@ -708,7 +709,7 @@ fn row_from_cells(columns: &[String], cells: &[Value]) -> Result<AuditRow> {
     let verdict = verdict_from_cell(id, raw::cell(columns, cells, "verdict")?)?;
     let prev_hash = as_bytes(raw::cell(columns, cells, "prev_hash")?)?;
     let entry_hash = as_bytes(raw::cell(columns, cells, "entry_hash")?)?;
-    let seal = chain::seal_from_bytes(&prev_hash, &entry_hash)?;
+    let seal = seal::seal_from_bytes(&prev_hash, &entry_hash)?;
 
     Ok(AuditRow {
         id: Some(id),
@@ -744,7 +745,7 @@ fn entry_from_cells(columns: &[String], cells: &[Value]) -> Result<AuditEntry> {
     let verdict = verdict_from_cell(id, raw::cell(columns, cells, "verdict")?)?;
     let prev_hash = as_bytes(raw::cell(columns, cells, "prev_hash")?)?;
     let entry_hash = as_bytes(raw::cell(columns, cells, "entry_hash")?)?;
-    let seal = chain::seal_from_bytes(&prev_hash, &entry_hash)?;
+    let seal = seal::seal_from_bytes(&prev_hash, &entry_hash)?;
     Ok(AuditEntry {
         id: u64::try_from(id).context("a negative audit id came back")?,
         subject_id: raw::as_text(raw::cell(columns, cells, "subject_id")?)?,

@@ -7,11 +7,23 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+/// The tamper-evidence seal, compiled unconditionally: it is the type of
+/// [`AuditEntry::seal`], and [`AuditEntry`] exists in every feature
+/// combination. Gating it made `cargo check --all-targets` fail under the
+/// **default** features — the combination a host that has not opted into
+/// auditing compiles.
+pub mod seal;
+
+/// Chain *verification*, behind `audit-chain`: the walk and its verdicts are
+/// the only part large enough to be worth gating, and a host that records
+/// decisions without ever auditing them does not need them.
 #[cfg(feature = "audit-chain")]
 pub mod chain;
 
+pub use seal::{AuditSeal, CHAIN_HASH_LEN, GENESIS_PREV_HASH};
+
 #[cfg(feature = "audit-chain")]
-pub use chain::{AuditSeal, ChainBreak, ChainStatus};
+pub use chain::{ChainBreak, ChainStatus};
 
 type AlertHook = Box<dyn Fn(AuditAlert) + Send + Sync>;
 
@@ -42,7 +54,7 @@ pub struct AuditEntry {
     /// Tamper-evidence seal: the hash of the entry before this one in the log,
     /// plus this entry's own hash. Only a hash-chaining sink fills it in; see
     /// [`crate::rbac::audit::chain`] for what the chain proves and what it does
-    /// not.
+    /// not, and [`crate::rbac::audit::seal`] for the seal itself.
     ///
     /// Defaults to `None`, and a sink that does not
     /// chain leaves it that way: an unsealed entry is honestly labelled as

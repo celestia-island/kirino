@@ -41,8 +41,8 @@ use crate::{
     },
     rbac::{
         audit::{
-            chain::{ChainBreak, GENESIS_PREV_HASH},
-            AuditEntry, AuditFilter, AuditSink, AuditSubScores, AuditVerdict,
+            chain::ChainBreak, seal::GENESIS_PREV_HASH, AuditEntry, AuditFilter, AuditSink,
+            AuditSubScores, AuditVerdict,
         },
         store::persistence::{AuditRow, PersistentAuditStore},
     },
@@ -153,6 +153,327 @@ async fn release_table(store: &DbAuditStore) {
             vec![Value::I64(PRUNE_TEST_LOCK_KEY)],
         ))
         .await;
+}
+
+/// A `subject`-filtered verification whose run has a predecessor: the caller
+/// appended at least two rows, so the second one is not the chain's anchor.
+///
+/// This is the PG-side pin for `UnanchoredRun`. Without it the only evidence for
+/// that verdict lived in `chain`'s in-memory tests, and a `DbAuditStore` that
+/// silently treated a truncated prefix as intact would have gone unnoticed.
+#[tokio::test]
+#[ignore]
+async fn db_audit_subject_filtered_run_reports_unanchored() {
+    let _guard = pg_guard().await;
+    let store = store().await;
+    let subject = unique_subject("pg-unanchored");
+
+    // Two rows for one subject: the `since` filter below starts at the second.
+    store
+        .append_entry(&row(&subject, "document:read", true, t(0)))
+        .await
+        .expect("first append");
+    let second = store
+        .append_entry_with_id(&row(&subject, "document:read", true, t(1)))
+        .await
+        .expect("second append");
+
+    match store
+        .verify_chain(&AuditFilter {
+            subject_id: Some(subject.clone()),
+            since: Some(t(1)),
+            ..Default::default()
+        })
+        .await
+        .expect("verify")
+    {
+        crate::rbac::audit::ChainStatus::Broken { at_id, reason } => {
+            assert_eq!(
+                at_id,
+                u64::try_from(second).expect("id"),
+                "the run starts at the second record, so that is where it is reported"
+            );
+            assert_eq!(
+                reason,
+                ChainBreak::UnanchoredRun,
+                "a range that does not reach the genesis anchor must be reported, not \
+                 called intact: from the range alone a `since` filter and a deleted \
+                 prefix are indistinguishable"
+            );
+        }
+        other => panic!(
+            "a mid-chain range must report UnanchoredRun rather than verify as \
+             Intact, got {other:?}"
+        ),
+    }
+}
+
+/// **The production path, end to end**: the arbiter records verdicts through the
+/// sink, the records reach the database, and the resulting chain verifies — then
+/// a single edited row breaks it.
+///
+/// Every other case in this file drives [`DbAuditStore`] / [`PersistentAuditSink`]
+/// directly. This one starts where the decisions actually start —
+/// [`AuthorizationArbiter::authorize`](crate::rbac::dynamic::arbiter::AuthorizationArbiter::authorize) —
+/// so a mismatch between what the arbiter writes and what the verifier expects
+/// (a field the arbiter leaves `None`, a timestamp it sets two ways) would fail
+/// here rather than in production.
+///
+/// Gated on `rbac-dynamic` as well as `audit-db`: it names the arbiter, and
+/// `audit-db` alone does not compile it into the crate. `--all-features` (the
+/// gate this file runs under) has both.
+#[cfg(feature = "rbac-dynamic")]
+#[tokio::test]
+#[ignore]
+async fn db_audit_arbiter_to_sink_to_chain_is_intact_and_then_breaks() {
+    use crate::rbac::dynamic::{
+        arbiter::AuthorizationArbiter, delegator::Delegator, metrics::ActionCategory,
+        metrics::ActionRequest, policy::default_dynamic_policy, trust::InMemoryTrustScoreStore,
+    };
+
+    let _guard = pg_guard().await;
+    let store = Arc::new(store().await);
+    let sink = Arc::new(PersistentAuditSink::new(store.clone()));
+    take_table(&store).await;
+
+    let logger = crate::rbac::audit::AuditLogger::new_shared(sink.clone());
+    let arbiter =
+        AuthorizationArbiter::new(InMemoryTrustScoreStore::new(), default_dynamic_policy())
+            .with_audit(logger);
+
+    for _ in 0..3 {
+        let request = ActionRequest::simple(
+            Delegator::human("e2e-user", "#e2e"),
+            "e2e.action",
+            ActionCategory::ReadOnly,
+        );
+        let _ = arbiter.authorize(&request).await;
+    }
+
+    assert_eq!(
+        sink.succeeded(),
+        3,
+        "every authorized decision must have reached the store"
+    );
+    assert_eq!(
+        sink.failures(),
+        0,
+        "a healthy store must not report append failures"
+    );
+
+    let chaining = sink.audit_chain_sink().expect("the persistent sink chains");
+    match chaining
+        .verify_chain(&AuditFilter::default())
+        .await
+        .expect("verify through the sink")
+    {
+        crate::rbac::audit::ChainStatus::Intact { checked, .. } => assert_eq!(
+            checked, 3,
+            "the three arbitration records must form one intact chain"
+        ),
+        other => panic!(
+            "records written by the arbiter must verify, got {other:?} — the seal \
+             covers whatever the arbiter puts in the entry, so a field it fills \
+             differently from the verifier's rebuild would show up here"
+        ),
+    }
+
+    // One edited row is enough.
+    let victim = store
+        .query_entries(None, None, Some(1), None)
+        .await
+        .expect("newest")
+        .first()
+        .and_then(|r| r.id)
+        .expect("a stored row");
+    let changed = raw_sql(
+        &store,
+        format!("UPDATE {AUDIT_TABLE} SET endpoint = '/tampered' WHERE id = {victim}"),
+    )
+    .await;
+    assert_eq!(changed, 1, "the tamper must have landed on one row");
+
+    match chaining
+        .verify_chain(&AuditFilter::default())
+        .await
+        .expect("verify after tamper")
+    {
+        crate::rbac::audit::ChainStatus::Broken { at_id, reason } => {
+            assert_eq!(at_id, u64::try_from(victim).expect("id"));
+            assert_eq!(
+                reason,
+                ChainBreak::DigestMismatch,
+                "an edited field must read as a digest mismatch"
+            );
+        }
+        other => panic!("an edited row must break the chain, got {other:?}"),
+    }
+
+    release_table(&store).await;
+}
+
+/// **`PersistentAuditStore::append_entry_with_id`'s default must fail, not
+/// invent an id.**
+///
+/// A backend written before the SPI grew that method inherits the default. If the
+/// default returned some counter, a caller stamping the returned id onto its
+/// entry would hold a local id that disagrees with the row it reads back on the
+/// next request — and nothing would say so. So the pin is on the *direction* of
+/// the default: an error, after the entry has actually been written.
+///
+/// No database: this exercises the trait's default, with a fake store that
+/// counts its own appends.
+#[tokio::test]
+#[ignore]
+async fn db_audit_default_append_entry_with_id_fails_instead_of_inventing_one() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct IdlessStore {
+        appended: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl PersistentAuditStore for IdlessStore {
+        async fn append_entry(&self, _row: &AuditRow) -> anyhow::Result<()> {
+            self.appended.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn query_entries(
+            &self,
+            _subject_id: Option<&str>,
+            _granted: Option<bool>,
+            _limit: Option<usize>,
+            _offset: Option<usize>,
+        ) -> anyhow::Result<Vec<AuditRow>> {
+            Ok(Vec::new())
+        }
+        async fn count_entries(
+            &self,
+            _subject_id: Option<&str>,
+            _granted: Option<bool>,
+        ) -> anyhow::Result<u64> {
+            Ok(self.appended.load(Ordering::SeqCst))
+        }
+        // Deliberately does not override `append_entry_with_id`.
+    }
+
+    let idless = IdlessStore {
+        appended: AtomicU64::new(0),
+    };
+    let result = idless
+        .append_entry_with_id(&row("idless-subject", "document:read", true, t(0)))
+        .await;
+
+    match result {
+        Ok(id) => panic!(
+            "the default append_entry_with_id must not report an id it cannot \
+             know; it returned Ok({id}) instead of an error"
+        ),
+        Err(error) => {
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot report the id it assigned"),
+                "the error must say what is missing, got: {error}"
+            );
+        }
+    }
+    // The default is "append, then say you cannot report the id" — not "refuse
+    // to append", which would silently drop the evidence.
+    assert_eq!(
+        idless.appended.load(Ordering::SeqCst),
+        1,
+        "the default must still have written the entry before failing"
+    );
+
+    // And a backend that *can* report an id is not affected.
+    let db = store().await;
+    take_table(&db).await;
+    let id = db
+        .append_entry_with_id(&row("idless-real", "document:read", true, t(0)))
+        .await
+        .expect("DbAuditStore reports its own id");
+    assert!(id > 0, "BIGSERIAL hands out a real id");
+    release_table(&db).await;
+}
+
+/// **`DbAuditStore::verify_chain` must report what it finds, not a constant.**
+///
+/// The store adds one thing to the pure verifier: the `scope_end_is_head` flag.
+/// A version of this method that always returned some fixed status would pass
+/// every test that only checks the happy path, so this pins both directions on
+/// the same table — intact before the edit, broken after, with the edited record
+/// named.
+#[tokio::test]
+#[ignore]
+async fn db_audit_verify_chain_reports_broken_rather_than_a_constant() {
+    let _guard = pg_guard().await;
+    let store = store().await;
+    let subject = unique_subject("verify-shape");
+    take_table(&store).await;
+
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            store
+                .append_entry_with_id(&row(&subject, "document:read", true, t(i)))
+                .await
+                .expect("append"),
+        );
+    }
+
+    // Before: the table is this case's, so the verdict is a whole-chain one.
+    match store
+        .verify_chain(&AuditFilter::default())
+        .await
+        .expect("verify")
+    {
+        crate::rbac::audit::ChainStatus::Intact {
+            checked,
+            scope_end_is_head,
+            scope_start_is_genesis,
+            ..
+        } => {
+            assert_eq!(checked, 4);
+            assert!(scope_start_is_genesis);
+            assert!(
+                scope_end_is_head,
+                "the newest record verified is the newest record stored"
+            );
+        }
+        other => panic!("four untouched records must verify, got {other:?}"),
+    }
+
+    // After: a fixed-status implementation cannot answer this with `Intact`.
+    let target = ids[1];
+    assert_eq!(
+        raw_sql(
+            &store,
+            format!("UPDATE {AUDIT_TABLE} SET permission = 'document:delete' WHERE id = {target}"),
+        )
+        .await,
+        1
+    );
+    match store
+        .verify_chain(&AuditFilter::default())
+        .await
+        .expect("verify")
+    {
+        crate::rbac::audit::ChainStatus::Broken { at_id, reason } => {
+            assert_eq!(
+                at_id,
+                u64::try_from(target).expect("id"),
+                "the edited record is the one named"
+            );
+            assert_eq!(reason, ChainBreak::DigestMismatch);
+        }
+        other => panic!(
+            "an edited record must change the verdict; got {other:?}, which means \
+             verify_chain is not reading the rows it was given"
+        ),
+    }
+
+    release_table(&store).await;
 }
 
 /// Runs `sql` with no parameters, for the tamper cases.

@@ -117,103 +117,8 @@
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
-use sha2::Digest as _;
 
-use super::AuditEntry;
-
-/// The digest length the chain uses, in bytes (SHA-256).
-pub const CHAIN_HASH_LEN: usize = 32;
-
-/// The `prev_hash` of the first entry in a chain: 32 zero bytes.
-///
-/// A fixed constant rather than `NULL` so every chained record has the same
-/// shape, and so a reader can tell "the start of the log" from "the column was
-/// never filled in".
-pub const GENESIS_PREV_HASH: [u8; CHAIN_HASH_LEN] = [0u8; CHAIN_HASH_LEN];
-
-/// The tamper-evidence seal one chained entry carries.
-///
-/// `prev_hash` is the predecessor's [`entry_hash`](Self::entry_hash);
-/// `entry_hash` is `SHA-256(prev_hash ‖ canonical(entry))` (see the
-/// [module documentation](self) for the canonical form). Both are raw 32-byte
-/// digests, which is how the store keeps them (`BYTEA NOT NULL`).
-///
-/// An entry with no seal (`AuditEntry::seal == None`) was never chained — it is
-/// not "the first entry": the first entry carries `prev_hash ==
-/// GENESIS_PREV_HASH` and a real `entry_hash`. Unsealed records are excluded
-/// from verification.
-/// The two digests are `serde(default)`ed **field-wise**: `serde` answers
-/// `[u8; 32]` only for the first 32-array in a struct, and a seal that lost its
-/// `entry_hash` on a round trip through a host's JSON export would read back as
-/// 32 zero bytes — indistinguishable from "never written" and silently weaker
-/// than what was stored. Defaulting each field to the genesis digest keeps the
-/// decode total, and such a seal fails verification as a digest mismatch rather
-/// than passing as a zero-value one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct AuditSeal {
-    /// The predecessor's `entry_hash`, or [`GENESIS_PREV_HASH`] for the first
-    /// chained entry.
-    #[serde(default = "genesis_bytes")]
-    pub prev_hash: [u8; CHAIN_HASH_LEN],
-    /// `SHA-256(prev_hash ‖ canonical(entry))`.
-    #[serde(default = "genesis_bytes")]
-    pub entry_hash: [u8; CHAIN_HASH_LEN],
-}
-
-const fn genesis_bytes() -> [u8; CHAIN_HASH_LEN] {
-    GENESIS_PREV_HASH
-}
-
-impl AuditSeal {
-    /// The seal of the first entry in a chain: `prev_hash` is the genesis
-    /// digest, `entry_hash` is computed from `entry`'s content.
-    #[must_use]
-    pub fn genesis(entry: &AuditEntry) -> Self {
-        Self::following(&GENESIS_PREV_HASH, entry)
-    }
-
-    /// The seal of an entry that follows `prev_hash`.
-    #[must_use]
-    pub fn following(prev_hash: &[u8; CHAIN_HASH_LEN], entry: &AuditEntry) -> Self {
-        Self {
-            prev_hash: *prev_hash,
-            entry_hash: chain_hash(prev_hash, entry),
-        }
-    }
-
-    /// Whether this claims to be the first entry of a chain (`prev_hash` is the
-    /// genesis digest).
-    ///
-    /// Not a proof: a later record written with a genesis `prev_hash` is exactly
-    /// one of the forgeries [`verify_chain`] reports as an unexpected genesis.
-    #[must_use]
-    pub fn is_genesis(&self) -> bool {
-        self.prev_hash == GENESIS_PREV_HASH
-    }
-
-    /// Whether this record's current content still hashes to `entry_hash`.
-    ///
-    /// Checks this record in isolation. `false` means the content no longer
-    /// matches the digest stored with it; `true` says nothing about any other
-    /// record.
-    #[must_use]
-    pub fn content_matches(&self, entry: &AuditEntry) -> bool {
-        chain_hash(&self.prev_hash, entry) == self.entry_hash
-    }
-}
-
-/// `SHA-256(prev_hash ‖ canonical(entry))` — the one digest function of the
-/// chain.
-///
-/// [`AuditSeal::following`] and [`AuditSeal::content_matches`] both go through
-/// it, so the writer and the verifier cannot drift.
-#[must_use]
-pub fn chain_hash(prev_hash: &[u8; CHAIN_HASH_LEN], entry: &AuditEntry) -> [u8; CHAIN_HASH_LEN] {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(prev_hash);
-    hasher.update(canonical_bytes(entry));
-    hasher.finalize().into()
-}
+use super::{seal::CHAIN_HASH_LEN, AuditEntry};
 
 /// The outcome of verifying a record range against the chain.
 ///
@@ -427,144 +332,6 @@ pub fn verify_chain(entries: &[AuditEntry]) -> ChainStatus {
     }
 }
 
-// ── canonical encoding ──
-
-const TAG_SUBJECT_ID: u8 = 0x01;
-const TAG_SUBJECT_TYPE: u8 = 0x02;
-const TAG_PERMISSION: u8 = 0x03;
-const TAG_ENDPOINT: u8 = 0x04;
-const TAG_GRANTED: u8 = 0x05;
-const TAG_CREATED_AT: u8 = 0x06;
-const TAG_VERDICT: u8 = 0x07;
-const TAG_AUTONOMY_LEVEL: u8 = 0x11;
-const TAG_RISK_SCORE: u8 = 0x12;
-const TAG_DELEGATOR_WEIGHT: u8 = 0x13;
-const TAG_TRUST_PENALTY: u8 = 0x14;
-const TAG_SENSITIVITY: u8 = 0x15;
-const TAG_DOMAIN_MISMATCH: u8 = 0x16;
-const TAG_ANOMALY: u8 = 0x17;
-const TAG_EVIDENCE: u8 = 0x18;
-const TAG_MITIGATION: u8 = 0x19;
-const FLAG_ABSENT: u8 = 0x00;
-const FLAG_PRESENT: u8 = 0x01;
-
-fn push_tagged_str(out: &mut Vec<u8>, tag: u8, value: &str) {
-    out.push(tag);
-    push_len_str(out, value);
-}
-
-fn push_len_str(out: &mut Vec<u8>, value: &str) {
-    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-    out.extend_from_slice(value.as_bytes());
-}
-
-fn push_tagged_f64(out: &mut Vec<u8>, tag: u8, value: f64) {
-    out.push(tag);
-    out.extend_from_slice(&value.to_bits().to_le_bytes());
-}
-
-/// The canonical byte string the digest is computed over.
-///
-/// Exposed so an operator, a test or an external verifier can reproduce the
-/// digest without re-reading the encoder: the layout is the table in the
-/// [module documentation](self#the-canonical-form). `id` and `seal` are
-/// excluded, deliberately (same section).
-#[must_use]
-pub fn canonical_bytes(entry: &AuditEntry) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    push_tagged_str(&mut out, TAG_SUBJECT_ID, &entry.subject_id);
-    push_tagged_str(&mut out, TAG_SUBJECT_TYPE, &entry.subject_type);
-    push_tagged_str(&mut out, TAG_PERMISSION, &entry.permission);
-    push_tagged_str(&mut out, TAG_ENDPOINT, &entry.endpoint);
-    out.push(TAG_GRANTED);
-    out.push(u8::from(entry.granted));
-    out.push(TAG_CREATED_AT);
-    out.extend_from_slice(&entry.created_at.timestamp().to_le_bytes());
-    out.extend_from_slice(&entry.created_at.timestamp_subsec_nanos().to_le_bytes());
-
-    out.push(TAG_VERDICT);
-    match entry.verdict {
-        None => out.push(FLAG_ABSENT),
-        Some(ref verdict) => {
-            out.push(FLAG_PRESENT);
-            push_tagged_str(&mut out, TAG_AUTONOMY_LEVEL, &verdict.autonomy_level);
-            push_tagged_f64(&mut out, TAG_RISK_SCORE, verdict.risk_score);
-            let sub = &verdict.sub_scores;
-            push_tagged_f64(&mut out, TAG_DELEGATOR_WEIGHT, sub.delegator_weight);
-            push_tagged_f64(&mut out, TAG_TRUST_PENALTY, sub.trust_penalty);
-            push_tagged_f64(&mut out, TAG_SENSITIVITY, sub.sensitivity);
-            push_tagged_f64(&mut out, TAG_DOMAIN_MISMATCH, sub.domain_mismatch);
-            push_tagged_f64(&mut out, TAG_ANOMALY, sub.anomaly);
-            out.push(TAG_EVIDENCE);
-            out.extend_from_slice(&(verdict.evidence.len() as u64).to_le_bytes());
-            for line in &verdict.evidence {
-                push_len_str(&mut out, line);
-            }
-            out.push(TAG_MITIGATION);
-            match verdict.mitigation {
-                None => out.push(FLAG_ABSENT),
-                Some(ref mitigation) => {
-                    out.push(FLAG_PRESENT);
-                    push_len_str(&mut out, mitigation);
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/// `value` cut to the microsecond, the precision `TIMESTAMPTZ` stores.
-///
-/// The smallest unit a SQL column can undercut the canonical form by, and the
-/// only reason a seal would not be reproducible from a stored row — see the
-/// [module](self#the-canonical-form) note on truncation. Rounding is
-/// *downwards* (truncation), so the operation is idempotent and a value that
-/// already fits is returned unchanged.
-#[must_use]
-pub fn truncate_to_stored_precision(value: DateTime<Utc>) -> DateTime<Utc> {
-    let sub_micros = value.timestamp_subsec_nanos() % 1_000;
-    if sub_micros == 0 {
-        return value;
-    }
-    value - chrono::Duration::nanoseconds(i64::from(sub_micros))
-}
-
-/// A digest as lowercase hex — the form [`ChainBreak::MissingLink`] is logged
-/// in and the form tests compare.
-#[must_use]
-pub fn hash_hex(hash: &[u8; CHAIN_HASH_LEN]) -> String {
-    hex::encode(hash)
-}
-
-/// Rebuilds an [`AuditSeal`] from the two `BYTEA` columns.
-///
-/// Refuses a wrong length instead of zero-padding it: a 31- or 33-byte value
-/// means the row was not written by this code, and padding it to 32 would make
-/// a damaged seal look like a present one.
-///
-/// # Errors
-///
-/// When either slice is not exactly [`CHAIN_HASH_LEN`] bytes.
-pub fn seal_from_bytes(prev_hash: &[u8], entry_hash: &[u8]) -> Result<AuditSeal> {
-    let prev = <[u8; CHAIN_HASH_LEN]>::try_from(prev_hash).map_err(|_| {
-        anyhow::anyhow!(
-            "prev_hash must be {CHAIN_HASH_LEN} bytes, got {}",
-            prev_hash.len()
-        )
-    })?;
-    let current = <[u8; CHAIN_HASH_LEN]>::try_from(entry_hash).map_err(|_| {
-        anyhow::anyhow!(
-            "entry_hash must be {CHAIN_HASH_LEN} bytes, got {}",
-            entry_hash.len()
-        )
-    })?;
-    Ok(AuditSeal {
-        prev_hash: prev,
-        entry_hash: current,
-    })
-}
-
 /// A `created_at` rebuilt from the seconds/nanoseconds pair PostgreSQL stores.
 ///
 /// Used by [`crate::database::db_audit`] when it rebuilds a row's time from the
@@ -594,6 +361,10 @@ mod tests {
     //! relinking test below is the one that pins `prev_hash` into the digest.
 
     use super::*;
+    use crate::rbac::audit::seal::{
+        canonical_bytes, chain_hash, hash_hex, seal_from_bytes, truncate_to_stored_precision,
+        AuditSeal, GENESIS_PREV_HASH,
+    };
     use crate::rbac::audit::{AuditSubScores, AuditVerdict};
 
     fn verdict(risk: f64) -> AuditVerdict {
@@ -851,6 +622,65 @@ mod tests {
                 scope_end_is_head: true,
             }
         );
+    }
+
+    /// **The length prefix is what makes a variable-length field
+    /// self-delimiting**, and this is the case that needs it: two encodings that
+    /// differ *only* in where one variable-length value ends and the next
+    /// begins.
+    ///
+    /// Field tags separate `subject_id` from `subject_type`, so the
+    /// cross-boundary case passes even with no length prefix at all. What does
+    /// not is a boundary *inside* one field's own structure: `evidence` is a
+    /// list of lines written back to back, and `evidence: ["ab", "c"]` must not
+    /// encode to the same bytes as `evidence: ["a", "bc"]`. Without the prefix
+    /// both render as `ab` `c`, the digests agree, and two different decisions
+    /// share a seal.
+    #[test]
+    fn evidence_lines_without_a_length_prefix_would_collide() {
+        let mut two = entry(1, "read", true);
+        if let Some(ref mut verdict) = two.verdict {
+            verdict.evidence = vec!["ab".to_string(), "c".to_string()];
+        }
+        let mut other = entry(1, "read", true);
+        if let Some(ref mut verdict) = other.verdict {
+            verdict.evidence = vec!["a".to_string(), "bc".to_string()];
+        }
+
+        // Same total characters, same number of lines: only the boundary moves.
+        assert_eq!(
+            two.verdict.as_ref().expect("verdict").evidence.concat(),
+            other.verdict.as_ref().expect("verdict").evidence.concat(),
+            "the two inputs must be indistinguishable once the boundary is lost"
+        );
+        let left = canonical_bytes(&two);
+        let right = canonical_bytes(&other);
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "a length-prefix-free encoder could not differ in size either"
+        );
+        assert_ne!(
+            left, right,
+            "a moved line boundary inside `evidence` must change the canonical bytes \
+             (the length prefix is what keeps this from collapsing)"
+        );
+        assert_ne!(
+            chain_hash(&GENESIS_PREV_HASH, &two),
+            chain_hash(&GENESIS_PREV_HASH, &other),
+            "and therefore the seal"
+        );
+
+        // The same shape across two string fields, for symmetry: `(subject_id,
+        // subject_type)` with the boundary moved keeps the tag, so the prefix is
+        // again the only separator that can help.
+        let mut left_field = entry(1, "read", true);
+        left_field.subject_id = "".to_string();
+        left_field.subject_type = "abc".to_string();
+        let mut right_field = entry(1, "read", true);
+        right_field.subject_id = "a".to_string();
+        right_field.subject_type = "bc".to_string();
+        assert_ne!(canonical_bytes(&left_field), canonical_bytes(&right_field));
     }
 
     /// The canonical form is unambiguous: fields cannot be shifted across
