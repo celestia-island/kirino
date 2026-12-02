@@ -121,6 +121,12 @@ calling at the same moment waits on the advisory lock and then reads what the
 first wrote, so no replica ever decides against a stale count. The advisory
 lock is what covers a key with no row yet, which `FOR UPDATE` alone cannot.
 
+A single `INSERT … ON CONFLICT … DO UPDATE RETURNING` is not used even though
+one can be written: the decision and the write would not share a visible
+snapshot, so two sessions entering the window together both conclude "one more
+fits" and the second overwrites the first — a lost slot, which is exactly the
+amplification this backend exists to prevent.
+
 The rule itself is unchanged, including the boundary the login flow depends
 on: the attempt that *reaches* the limit still gets its slot
 (`LockStatus::Clear`), and the next one is refused with the instant the block

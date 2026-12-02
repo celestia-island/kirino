@@ -147,20 +147,33 @@ fn as_stamp(v: &Value) -> Result<DateTime<Utc>> {
 /// replicas both read `attempts = 4` under a limit of five, both decide "one
 /// more fits", both write 5, and the account got two attempts for one.
 ///
-/// The obvious single-statement answer does not exist in PostgreSQL. An
-/// `INSERT … ON CONFLICT … DO UPDATE RETURNING` can compute from the old row
-/// in `SET` or report from the new row in `RETURNING`, but not both:
+/// A **single statement is expressible** in PostgreSQL, and it was tried
+/// first. The awkward part is real: `SET` may not carry a `FROM`/`LATERAL`
+/// clause, so the old row there is reachable only through the table's own
+/// name, and `RETURNING` resolves that name to the *new* row while rejecting
+/// `EXCLUDED` outright ("invalid reference to FROM-clause entry for table
+/// \"excluded\""). But a materialised CTE bridges the two scopes:
 ///
-/// - `SET` may not carry a `FROM`/`LATERAL` clause, so the old row is
-///   reachable only as the table's own name (unqualified column), never as
-///   `EXCLUDED` (that is the new row);
-/// - `RETURNING` resolves the table's *alias* to the new row, and
-///   `EXCLUDED` is rejected there outright.
+/// ```sql
+/// WITH old AS MATERIALIZED (SELECT attempts AS a FROM kirino_lockouts WHERE lock_key = $1)
+/// INSERT INTO kirino_lockouts AS a0 (lock_key, attempts) SELECT $1, a FROM old
+/// ON CONFLICT (lock_key) DO UPDATE SET attempts = EXCLUDED.attempts + 1
+/// RETURNING (SELECT a FROM old) AS decided_from, attempts AS new_count;
+/// ```
 ///
-/// So a statement that decides "is this the attempt that reaches the limit"
-/// from the old count cannot report the decision from the new one — the two
-/// live in disjoint scopes. `MERGE` does not help: PostgreSQL 16 has no
-/// `RETURNING` on `MERGE` and refuses it inside a `WITH` query.
+/// which does answer both questions at once (`decided_from = 4, new_count = 5`).
+/// Note the scalar subquery: a bare `old.a` in `RETURNING` is rejected with
+/// "missing FROM-clause entry for table \"old\"". (`MERGE` is no route either
+/// way: PostgreSQL 16 has no `RETURNING` on it and refuses it inside a `WITH`
+/// query.)
+///
+/// **What rules that form out is concurrency, not syntax.** The decision and
+/// the write are not the same visible snapshot: two sessions entering the
+/// window together both read the materialised old value and both conclude
+/// "one more fits", and the second `DO UPDATE` simply overwrites the first —
+/// measured as two sessions each reporting `decided_from = 4, new_count = 5`
+/// with a final stored `attempts` of 5 instead of 6. One attempt is silently
+/// lost, which is precisely the amplification the contract forbids.
 ///
 /// What the single statement was protecting — "both callers decided against
 /// one count" — is serialisation, and a transaction gets it directly:
@@ -482,20 +495,34 @@ impl LockoutStore for DbLockoutStore {
     /// # Why not one statement
     ///
     /// The natural shape is a single `INSERT … ON CONFLICT … DO UPDATE
-    /// RETURNING`, and it is what this store first shipped as. It cannot
-    /// work, for a reason that is PostgreSQL's, not a choice:
+    /// RETURNING`, and it is what this store first shipped as. A single
+    /// statement **can** be written; what it cannot be is correct under
+    /// concurrency.
     ///
-    /// - The `DO UPDATE … SET` sees the *old* row only through the table's
-    ///   own name; `EXCLUDED` is the *new* row, and a `FROM`/`LATERAL` clause
-    ///   is not allowed on `DO UPDATE`. So every `SET` expression is written
-    ///   against the old row, and the `RETURNING` clause cannot be: within
-    ///   `RETURNING`, the table alias is the *new* row and `EXCLUDED` is
-    ///   explicitly unreachable. A statement that both decides from the old
-    ///   row and reports the decision from the new one therefore has no way to
-    ///   hand the decision back — which is why the first version's tests read
-    ///   the block's *end* off a counter that had not reached the limit yet.
-    /// - `MERGE` is not allowed in a `WITH` query and has no `RETURNING` in
-    ///   PostgreSQL 16, so it cannot report either.
+    /// The awkwardness is real and cost the first version its honesty:
+    /// `DO UPDATE … SET` reaches the *old* row only through the table's own
+    /// name (no `FROM`/`LATERAL` clause is allowed there), while `RETURNING`
+    /// resolves that name to the *new* row and rejects `EXCLUDED` with
+    /// "invalid reference to FROM-clause entry for table \"excluded\"". Those
+    /// tests read the block's *end* off a counter that had not reached the
+    /// limit yet because of it. A materialised CTE does close the gap —
+    /// `WITH old AS MATERIALIZED (SELECT … WHERE lock_key = $1)` feeding the
+    /// insert, with `RETURNING (SELECT attempts FROM old)` alongside the plain
+    /// (new-row) columns, answers "decided from the old count" and "the new
+    /// state" in one statement.
+    ///
+    /// The reason not to is that **the decision and the write are not the same
+    /// visible snapshot**. Two sessions entering the window together each read
+    /// the materialised old count, each conclude "one more fits", and the
+    /// second `DO UPDATE` overwrites the first: measured, both report the same
+    /// `decided_from` and the same `new_count`, and the stored count ends one
+    /// short of the number of callers that believed they had taken a slot.
+    /// A lost slot is exactly the cross-replica amplification
+    /// [`LockoutStore`] contract item 5 forbids, and no single statement can
+    /// recover it without a lock.
+    ///
+    /// (`MERGE` is not an alternative: PostgreSQL 16 gives it no `RETURNING`
+    /// and refuses it inside a `WITH` query.)
     ///
     /// What the single statement was protecting — "two concurrent callers are
     /// decided against the same count" — is a property of *serialisation*,
@@ -507,7 +534,6 @@ impl LockoutStore for DbLockoutStore {
     /// advisory lock until the first commits, then reads the row the first
     /// wrote. No replica ever decides against a stale count, and there is only
     /// one expression of the window rule in the whole crate.
-    ///
     /// # The arithmetic
     ///
     /// [`step`] is [`InMemoryLockoutStore`]'s `record_failure` verbatim:
