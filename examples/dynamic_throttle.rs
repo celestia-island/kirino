@@ -107,9 +107,10 @@ async fn main() {
     }
 }
 
-/// `ThrottleOutcome` is `#[non_exhaustive]`, so a downstream caller cannot match
-/// it exhaustively anyway; it asks the predicates and only reads `remaining`
-/// once the action is permitted.
+/// Asks the predicates instead of matching: `is_permitted()` is a whitelist (it
+/// is `true` only for `Permitted`), so a refusal variant added later stays a
+/// refusal. A `match` with a `_` arm that meant "success" would not — which is
+/// the trap `#[non_exhaustive]` does *not* close.
 fn describe(outcome: &ThrottleOutcome) -> String {
     if let ThrottleOutcome::Permitted { remaining } = outcome {
         format!("run (remaining={remaining:?})")

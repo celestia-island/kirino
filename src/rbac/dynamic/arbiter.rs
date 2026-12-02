@@ -271,10 +271,11 @@ impl AuthorizationArbiter {
     ///
     /// Every verdict is written to the audit logger when one is installed, on the
     /// lockdown path as well; the audit write cannot fail the decision.
-    /// Mitigations are advisory to the host: this method does not rate-limit and
-    /// does not request human confirmation, so ignoring `mitigation` silently
-    /// upgrades a confirmation-gated verdict to plain access, and an L3 verdict is
-    /// an allow whether or not its throttle is actually enforced.
+    /// Mitigations are advisory to the host: this method does not rate-limit
+    /// (`ThrottleEnforcer` does) and does not request human confirmation, so
+    /// ignoring `mitigation` silently upgrades a confirmation-gated verdict to
+    /// plain access, and an L3 verdict is an allow whether or not its throttle is
+    /// actually enforced.
     ///
     /// For the throttle half of that obligation, pass each allowed verdict
     /// through [`ThrottleEnforcer::enforce`](super::throttle::ThrottleEnforcer::enforce)

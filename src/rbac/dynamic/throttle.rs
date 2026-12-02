@@ -284,24 +284,37 @@ impl RateDecision {
 /// 2. **The action that reaches the limit still runs.** With
 ///    `max_per_window = 5`, the fifth `take` in a window is `Allowed` (with
 ///    `remaining: 0`) and the sixth is `Limited`. The last permitted action's
-///    slot was free when it was taken, so it is not refused after the fact;
-///    this is the same boundary
+///    slot was free when it was taken, so it is not refused after the fact.
+///    This **boundary** is the one
 ///    [`LockoutStore::reserve`](crate::service::login::pipeline::LockoutStore::reserve)
 ///    uses (the attempt that reaches `max_attempts` is checked, the next one is
-///    not), which keeps one process's two counters reading alike.
-///    `max_per_window == 0` refuses the first action.
-/// 3. **The window is fixed, not sliding.** It opens at the first counted
-///    action and is closed once `window_secs` have *elapsed past* it (strictly:
-///    the action exactly at `window_start + window_secs` is still counted
-///    against the old window). Fixed is chosen over sliding on purpose: the
-///    state per key is one counter and one timestamp, a table-backed backend
-///    needs no row-per-action ledger, and a restart cannot resurrect the
-///    action history a sliding log would need. The price is the classic fixed
-///    window sawtooth -- up to `2 x max_per_window` actions can land in a
-///    short span across a boundary -- which this module accepts and documents
-///    rather than hiding. Sliding the window is a backend's prerogative; the
-///    contract only requires the boundary in point 2 and the atomicity in
-///    point 1.
+///    not), so both counters refuse "one past the budget" rather than "on it".
+///    Only the boundary is shared; see point 3 for how the window *resets*
+///    differently, and why.
+///    `max_per_window == 0` refuses every action (not just the first): the
+///    count starts at 0 and `0 >= 0` refuses before any increment.
+/// 3. **The window is fixed, not sliding, and resets in one step.** It opens
+///    at the first counted action and is replaced by a fresh window once
+///    `window_secs` have *elapsed past* it (strictly: the action exactly at
+///    `window_start + window_secs` is still counted against the old window).
+///    Fixed is chosen over sliding on purpose: the state per key is one
+///    counter and one timestamp, a table-backed backend needs no
+///    row-per-action ledger, and a restart cannot resurrect the action history
+///    a sliding log would need. The price is the classic fixed window
+///    sawtooth -- up to `2 x max_per_window` actions can land in a short span
+///    across a boundary -- which this module accepts and documents rather than
+///    hiding. Sliding the window is a backend's prerogative; the contract only
+///    requires the boundary in point 2 and the atomicity in point 1.
+///
+///    **Reset differs from `LockoutStore` on purpose, and only here.** The
+///    lockout resets in two steps: a key that hit `max_attempts` stays blocked
+///    for `window_secs + lockout_secs`, so a burst is followed by a quiet
+///    observation period even after the counting window has passed. A rate
+///    limit has no such second phase -- speed is a *continuous* property, so
+///    the budget is full again the moment the window is; carrying a lockout
+///    tail would refuse the sixth action at t=6 s and still refuse it at
+///    t=64 s, which is not what "30 per minute" says. The two therefore agree
+///    on the boundary (point 2) and disagree on reset, by design.
 /// 4. **The caller's clock decides.** Every method takes `now`; the store reads
 ///    no clock of its own, so a test drives a window without sleeping and a
 ///    replica compares against the same instant the host used for the rest of
@@ -409,8 +422,16 @@ impl InMemoryRateLimitStore {
         });
 
         // The window is fixed: it opens on the first counted action and is
-        // reset only once it has passed. A clock that stepped backwards keeps
-        // the old window (elapsed is negative, so it is not past).
+        // `reset in one step` once it has passed. A clock that stepped
+        // backwards keeps the old window (elapsed is negative, so it is not
+        // past).
+        //
+        // This is a one-step reset, unlike `LockoutStore`'s two-step one: a
+        // lockout keeps a blocked key quiet for `window_secs + lockout_secs`,
+        // whereas a rate limit has no observation phase and is full again as
+        // soon as the window is. The *boundary* is the same (the action that
+        // reaches the budget runs, the next is refused); see the trait's
+        // contract, point 3.
         if now.signed_duration_since(entry.window_start) > window {
             entry.count = 0;
             entry.window_start = now;
@@ -451,6 +472,13 @@ impl RateLimitStore for InMemoryRateLimitStore {
 /// a hand-built verdict). **Every variant except [`Permitted`](Self::Permitted)
 /// is a refusal**; use [`is_permitted`](Self::is_permitted) rather than
 /// matching on names.
+///
+/// [`is_permitted`](Self::is_permitted) is a whitelist (`matches!` on
+/// `Permitted` only), so a variant added later is a refusal by default. The
+/// `#[non_exhaustive]` attribute is *not* a substitute: it only forces a
+/// downstream match to carry a `_` arm, and a `_` arm that means "run the
+/// action" would wave every refusal through. Its only guarantee is that adding
+/// a variant does not break a downstream build in a hard-to-diagnose way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThrottleOutcome {
@@ -836,31 +864,81 @@ mod tests {
 
     // ---- 1. A denial costs no budget -------------------------------------
 
+    /// A denial must not touch the store **at all**, and the only way to see
+    /// that is to give it a verdict the throttle branch would otherwise act on.
+    ///
+    /// `authorize` attaches the level's configured strategy to a *denied*
+    /// verdict too, so `allowed: false` with `Some(Throttle { .. })` is the
+    /// production shape -- an L3 delegator that was refused by something other
+    /// than its level. Both denial shapes are exercised here, and both must
+    /// leave the budget whole. (The earlier version of this test used only the
+    /// `Block` shape, which never reaches the store on any path, so moving the
+    /// early return below the `match` left it green.)
     #[tokio::test]
     async fn denied_verdicts_do_not_consume_the_budget() {
-        let enforcer = enforcer(KeyMode::PerSubject);
+        let budget = 3u32;
         let req = request("file.read");
-        let denied = denied_verdict();
 
+        // Shape 1: the production one -- a denial carrying a `Throttle`, which
+        // is what `authorize` attaches when an L3 delegator is refused.
+        let mut denied_with_throttle = denied_verdict();
+        denied_with_throttle.mitigation = Some(Strategy::Throttle {
+            max_rate_per_min: budget,
+        });
+        // Shape 2: a denial carrying the `Block` the lockdown path uses.
+        let denied_with_block = denied_verdict();
+        assert!(
+            matches!(denied_with_block.mitigation, Some(Strategy::Block { .. })),
+            "the second denial shape is the Block one"
+        );
+
+        // Leg 1 -- the report. Whatever a denial costs, it reports `Denied`,
+        // and it does so on both shapes.
+        let reporter = enforcer(KeyMode::PerSubject);
         for i in 0..10 {
             assert_eq!(
-                enforcer.enforce(&denied, &req, t(i)).await,
+                reporter.enforce(&denied_with_throttle, &req, t(i)).await,
                 ThrottleOutcome::Denied,
-                "a denial is reported as a denial"
+                "a throttled-shape denial is still reported as a denial"
+            );
+            assert_eq!(
+                reporter.enforce(&denied_with_block, &req, t(i)).await,
+                ThrottleOutcome::Denied,
+                "a block-shape denial is still reported as a denial"
             );
         }
 
-        // A full budget is still available afterwards.
-        let allowed = throttled_verdict(3);
-        for i in 0..3 {
-            assert_eq!(
-                enforcer.enforce(&allowed, &req, t(100 + i)).await,
-                ThrottleOutcome::Permitted {
-                    remaining: Some(2 - u32::try_from(i).unwrap())
-                },
-                "denials before the window must not have spent any of it"
-            );
-        }
+        // Leg 2 -- the budget. This is the leg that actually holds the
+        // property, and it needs *one* denial followed immediately by a grant
+        // in the same window: a single denial can move `remaining` by at most
+        // one, so a full-budget assertion is sensitive to it, while an early
+        // return moved below the `match` shows up as `remaining: 1` instead of
+        // `2`. (A long prefix of denials would instead exhaust, roll, or
+        // saturate the bucket and hide the delta -- which is how the first
+        // version of this test missed it.)
+        //
+        // The budget the grant reports is the *same* `budget` the denial
+        // carried, so the denial's own `Throttle` is what would be charged.
+        let single = enforcer(KeyMode::PerSubject);
+        assert_eq!(
+            single.enforce(&denied_with_throttle, &req, t(0)).await,
+            ThrottleOutcome::Denied,
+            "one throttled-shape denial"
+        );
+        assert_eq!(
+            single.enforce(&throttled_verdict(budget), &req, t(1)).await,
+            ThrottleOutcome::Permitted {
+                remaining: Some(budget - 1)
+            },
+            "one denial must not have spent a slot: the grant still sees a full budget"
+        );
+        assert_eq!(
+            single.enforce(&throttled_verdict(budget), &req, t(2)).await,
+            ThrottleOutcome::Permitted {
+                remaining: Some(budget - 2)
+            },
+            "and the window really is the one the denial would have charged"
+        );
     }
 
     // ---- 2. The throttle actually limits ---------------------------------
@@ -1137,18 +1215,40 @@ mod tests {
         );
     }
 
+    /// `max_rate_per_min: 0` is a permanent stop, not "one per window".
+    ///
+    /// The check that makes it so is `count >= max_per_window` *before* the
+    /// increment, together with `count` starting at 0: a zero budget can never
+    /// reach the increment, whatever instant the caller passes. Rewriting the
+    /// refusal into a "let one through, then count" shape would hand out one
+    /// action per window, so this walks the window boundaries rather than
+    /// asserting the first call alone.
     #[tokio::test]
-    async fn a_zero_budget_refuses_the_first_action() {
+    async fn a_zero_budget_refuses_every_action_at_every_instant() {
         let enforcer = enforcer(KeyMode::PerSubject);
+        let req = request("file.read");
+        let verdict = throttled_verdict(0);
+
         assert_eq!(
-            enforcer
-                .enforce(&throttled_verdict(0), &request("file.read"), t(0))
-                .await,
+            enforcer.enforce(&verdict, &req, t(0)).await,
             ThrottleOutcome::RateLimited {
                 retry_after_secs: 60
             },
             "a zero budget is a stop, not an unlimited pass"
         );
+
+        // Every window boundary, and every instant around it: the verdict must
+        // never become `Permitted`, so the window never reopens. Only the shape
+        // is asserted -- `retry_after_secs` legitimately counts down as `now`
+        // advances, and at an exact boundary it is 0 while the window still
+        // refuses.
+        for instant in (0..=600).step_by(5).chain([59, 60, 61, 119, 120, 121]) {
+            let outcome = enforcer.enforce(&verdict, &req, t(instant)).await;
+            assert!(
+                matches!(outcome, ThrottleOutcome::RateLimited { .. }),
+                "a zero budget refuses at t={instant}s too, and the window never reopens: {outcome:?}"
+            );
+        }
     }
 
     #[test]

@@ -100,10 +100,19 @@ Three of those entries deserve a sentence each:
 
 `RateLimited` is not a warning. `is_permitted()` returns `false` for it, and
 `is_rate_limited()` distinguishes it from the other refusals so the caller can
-answer **429** (wait `retry_after_secs`, re-request) rather than **403**. The
-type docs on `ThrottleOutcome` say this in as many words, and the enum is
-`#[non_exhaustive]` so a downstream cannot match it exhaustively and silently
-treat a new refusal variant as success.
+answer **429** (wait `retry_after_secs`, re-request) rather than **403**.
+
+`is_permitted()` is a **whitelist**: it is `true` only for `Permitted { .. }`, so
+a variant added later is a refusal unless someone deliberately changes that
+predicate. Do not open-code the check as a blacklist of refusals.
+
+`#[non_exhaustive]` is *not* a second line of defence. It only forces a
+downstream match to carry a `_` arm — `match o { Permitted { .. } => 1, _ => 0 }`
+compiles fine, and a `_` arm that means "success" silently runs every future
+refusal. What the attribute buys is narrower and still worth having: adding a
+variant cannot produce a hard-to-diagnose match error downstream. **Reading the
+return value correctly is still the caller's job**, which is why the example uses
+the predicates rather than matching.
 
 ## Window and boundary
 
@@ -116,17 +125,29 @@ sliding log would require. The price is the classic sawtooth: up to
 documented rather than hidden; a sliding window is a backend's prerogative, and
 the trait contract only pins atomicity and the boundary below.
 
-The boundary is the one `LockoutStore` uses: with `max_per_window = 5`, the
+The **boundary** is the one `LockoutStore` uses: with `max_per_window = 5`, the
 **fifth** action in a window runs (with `remaining: 0`) and the **sixth** is
 refused. The action that reaches the limit took a slot that was free; refusing
 it after the fact would be an off-by-one that also contradicts the login
 lockout, which checks the fifth wrong password and refuses the sixth. The
 action exactly at `window_start + window_secs` still belongs to the old window.
 
+The **reset** is *not* the lockout's, on purpose. A lockout resets in two steps:
+a key that reached its limit stays blocked for `window_secs + lockout_secs`, so
+a burst is followed by a quiet observation period. A rate limit has no second
+phase — speed is continuous, so the budget is whole again the moment the window
+is. Copying the lockout tail would refuse the sixth action at 6 s and still
+refuse it at 64 s, which is not what "30 per minute" says. So: boundary shared,
+reset different.
+
 `take` is one atomic step under a single write lock. Reading the count and
 writing it back in two statements is the concurrency hole the trait contract
-exists to close, and the module's tests hand 64 concurrent requests through a
-budget of 5 and assert exactly 5 get through.
+exists to close. The module's test hands 64 concurrent requests through a budget
+of 5 and asserts exactly 5 get through; note what that does and does not prove —
+it pins the *observable* budget, but because `enforce` reaches the store through
+a single short `await`, the check-then-increment window is narrow enough that
+splitting the critical section may still pass it. A backend that cannot make
+`take` atomic must not rely on that test.
 
 ## Choosing the key dimension
 
