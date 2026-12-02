@@ -31,10 +31,18 @@ macro_rules! refused_with {
 /// A user table — account to Argon2id hash — that writes password state
 /// through the same store the pipeline reads, the way a host would, and
 /// counts how often its verifier is reached.
+/// A hook fired at each credential verification with the 1-based attempt
+/// number, so a test can sample the lockout bucket at that instant.
+type VerifyHook = Arc<dyn Fn(usize) + Send + Sync>;
+
 struct Table {
     hashes: Mutex<HashMap<String, String>>,
     states: Arc<dyn PasswordStateStore>,
     verify_calls: AtomicUsize,
+    /// Fires at the moment a credential is verified, so a test can observe
+    /// whether the attempt slot was already taken (count-before-verify) or
+    /// not (verify-before-count).
+    on_verify: Mutex<Option<VerifyHook>>,
 }
 
 impl Table {
@@ -43,6 +51,7 @@ impl Table {
             hashes: Mutex::new(HashMap::new()),
             states,
             verify_calls: AtomicUsize::new(0),
+            on_verify: Mutex::new(None),
         })
     }
 
@@ -65,7 +74,10 @@ impl CredentialVerifier for Table {
         account: &str,
         secret: &str,
     ) -> anyhow::Result<CredentialVerdict> {
-        self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        let nth = self.verify_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(hook) = self.on_verify.lock().unwrap().clone() {
+            hook(nth);
+        }
         let hash = self.hashes.lock().unwrap().get(account).cloned();
         let Some(hash) = hash else {
             // No dummy cost here: the pipeline pays it, once, for this verdict.
@@ -84,11 +96,26 @@ impl CredentialVerifier for Table {
         password_hash: &str,
         state: &PasswordState,
     ) -> anyhow::Result<()> {
-        self.hashes
+        // Honour the port's contract: the two writes never disagree, so a
+        // failed state write puts the previous hash back (a real host does
+        // both in one statement in its own database).
+        let previous = self
+            .hashes
             .lock()
             .unwrap()
             .insert(account.to_owned(), password_hash.to_owned());
-        self.states.put(account, *state).await
+        if let Err(e) = self.states.put(account, *state).await {
+            match previous {
+                Some(old) => {
+                    self.hashes.lock().unwrap().insert(account.to_owned(), old);
+                }
+                None => {
+                    self.hashes.lock().unwrap().remove(account);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -202,6 +229,187 @@ fn pending() -> Arc<dyn ConsumableStore<JourneyRecord>> {
 
 fn two_factor() -> MfaRequirement {
     MfaRequirement::Required(Policy::all([Factor::Password, Factor::Otp]).unwrap())
+}
+
+/// The change-password path charges the same bucket as the sign-in path,
+/// BEFORE it reads the credential: a flood of wrong current passwords locks
+/// the account, and the next attempt never reaches the verifier.
+///
+/// Negative control (applied and seen red): read the block, verify, then
+/// count - the sixth attempt still pays for a full verification.
+#[tokio::test]
+async fn a_change_password_flood_counts_before_it_verifies() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let (pipeline, table, states) =
+        rig(|b| b.lockout(store.clone() as Arc<dyn LockoutStore>, policy));
+    table.add("alice", PASSWORD);
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // Observe the bucket at the instant the credential is verified: the slot
+    // for THIS attempt must already be taken. An implementation that verifies
+    // first and counts afterwards shows one fewer failure here.
+    let observed: Arc<std::sync::Mutex<Vec<Option<u32>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let store_hook = Arc::clone(&store);
+        let seen = Arc::clone(&observed);
+        let hook: VerifyHook = Arc::new(move |_nth: usize| {
+            let sample = store_hook.peek_failures(&LockKey::account("alice"));
+            seen.lock().unwrap().push(sample);
+        });
+        *table.on_verify.lock().unwrap() = Some(hook);
+    }
+
+    // Only the change-password path makes these five failures. Each one is
+    // counted BEFORE it verifies, so the bucket grows in step with the
+    // verifier: an implementation that verifies first and counts afterwards
+    // leaves the bucket one behind on the way in.
+    for attempt in 1..=5u32 {
+        let err = pipeline
+            .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+            .await
+            .expect_err("a wrong current password is refused");
+        assert!(
+            matches!(err, LoginError::InvalidCredentials),
+            "the refusal is the uniform one, got {err:?}"
+        );
+        assert_eq!(
+            table.verify_calls(),
+            attempt as usize,
+            "attempt {attempt} verified once"
+        );
+        let samples = observed.lock().unwrap().clone();
+        assert_eq!(
+            samples.len(),
+            attempt as usize,
+            "attempt {attempt} was observed by the verifier hook"
+        );
+        assert_eq!(
+            samples.last().copied().flatten(),
+            Some(attempt),
+            "attempt {attempt} must be counted BEFORE it verifies"
+        );
+        // The slot was taken before the credential was read: the bucket now
+        // holds exactly this many failures.
+        let stored = store
+            .status(&LockKey::account("alice"), Utc::now())
+            .await
+            .unwrap();
+        if attempt < 5 {
+            assert!(
+                matches!(stored, LockStatus::Clear),
+                "attempt {attempt} is under the limit, got {stored:?}"
+            );
+        } else {
+            assert!(
+                matches!(stored, LockStatus::LockedUntil(_)),
+                "the fifth attempt fills the bucket, got {stored:?}"
+            );
+        }
+    }
+
+    // The sixth is refused before any verification happens.
+    let verified_before = table.verify_calls();
+    let sixth = pipeline
+        .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+        .await
+        .expect_err("the account is locked");
+    assert!(
+        matches!(sixth, LoginError::Locked { .. }),
+        "a filled bucket must lock, got {sixth:?}"
+    );
+    assert_eq!(
+        table.verify_calls(),
+        verified_before,
+        "a locked change-password attempt must not reach the verifier"
+    );
+}
+
+/// The hash write and the state write never disagree: when the state write
+/// fails, the previous hash is put back, so the old password still works and
+/// the new one never does.
+///
+/// Negative control (applied and seen red): drop the compensating write -
+/// the new password is accepted while the state still says otherwise.
+#[tokio::test]
+async fn a_failed_state_write_restores_the_previous_password() {
+    let states = Arc::new(FailingPut::new());
+    let table = Table::new(Arc::clone(&states) as Arc<dyn PasswordStateStore>);
+    let pipeline = LoginPipeline::builder(table.clone() as Arc<dyn CredentialVerifier>)
+        .password_states(Arc::clone(&states) as Arc<dyn PasswordStateStore>)
+        .acr_scale(scale())
+        .build();
+    table.add("alice", PASSWORD);
+    states
+        .put("alice", PasswordState::initial(Utc::now()))
+        .await
+        .unwrap();
+
+    states.start_failing();
+    let err = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .expect_err("the state write fails");
+    assert!(
+        format!("{err:?}").contains("state store down"),
+        "the failure names the store, got {err:?}"
+    );
+
+    states.stop_failing();
+    // The old password is untouched...
+    let old = pipeline.password_login("alice", PASSWORD, None).await;
+    assert!(
+        !matches!(old, Err(LoginError::InvalidCredentials)),
+        "the previous hash must be restored, got {old:?}"
+    );
+    // ...and the new one was never installed.
+    let fresh = pipeline.password_login("alice", OTHER_PASSWORD, None).await;
+    assert!(
+        matches!(fresh, Err(LoginError::InvalidCredentials)),
+        "the rejected new password must not work, got {fresh:?}"
+    );
+}
+
+/// A state store whose `put` can be told to fail, so the compensating write
+/// in `set_password` is observable: the hash must go back to the old value.
+struct FailingPut {
+    inner: InMemoryPasswordStateStore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl FailingPut {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryPasswordStateStore::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn stop_failing(&self) {
+        self.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn start_failing(&self) {
+        self.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl PasswordStateStore for FailingPut {
+    async fn get(&self, account: &str) -> anyhow::Result<Option<PasswordState>> {
+        self.inner.get(account).await
+    }
+
+    async fn put(&self, account: &str, state: PasswordState) -> anyhow::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("state store down"));
+        }
+        self.inner.put(account, state).await
+    }
 }
 
 fn memory_states() -> Arc<dyn PasswordStateStore> {
@@ -1098,6 +1306,74 @@ async fn factor_guesses_count_toward_the_lockout() {
             .await,
         LoginError::InvalidPending
     ));
+}
+
+/// A hop bucket is charged by the real sign-in path, not only by a test
+/// that reserves it by hand: a flood from one hop fills THAT bucket, and the
+/// next attempt from the same hop is refused even though the account bucket
+/// still has room.
+///
+/// This is the pin for `reserve_attempt` charging every bucket. Negative
+/// control (applied and seen red): reserve only the account bucket - the
+/// sixth attempt from the flooded hop is granted instead of locked.
+#[tokio::test]
+async fn a_flooded_hop_is_refused_on_its_own_before_the_account_fills() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let (scoped, table, _) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .lockout_scope(LockoutScope::AccountAndHop)
+    });
+    table.add("alice", PASSWORD);
+
+    // Fill one hop's bucket through the real path.
+    for _ in 0..5 {
+        let err = scoped
+            .password_login("alice", "wrong", Some("192.0.2.50"))
+            .await
+            .expect_err("a wrong password is refused");
+        assert!(
+            matches!(err, LoginError::InvalidCredentials),
+            "the refusal is the uniform one, got {err:?}"
+        );
+    }
+    // The hop bucket is full; the account bucket is not.
+    assert!(
+        matches!(
+            store
+                .status(&LockKey::scoped("192.0.2.50", "alice"), Utc::now())
+                .await
+                .unwrap(),
+            LockStatus::LockedUntil(_)
+        ),
+        "the flooded hop's own bucket must hold the block"
+    );
+
+    // A sixth attempt from that hop is refused WITHOUT a credential read.
+    let verified_before = table.verify_calls();
+    let refused = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.50"))
+        .await
+        .unwrap();
+    assert_eq!(shape(&refused), "locked", "the flooded hop is refused");
+    assert_eq!(
+        table.verify_calls(),
+        verified_before,
+        "a locked hop must not reach the credential verifier"
+    );
+
+    // The account bucket was charged by the same flood, so a different hop
+    // is refused too - reserving charges every bucket, and that is what
+    // keeps a rotating hop string from minting a fresh budget.
+    let other = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.51"))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&other),
+        "locked",
+        "the flood also filled the account bucket"
+    );
 }
 
 /// A client-scoped lockout never widens the account's budget: the account's

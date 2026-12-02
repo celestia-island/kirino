@@ -276,6 +276,20 @@ pub struct InMemoryLockoutStore {
     cap: usize,
 }
 
+impl InMemoryLockoutStore {
+    /// Non-blocking read of the failure count under `key`, for tests that
+    /// must observe the bucket from inside a synchronous hook (the credential
+    /// verifier) without awaiting. `None` means the lock was contended, so the
+    /// caller cannot conclude anything from that sample.
+    #[cfg(test)]
+    pub(crate) fn peek_failures(&self, key: &LockKey) -> Option<u32> {
+        self.entries
+            .try_read()
+            .ok()
+            .and_then(|map| map.get(key.as_str()).map(|e| e.attempts))
+    }
+}
+
 impl Default for InMemoryLockoutStore {
     fn default() -> Self {
         Self::new()
