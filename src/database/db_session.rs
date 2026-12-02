@@ -46,10 +46,52 @@ const SCHEMA_WARMUP_LOCK_KEY: i64 = 0x6b69_7269_6e6f_5f73;
 #[derive(Debug, Clone)]
 pub struct DbSessionStore {
     conn: PgExecutor,
-    /// Shared so cloning the store does not re-run the warm-up on every
-    /// replica-local copy; this is a process-local latch, not a durability
-    /// boundary.
+    /// Whether [`ensure_schema`](DbSessionStore::ensure_schema) has run on this
+    /// instance. Read by [`require_anchor`](DbSessionStore::require_anchor) to
+    /// choose the error a missing table gets: "you never initialized" versus
+    /// "the deployment's role cannot see the table". It is a process-local
+    /// latch, not a durability boundary - a fresh instance starts uninitialized
+    /// even though the table exists.
     schema_ready: Arc<AtomicBool>,
+    /// Test-only: when set, [`end_sessions_and_bump_version`] fails *after* the
+    /// `DELETE` has run inside the transaction and before the anchor is
+    /// written.
+    ///
+    /// This is the only way to observe the property the method exists for -
+    /// that a revocation is all-or-nothing. There is no honest way to fail a
+    /// real PostgreSQL statement between two statements of the same transaction
+    /// from the outside, and a second connection cannot force it either: the
+    /// rows are locked by the open transaction, so an outside writer blocks
+    /// rather than errors. Injecting the failure at the exact point keeps the
+    /// production path identical (the flag is `false` there and compiled out of
+    /// release shapes) while letting a test see the rollback.
+    #[cfg(test)]
+    fault: crate::database::pg_test_support::AnchorFault,
+}
+
+impl DbSessionStore {
+    /// Arms the test-only fault injection. Only exists under `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn fail_anchor_write_for_tests(&self) {
+        self.schema_ready_fault().trigger();
+    }
+
+    #[cfg(test)]
+    fn schema_ready_fault(&self) -> &crate::database::pg_test_support::AnchorFault {
+        &self.fault
+    }
+
+    /// Whether the test-only fault is armed; always `false` outside tests.
+    fn anchor_write_fails(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.fault.is_armed()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
 }
 
 impl DbSessionStore {
@@ -57,6 +99,8 @@ impl DbSessionStore {
         Self {
             conn,
             schema_ready: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fault: crate::database::pg_test_support::AnchorFault::default(),
         }
     }
 
@@ -67,16 +111,31 @@ impl DbSessionStore {
     ///
     /// The advisory lock is selected as `::text`. Without the cast PostgreSQL
     /// hands back a `VOID` column, which the driver cannot decode - the defect
-    /// that keeps `db_totp_replay`'s warm-up from running at all.
+    /// that kept `db_totp_replay`'s warm-up from running at all.
     ///
-    /// Hosts do not have to call this: the store runs it lazily the first time
-    /// it touches the anchor, so a host that upgraded without adding a
-    /// migration still works. Call it explicitly at boot to pay the cost once,
-    /// ahead of traffic.
+    /// # Deployment
+    ///
+    /// **Call this from the host's initialization path, once, at boot.** It is
+    /// the only place that issues DDL. The store deliberately does *not* run it
+    /// from [`bump_version`](PersistentSessionStore::bump_version) or
+    /// [`end_sessions_and_bump_version`](PersistentSessionStore::end_sessions_and_bump_version):
+    /// a production application role usually holds `SELECT, INSERT, UPDATE,
+    /// DELETE` on the tables and nothing more, so `CREATE TABLE` would fail
+    /// with `permission denied for schema public` - in the middle of a request,
+    /// on every replica, only in an environment that granted no DDL. Keeping DDL
+    /// on an explicit call means the privilege is needed exactly where a
+    /// deployment can grant it, and a missing table fails with an error that
+    /// says which call to run.
+    ///
+    /// A deployment that would rather not grant DDL at all can create
+    /// [`SUBJECT_VERSIONS_TABLE`] from its own migration instead, using the DDL
+    /// documented on that constant; the store never insists on creating it.
     ///
     /// # Errors
     ///
-    /// The database error when the DDL fails.
+    /// The database error when the DDL fails - including `permission denied`,
+    /// which is the error a role without `CREATE` will see here and the reason
+    /// this is not on the hot path.
     pub async fn ensure_schema(&self) -> Result<()> {
         if self.schema_ready.load(Ordering::Acquire) {
             return Ok(());
@@ -103,14 +162,54 @@ impl DbSessionStore {
         Ok(())
     }
 
-    /// Runs [`ensure_schema`](Self::ensure_schema) once per store instance,
-    /// before any statement that touches the anchor table.
+    /// Confirms the anchor table is usable, mapping "no such table" to an
+    /// error that names the fix.
     ///
-    /// Security semantics: a failed warm-up propagates. It must not be skipped
-    /// to "keep the store usable", because the next statement would then fail
-    /// anyway - and failing here names the cause.
-    async fn ensure_anchor(&self) -> Result<()> {
-        self.ensure_schema().await
+    /// This runs on the write paths (`bump_version`,
+    /// `end_sessions_and_bump_version`) and issues **no DDL**: it only checks
+    /// whether the relation exists. Anything other than "missing" - notably a
+    /// `permission denied` - is returned untouched, because that is a different
+    /// deployment problem and must not be reported as "call
+    /// [`ensure_schema`](Self::ensure_schema)".
+    ///
+    /// Security semantics: a missing anchor is fail-closed. Continuing without
+    /// it would write a bump nowhere, which is precisely the silent no-op this
+    /// table exists to prevent.
+    async fn require_anchor(&self) -> Result<()> {
+        let cmd = raw::sql(
+            "SELECT to_regclass($1) IS NOT NULL AS present",
+            vec![Value::Text(SUBJECT_VERSIONS_TABLE.to_string())],
+        );
+        let present = match self.conn.execute(&cmd).await {
+            Ok(reply) => raw::first_row(&reply)
+                .and_then(|(columns, row)| raw::cell(columns, row, "present").ok())
+                .and_then(|value| match value {
+                    Value::Bool(present) => Some(*present),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            // A failed probe is not evidence that the table is fine; it is also
+            // not necessarily "missing", so report it with its own cause.
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot verify the {SUBJECT_VERSIONS_TABLE} table: {error}"
+                ))
+            }
+        };
+        if present {
+            return Ok(());
+        }
+        if self.schema_ready.load(Ordering::Acquire) {
+            Err(anyhow::anyhow!(
+                "{SUBJECT_VERSIONS_TABLE} disappeared after initialization; recreate it                  (see DbSessionStore::ensure_schema) before revoking"
+            ))
+        } else {
+            Err(anyhow::anyhow!(
+                "{SUBJECT_VERSIONS_TABLE} does not exist. Call DbSessionStore::ensure_schema \
+                 once from the host's initialization path (or create the table from your \
+                 migration); this store issues DDL only from that call, never on a request path"
+            ))
+        }
     }
 
     /// Reads the subject's anchored version; `Ok(None)` means no bump has ever
@@ -118,8 +217,14 @@ impl DbSessionStore {
     ///
     /// This is the only authority for [`bump_version`](PersistentSessionStore::bump_version);
     /// it does not depend on the subject having any session rows.
+    ///
+    /// Security semantics: two outcomes are deliberately not conflated. "This
+    /// subject has no anchor row" is `Ok(None)` - a subject that was never
+    /// bumped - while "the anchor table cannot be read" (missing, no privilege,
+    /// connection failure) is an **error**. Falling back to `None` on a read
+    /// failure would read as "never bumped" and resurrect every session of
+    /// every subject the moment the table became unreachable.
     async fn read_anchor(&self, subject_id: &str) -> Result<Option<u64>> {
-        self.ensure_anchor().await?;
         let cmd = raw::sql(
             format!("SELECT version FROM {SUBJECT_VERSIONS_TABLE} WHERE subject_id = $1"),
             vec![Value::Text(subject_id.to_string())],
@@ -398,8 +503,15 @@ impl PersistentSessionStore for DbSessionStore {
     /// after a bump.
     ///
     /// `Ok(None)` means the subject has never been bumped *and* has no session
-    /// row; a subject with rows but no anchor reports those rows with
-    /// version 0, which is the same "no invalidation yet" reading.
+    /// row; a subject with rows but no anchor reports those rows with version
+    /// 0, which is the same "no invalidation yet" reading - but only when the
+    /// row itself says 0. A row that carries a positive version while its
+    /// anchor is missing means the anchor was lost after a bump, and that is an
+    /// **error**, not a fallback: falling back would re-admit every session
+    /// this subject's revocations had invalidated.
+    ///
+    /// Security semantics: an unreadable anchor also propagates as an error -
+    /// `Ok(None)` must only ever mean "this subject was never bumped".
     async fn load_session_metadata(&self, subject_id: &str) -> Result<Option<SessionRow>> {
         let anchored = self.read_anchor(subject_id).await?;
         let cmd = raw::sql(
@@ -419,7 +531,34 @@ impl PersistentSessionStore for DbSessionStore {
                 context: raw::as_opt_text(raw::cell(columns, row, "context")?)?
                     .map(|s| serde_json::from_str(&s))
                     .transpose()?,
-                version: anchored.unwrap_or(u64::try_from(row_version).unwrap_or(0)),
+                version: match anchored {
+                    // A subject that has never been bumped has nothing to
+                    // resurrect, so its row's mint version *is* the current one.
+                    Some(version) => version,
+                    None => {
+                        let row_version = u64::try_from(row_version).map_err(|_| {
+                            anyhow::anyhow!(
+                                "negative session version {row_version} for subject {subject_id:?}"
+                            )
+                        })?;
+                        if row_version > 0 {
+                            // A positive version on the row means a bump happened
+                            // once, and its anchor is gone. Reading the row's
+                            // version as current would honour every session of
+                            // this subject again - the exact resurrection this
+                            // table exists to prevent - so refuse instead.
+                            return Err(anyhow::anyhow!(
+                                "{SUBJECT_VERSIONS_TABLE} has no row for subject {subject_id:?} \
+                                 but its session row carries version {row_version}: the version \
+                                 anchor was lost. Refusing to report a current version that \
+                                 would re-admit sessions revoked since it was recorded"
+                            ));
+                        }
+                        // Version 0 and no anchor: this subject has never been
+                        // bumped, so 0 is the honest answer.
+                        0
+                    }
+                },
                 expires_at: chrono::DateTime::parse_from_rfc3339(&raw::as_text(raw::cell(
                     columns,
                     row,
@@ -451,7 +590,7 @@ impl PersistentSessionStore for DbSessionStore {
     /// Writes the subject's anchor. Never moves it backwards, and does not
     /// touch session rows.
     async fn bump_version(&self, subject_id: &str, version: u64) -> Result<()> {
-        self.ensure_anchor().await?;
+        self.require_anchor().await?;
         self.conn
             .execute(&anchor_upsert_sql(subject_id, version))
             .await?;
@@ -479,9 +618,17 @@ impl PersistentSessionStore for DbSessionStore {
     /// deleted, which is the defect this replaces: `UPDATE ... WHERE
     /// subject_id` after `DELETE ... WHERE subject_id` matches nothing.
     async fn end_sessions_and_bump_version(&self, subject_id: &str, version: u64) -> Result<usize> {
-        self.ensure_anchor().await?;
+        self.require_anchor().await?;
         let mut txn = self.conn.begin().await?;
         let ended = raw::affected(&txn.execute(&delete_sessions_sql(subject_id)).await?);
+        if self.anchor_write_fails() {
+            // Dropping `txn` without committing rolls the DELETE back. The error
+            // is the point: a caller must never see `Ok` for a revocation whose
+            // anchor did not land.
+            return Err(anyhow::anyhow!(
+                "injected failure before writing the version anchor for {subject_id:?}"
+            ));
+        }
         txn.execute(&anchor_upsert_sql(subject_id, version)).await?;
         txn.commit().await?;
         Ok(usize::try_from(ended).unwrap_or(usize::MAX))
@@ -512,6 +659,7 @@ mod tests {
 
     use uuid::Uuid;
 
+    use lacrymira::Value;
     use lacrymira_pg::PgExecutor;
 
     use super::{
@@ -845,6 +993,237 @@ mod tests {
                 .expect("second end is a no-op"),
             0,
             "ending a subject with no sessions succeeds and deletes nothing"
+        );
+    }
+
+    /// A deployment whose application role holds DML only - no `CREATE` - must
+    /// work once the schema is initialized, and must say what to do when it is
+    /// not. The warm-up issues DDL and therefore needs a privilege the runtime
+    /// role does not have; the write paths must never call it.
+    ///
+    /// This runs as a real restricted role (`LOGIN`, `SELECT/INSERT/UPDATE/DELETE`
+    /// on both tables, no ownership, no `CREATE`), because the developer role the
+    /// other tests use is a superuser and would hide exactly this failure.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_works_for_a_role_that_has_dml_but_no_create() {
+        let _guard = pg_guard().await;
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        // Initialize as the owner, the way a deployment does before traffic.
+        DbSessionStore::new(conn.clone())
+            .ensure_schema()
+            .await
+            .expect("owner can create the anchor table");
+
+        let role = format!("kirino_dml_{}", Uuid::now_v7().simple());
+        for statement in [
+            format!("DROP ROLE IF EXISTS {role}"),
+            format!("CREATE ROLE {role} LOGIN"),
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON rbac_sessions TO {role}"),
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON kirino_subject_versions TO {role}"),
+        ] {
+            conn.execute(&raw::sql(statement, Vec::new()))
+                .await
+                .expect("prepare the restricted role");
+        }
+
+        let as_role = |url: &str| format!("{url}?options=-c%20role%3D{role}");
+        let url = crate::database::pg_test_support::database_url();
+        let restricted = DbSessionStore::new(
+            PgExecutor::connect(&as_role(&url))
+                .await
+                .expect("connect as the restricted role"),
+        );
+
+        // Initialized: the whole session lifecycle works with DML only.
+        let row = sample_row(Uuid::now_v7());
+        restricted
+            .save_session(&row)
+            .await
+            .expect("save_session as a DML-only role");
+        restricted
+            .bump_version("subject-1", 3)
+            .await
+            .expect("the bump writes the anchor and needs no DDL");
+        assert_eq!(
+            restricted
+                .load_session_metadata("subject-1")
+                .await
+                .unwrap()
+                .expect("metadata")
+                .version,
+            3
+        );
+
+        // The warm-up is the one thing the role cannot do, and its error is the
+        // database's: a deployment grants this privilege where it creates the
+        // schema, not to the request path.
+        let warmup = DbSessionStore::new(
+            PgExecutor::connect(&as_role(&url))
+                .await
+                .expect("connect as the restricted role"),
+        )
+        .ensure_schema()
+        .await;
+        assert!(
+            warmup.is_err(),
+            "the warm-up must fail without CREATE; if this passes the test proves nothing"
+        );
+
+        for statement in [
+            format!("REVOKE ALL ON rbac_sessions FROM {role}"),
+            format!("REVOKE ALL ON kirino_subject_versions FROM {role}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+        ] {
+            conn.execute(&raw::sql(statement, Vec::new()))
+                .await
+                .expect("clean up the restricted role");
+        }
+    }
+
+    /// An anchor that cannot be read is an error, never "this subject was never
+    /// bumped". Falling back to 0 there would re-admit every session the
+    /// subject's revocations had invalidated, which is the whole defect this
+    /// table exists to prevent.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_unreadable_anchor_errors_instead_of_falling_back() {
+        let _guard = pg_guard().await;
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        let role = format!("kirino_noanchor_{}", Uuid::now_v7().simple());
+        for statement in [
+            format!("DROP ROLE IF EXISTS {role}"),
+            format!("CREATE ROLE {role} LOGIN"),
+            // Session DML, but no privilege at all on the anchor table.
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON rbac_sessions TO {role}"),
+        ] {
+            conn.execute(&raw::sql(statement, Vec::new()))
+                .await
+                .expect("prepare the restricted role");
+        }
+
+        let url = crate::database::pg_test_support::database_url();
+        let as_role = format!("{url}?options=-c%20role%3D{role}");
+        let store = DbSessionStore::new(
+            PgExecutor::connect(&as_role)
+                .await
+                .expect("connect as the restricted role"),
+        );
+
+        let error = store
+            .load_session_metadata("subject-1")
+            .await
+            .expect_err("an unreadable anchor must not read as 'never bumped'");
+        assert!(
+            error.to_string().to_lowercase().contains("permission")
+                || error.to_string().to_lowercase().contains("anchor"),
+            "the error must name the cause: {error}"
+        );
+
+        // The bump cannot silently do nothing either.
+        assert!(
+            store.bump_version("subject-1", 1).await.is_err(),
+            "a bump that cannot record the anchor must fail"
+        );
+
+        for statement in [
+            format!("REVOKE ALL ON rbac_sessions FROM {role}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+        ] {
+            conn.execute(&raw::sql(statement, Vec::new()))
+                .await
+                .expect("clean up the restricted role");
+        }
+    }
+
+    /// A subject whose session row carries a positive version while its anchor
+    /// row is gone means the anchor was lost; reporting the row's version as
+    /// current would resurrect every session that was revoked since.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_lost_anchor_with_a_versioned_row_is_an_error() {
+        let _guard = pg_guard().await;
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        let store = DbSessionStore::new(conn.clone());
+
+        let mut row = sample_row(Uuid::now_v7());
+        row.version = 3;
+        store.save_session(&row).await.expect("save_session");
+        // No anchor row exists for this subject: it was created out of band, or
+        // the anchor was truncated. The row's version says a bump happened once.
+        conn.execute(&raw::sql(
+            "DELETE FROM kirino_subject_versions WHERE subject_id = $1",
+            vec![Value::Text("subject-1".to_string())],
+        ))
+        .await
+        .expect("clear the anchor");
+
+        let error = store
+            .load_session_metadata("subject-1")
+            .await
+            .expect_err("a lost anchor must not be replaced by the row's version");
+        assert!(
+            error.to_string().contains("anchor was lost"),
+            "the error must name the cause: {error}"
+        );
+    }
+
+    /// The anchor is where a subject's version lives precisely so that it
+    /// `DELETE` has already run inside the transaction, the delete must be
+    /// rolled back too - the method returns `Err` **and** the subject's rows
+    /// are still there.
+    ///
+    /// Without this the failure mode is silent: rows deleted, anchor unmoved,
+    /// `Ok` returned, and every session the caller still holds keeps working.
+    /// The failure is injected (see `DbSessionStore::fail_anchor_write_for_tests`)
+    /// because a real PostgreSQL statement cannot be made to fail between two
+    /// statements of one open transaction from outside it - the rows are locked
+    /// by that transaction, so an outside writer blocks instead of erroring.
+    #[tokio::test]
+    #[ignore = "requires a live PostgreSQL instance (see module docs)"]
+    async fn pg_session_failed_anchor_write_rolls_the_delete_back() {
+        let _guard = pg_guard().await;
+        let conn = connect().await;
+        setup_schema(&conn).await;
+        let store = DbSessionStore::new(conn.clone());
+        store.ensure_schema().await.expect("ensure_schema");
+
+        let first = sample_row(Uuid::now_v7());
+        let second = sample_row(Uuid::now_v7());
+        for row in [&first, &second] {
+            store.save_session(row).await.expect("save_session");
+        }
+
+        store.fail_anchor_write_for_tests();
+        let result = store.end_sessions_and_bump_version("subject-1", 1).await;
+        assert!(
+            result.is_err(),
+            "a revocation whose anchor did not land must not report success: {result:?}"
+        );
+
+        // Read through a fresh store so the assertion cannot be served by any
+        // in-process state.
+        let checker = DbSessionStore::new(conn);
+        assert!(
+            checker.load_session(first.id).await.unwrap().is_some(),
+            "the DELETE must have been rolled back when the anchor write failed"
+        );
+        assert!(
+            checker.load_session(second.id).await.unwrap().is_some(),
+            "no row of the subject may be deleted by a revocation that failed"
+        );
+        assert!(
+            checker
+                .load_session_metadata("subject-1")
+                .await
+                .unwrap()
+                .expect("the surviving rows are still metadata")
+                .version
+                == 0,
+            "the anchor must not have advanced either"
         );
     }
 
