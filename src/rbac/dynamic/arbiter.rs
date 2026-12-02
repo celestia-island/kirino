@@ -706,6 +706,11 @@ impl AuthorizationArbiter {
                     evidence: verdict.evidence.clone(),
                     mitigation: verdict.mitigation.as_ref().map(|s| s.to_string()),
                 }),
+                // Chains are assigned by the sink: the arbiter records the
+                // verdict, it does not know the predecessor's digest. A
+                // non-chaining sink leaves this `None`, which is the honest
+                // "this record was never chained".
+                seal: None,
             };
             let alerts = audit.log(entry).await;
             if !alerts.is_empty() {

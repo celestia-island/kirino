@@ -77,6 +77,18 @@ login-pipeline = ["auth-password", "auth-mfa"]
 # credential store, and a deployment that needs one does not necessarily
 # need the other (and vice versa).
 login-lockout-db = ["login-pipeline", "dep:lacrymira", "dep:lacrymira-pg"]
+# Tamper-evident audit records: every chained entry carries
+# `prev_hash`/`entry_hash` (SHA-256 over a canonical byte form plus the
+# predecessor's digest), and `rbac::audit::chain::verify_chain` re-verifies a
+# range and reports the first break. Pure logic over `sha2` (already a
+# dependency) - no database, no new crate. The PostgreSQL store that writes
+# these seals is `audit-db`, which turns this on.
+audit-chain = []
+# PostgreSQL-backed audit log (`database::db_audit`): durable, append-only,
+# hash-chained entries plus a time-based pruning path, and the
+# `PersistentAuditSink` adapter that plugs it into `AuditSink`. Reads keep
+# the equality between "what the sink accepted" and "what the store holds".
+audit-db = ["audit-chain", "rbac-core", "dep:lacrymira", "dep:lacrymira-pg"]
 auth-dpop = ["auth-jwt", "dep:base64"]
 auth-mtls = ["dep:base64"]
 
@@ -147,6 +159,10 @@ required-features = ["login-lockout-db"]
 [[example]]
 name = "dynamic_throttle"
 required-features = ["rbac-dynamic"]
+
+[[example]]
+name = "audit_chain_pg"
+required-features = ["audit-db"]
 
 [workspace.dependencies]
 kirino-envelope = { path = "packages/envelope", version = "0.9" }

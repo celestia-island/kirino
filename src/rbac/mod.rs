@@ -54,11 +54,20 @@ pub mod prelude {
     // Same gate as the `store::persistence` module itself: these names are
     // re-exports of it, so re-exporting them under any other feature set
     // leaves the path unresolved (rbac-constraints alone used to fail).
-    #[cfg(any(feature = "rbac-db-session", feature = "rbac-dynamic"))]
+    #[cfg(any(
+        feature = "rbac-db-session",
+        feature = "rbac-dynamic",
+        feature = "audit-db"
+    ))]
     pub use crate::rbac::store::persistence::{
         AssignmentRow, AuditRow, ConstraintRow, PersistentAssignmentStore, PersistentAuditStore,
         PersistentConstraintStore, PersistentRoleStore, PersistentStore, RoleRow,
     };
+
+    /// The tamper-evidence chain, only with `audit-chain` (or `audit-db`, which
+    /// turns it on): `verify_chain` and the seal types it reports.
+    #[cfg(feature = "audit-chain")]
+    pub use crate::rbac::audit::{AuditChainSink, AuditSeal, ChainBreak, ChainStatus};
 
     /// Only available with `auth-password`: minting a bootstrap credential needs the
     /// password generator.

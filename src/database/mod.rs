@@ -15,6 +15,16 @@ pub(crate) mod pg_test_support;
 #[cfg(all(test, not(feature = "rbac-db-session"), feature = "login-lockout-db"))]
 pub(crate) mod pg_test_support;
 
+/// The same fixtures for the audit store's suite: it only needs the connection
+/// policy and the database guard, not the session DDL.
+#[cfg(all(
+    test,
+    not(feature = "rbac-db-session"),
+    not(feature = "login-lockout-db"),
+    feature = "audit-db"
+))]
+pub(crate) mod pg_test_support;
+
 /// Audit kirino-R1-SESS-4: DB-backed revocation backend (feature
 /// `rbac-db-session`).
 #[cfg(feature = "rbac-db-session")]
@@ -37,6 +47,12 @@ pub mod db_consumable;
 #[cfg(feature = "login-lockout-db")]
 pub mod db_lockout;
 
+/// PostgreSQL-backed audit log (feature `audit-db`): durable, append-only,
+/// hash-chained audit records, the retention path that prunes them, and the
+/// `PersistentAuditSink` adapter that plugs the store into `AuditSink`.
+#[cfg(feature = "audit-db")]
+pub mod db_audit;
+
 /// Shared glue for the raw-SQL stores (features `rbac-db-session` /
 /// `store-db` / `login-lockout-db`): builds lacrymira `Command::Sql` values
 /// and reads typed cells back out of `Reply::Rows` without any ORM entity
@@ -44,7 +60,8 @@ pub mod db_lockout;
 #[cfg(any(
     feature = "rbac-db-session",
     feature = "store-db",
-    feature = "login-lockout-db"
+    feature = "login-lockout-db",
+    feature = "audit-db"
 ))]
 pub(crate) mod raw {
     use anyhow::Result;

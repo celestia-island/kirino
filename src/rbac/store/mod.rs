@@ -14,7 +14,15 @@
 /// In-memory assignment and role stores, for tests and single-process use.
 pub mod memory;
 /// Persistence SPI traits and row types for external databases.
-#[cfg(any(feature = "rbac-db-session", feature = "rbac-dynamic"))]
+///
+/// `audit-db` is in the list because the audit store implements
+/// `PersistentAuditStore` and must not pull in the session or dynamic-RBAC
+/// features to do it.
+#[cfg(any(
+    feature = "rbac-db-session",
+    feature = "rbac-dynamic",
+    feature = "audit-db"
+))]
 pub mod persistence;
 /// Static, in-process permission and role registries.
 pub mod registry;
@@ -24,7 +32,11 @@ pub use memory::{InMemoryAssignmentStore, InMemoryRoleStore};
 #[cfg(feature = "rbac-dynamic")]
 pub use persistence::PersistentTrustStore;
 /// Persistence SPI for assignments, roles, constraints and audit entries.
-#[cfg(any(feature = "rbac-db-session", feature = "rbac-dynamic"))]
+#[cfg(any(
+    feature = "rbac-db-session",
+    feature = "rbac-dynamic",
+    feature = "audit-db"
+))]
 pub use persistence::{
     AssignmentRow, AuditRow, ConstraintRow, PersistentAssignmentStore, PersistentAuditStore,
     PersistentConstraintStore, PersistentRoleStore, PersistentStore, RoleRow,
