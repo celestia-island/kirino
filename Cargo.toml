@@ -20,6 +20,7 @@ members = [
     "packages/kirino-macro",
     "packages/config",
     "packages/envelope",
+    "packages/crypto",
 ]
 
 [workspace.package]
