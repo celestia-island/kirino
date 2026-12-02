@@ -26,7 +26,7 @@ use self::policy::PasswordLoginPolicy;
 ))]
 use self::pipeline::{
     CredentialVerdict, CredentialVerifier, FactorOutcome, LoginAuditSink, LoginError, LoginOutcome,
-    LoginPipeline, MfaRequirement,
+    LoginPipeline, MfaRequirement, PasswordChangeOutcome,
 };
 // JwtManager is only held by the AuthService struct/impl below, which needs
 // password login and JWT minting together; `auth-jwt` alone leaves it unused
@@ -105,8 +105,13 @@ use crate::{
 ///
 /// The bucket rule itself lives in the lockout store
 /// (`pipeline::InMemoryLockoutStore`); the limiter is the process-local
-/// packaging of it that every consumer already uses, and its public API and
-/// behaviour are unchanged.
+/// packaging of it that every consumer already uses. Its public API, its
+/// counting (the attempt that reaches the limit is checked, the next is
+/// refused; `max_attempts == 0` refuses the first), its fixed window and its
+/// error text are unchanged. One thing did change: the window is now measured
+/// on the wall clock rather than a monotonic source, because a value shared
+/// across replicas has to be a timestamp. A clock that steps backwards
+/// lengthens a block; one that jumps forward ends it early.
 ///
 /// A limiter additionally carries a
 /// [`PasswordLoginPolicy`] (default
@@ -342,16 +347,16 @@ impl LoginRateLimiter {
         // variants of one account name share a lockout, and no consumer
         // call site can forget to normalize (the account lookup itself
         // stays exact-match; only the limiter bucket collapses).
+        // The attempt slot is taken before the caller verifies anything; the
+        // attempt that reaches the limit still gets one, the next is refused.
         let now = Utc::now();
         match self
             .store
-            .record_failure(&LockKey::account(key), &self.lockout, now)
+            .reserve(&LockKey::account(key), &self.lockout, now)
             .await?
         {
             LockStatus::Clear => Ok(()),
             LockStatus::LockedUntil(until) => {
-                // The attempt that reached the limit was counted, not
-                // refused; this one found the key already closed.
                 let remaining = until
                     .signed_duration_since(now)
                     .to_std()
@@ -533,7 +538,9 @@ pub struct CompletedLogin {
 /// and [`change_password`](AuthService::change_password) — runs through the
 /// [`LoginPipeline`], so the service's own entry point is where the login-time
 /// policies execute: lockout, password expiry and first-login rotation, and
-/// the second-factor gate. The defaults keep the historical behaviour exactly
+/// the second-factor gate — for the password change too, which is parked and
+/// finished through [`continue_login`](AuthService::continue_login) when the
+/// account's policy demands a factor. The defaults keep the historical behaviour exactly
 /// (no password policy, no MFA, the service's own limiter as the lockout
 /// store); the `with_*` builders below switch each policy on:
 /// [`with_password_policy`](AuthService::with_password_policy),
@@ -643,10 +650,12 @@ where
         })
     }
 
-    /// `UserDatabase` has no transaction across its hash and the state store;
-    /// the hash goes first and the state second, and a failure of the second
-    /// is returned so the change is never reported as done while half of it
-    /// is. (A host with a real table does both in one statement.)
+    /// kirino's in-memory `UserDatabase` has no transaction across its hash
+    /// and the state store, so this is a **compensation, not a transaction**:
+    /// the hash goes first and the state second, and when the state write
+    /// fails the previous hash is put back before the failure is returned, so
+    /// the two never disagree for longer than the round trip. A real host
+    /// does both in one statement in its own database.
     async fn set_password(
         &self,
         account: &str,
@@ -658,8 +667,20 @@ where
             .find_by_username(account)
             .await?
             .ok_or_else(|| KirinoError::NotFound("user not found".to_string()))?;
+        let previous_hash = user.password_hash.clone();
         self.db.update_password(&user.id, password_hash).await?;
-        self.states.put(account, *state).await
+        if let Err(state_error) = self.states.put(account, *state).await {
+            if let Err(rollback_error) = self.db.update_password(&user.id, &previous_hash).await {
+                return Err(anyhow::anyhow!(
+                    "password state write failed ({state_error}); restoring the previous hash failed too ({rollback_error})"
+                ));
+            }
+            return Err(anyhow::Error::context(
+                state_error,
+                "password state write failed; the previous hash was restored",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -748,6 +769,14 @@ pub enum LoginStep {
         /// Why: still the bootstrap password, or past its maximum age.
         reason: PasswordChangeReason,
     },
+    /// A password change parked at [`NeedsFactor`](Self::NeedsFactor) has
+    /// been completed through [`AuthService::continue_login`]: the factor was
+    /// proven and the new password written. No session is implied; the host
+    /// revokes what it wants to and sends the client to sign in again.
+    PasswordChanged {
+        /// The account whose password changed.
+        username: String,
+    },
 }
 
 /// What [`AuthService::login`] and [`AuthService::login_with_session`]
@@ -782,6 +811,25 @@ pub enum LoginStepRequired {
     NeedsEnrollment {
         /// What the account must enroll in.
         missing: Vec<pipeline::Factor>,
+    },
+    /// A parked password change finished: the factor was proven and the new
+    /// password stored. No token is issued for it - the caller sends the
+    /// client back to sign in with the new password.
+    #[error("the password was changed; sign in again with the new one")]
+    PasswordChanged {
+        /// The account whose password changed.
+        username: String,
+    },
+    /// A factor proof presented to [`AuthService::continue_login`] was
+    /// refused. The token the client held is spent; `pending_token` is a
+    /// fresh one to retry with while attempts remain, and `None` once the
+    /// pending journey is voided (the client starts over).
+    #[error("the second factor was refused")]
+    FactorRejected {
+        /// Wrong proofs still tolerated on this journey.
+        attempts_left: u32,
+        /// A fresh token to retry with, or `None` when the journey is voided.
+        pending_token: Option<String>,
     },
 }
 
@@ -1300,6 +1348,116 @@ where
     /// credential is [`KirinoError::AuthenticationFailed`] — one error for an
     /// unknown account and a wrong password alike — and a locked account gets
     /// the limiter's own message.
+    pub async fn verify_token(
+        &self,
+        token: &str,
+    ) -> Result<crate::auth::credential::basic::Claims> {
+        self.jwt.verify_with_revocation(token).await
+    }
+
+    #[must_use]
+    pub async fn check_permission(&self, user_id: &str, permission: &P) -> bool {
+        let subject = StringSubject::new(user_id);
+        self.engine.check(&subject, permission).await
+    }
+
+    #[cfg(feature = "rbac-dynamic")]
+    #[must_use]
+    pub async fn check_static_and_dynamic(
+        &self,
+        user_id: &str,
+        permission: &P,
+        action_request: &crate::rbac::dynamic::metrics::ActionRequest,
+    ) -> bool {
+        let subject = StringSubject::new(user_id);
+        if !self.engine.check(&subject, permission).await {
+            return false;
+        }
+        if let Some(ref arbiter) = self.arbiter {
+            let verdict = arbiter.authorize(action_request).await;
+            return verdict.allowed;
+        }
+        true
+    }
+
+    /// [`complete_login`](Self::complete_login) with a server-side session.
+    ///
+    /// Mirrors [`login_with_session`](Self::login_with_session) the way
+    /// `complete_login` mirrors `login`: the session is created with the
+    /// account's effective roles and bound into the token's session claim.
+    ///
+    /// # Errors
+    ///
+    /// As [`complete_login`](Self::complete_login), plus whatever the
+    /// session manager reports.
+    pub async fn complete_login_with_session<SM>(
+        &self,
+        user_id: &str,
+        method: AuthMethod,
+        session_mgr: &SM,
+        session_ttl: chrono::Duration,
+    ) -> Result<(CompletedLogin, crate::rbac::session::Session<StringSubject>)>
+    where
+        SM: crate::rbac::session::SessionManager<StringSubject>,
+    {
+        let user = self.load_active_user(user_id).await?;
+        let (login, session) = self
+            .finish_with_session(&user, session_mgr, session_ttl)
+            .await?;
+        Ok((CompletedLogin { login, method }, session))
+    }
+
+    /// Finish a sign-in whose identity was proven elsewhere.
+    ///
+    /// The single entry every externally-authenticated sign-in goes through
+    /// once the local account is known — a provider callback, the relay
+    /// source, a passkey assertion. It resolves the account, refuses an
+    /// inactive one, and issues exactly the token [`login`](Self::login)
+    /// would: same roles, same permissions, same `user_id` claim. It never
+    /// changes roles and never consults the password policy or the rate
+    /// limiter — the caller has already authenticated the visitor by another
+    /// means, and the password switch says nothing about those.
+    ///
+    /// Deciding *which* account an external identity maps to (and whether an
+    /// unknown one is provisioned, refused or offered a bind step) is the
+    /// caller's policy; this method starts after that decision.
+    ///
+    /// # Errors
+    ///
+    /// [`KirinoError::Validation`] for a malformed id,
+    /// [`KirinoError::NotFound`] for no such account,
+    /// [`KirinoError::AuthenticationFailed`] for an inactive account.
+    pub async fn complete_login(
+        &self,
+        user_id: &str,
+        method: AuthMethod,
+    ) -> Result<CompletedLogin> {
+        let user = self.load_active_user(user_id).await?;
+        let (roles, perm_names) = self
+            .fetch_user_roles_and_perms(&user.id.to_string())
+            .await?;
+        let login = self.issue_login(&user, roles, perm_names, None).await?;
+        Ok(CompletedLogin { login, method })
+    }
+
+    /// Resolve a user id to an **active** account, or refuse.
+    ///
+    /// Shared by `complete_login` and `complete_login_with_session` so both
+    /// refuse the same accounts for the same reasons.
+    async fn load_active_user(&self, user_id: &str) -> Result<UserRecord> {
+        let uid = Uuid::parse_str(user_id)
+            .map_err(|_| KirinoError::Validation("invalid user_id".to_string()))?;
+        let user = self
+            .db
+            .find_by_id(&uid)
+            .await?
+            .ok_or_else(|| KirinoError::NotFound("user not found".to_string()))?;
+        if !user.is_active {
+            return Err(KirinoError::AuthenticationFailed.into());
+        }
+        Ok(user)
+    }
+
     pub async fn login(&self, username: &str, password: &str) -> Result<LoginResult> {
         // The pipeline path: the historical result for a finished sign-in, a
         // typed error for a stop.
@@ -1318,6 +1476,9 @@ where
                 LoginStep::PasswordChangeRequired { reason } => {
                     Err(LoginStepRequired::PasswordChangeRequired { reason }.into())
                 }
+                LoginStep::PasswordChanged { username } => {
+                    Err(LoginStepRequired::PasswordChanged { username }.into())
+                }
             }
         }
         // The legacy direct path for builds without the pipeline.
@@ -1332,6 +1493,36 @@ where
             let (roles, perm_names) = self.fetch_user_roles_and_perms(&user_id).await?;
             self.issue_login(&user, roles, perm_names, None).await
         }
+    }
+
+    async fn fetch_user_roles_and_perms(
+        &self,
+        user_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let subject = StringSubject::new(user_id);
+        let roles = self
+            .engine
+            .assignment_store()
+            .roles_of(&subject)
+            .await
+            .map_err(|e| {
+                tracing::warn!("failed to fetch roles for user {user_id}: {e}");
+                KirinoError::AuthorizationDenied("store unavailable".into())
+            })?;
+
+        let perm_names: Vec<String> = self
+            .engine
+            .effective_permissions(&subject)
+            .await
+            .map_err(|e| {
+                tracing::warn!("failed to fetch effective permissions: {e}");
+                KirinoError::AuthorizationDenied("store unavailable".into())
+            })?
+            .into_iter()
+            .map(|p| p.name().to_string())
+            .collect();
+
+        Ok((roles, perm_names))
     }
 
     /// Run one password sign-in and report how far it got.
@@ -1371,21 +1562,25 @@ where
         }
     }
 
-    /// Finish a sign-in that stopped at [`LoginStep::NeedsFactor`].
+    /// Finish a journey that stopped at [`LoginStep::NeedsFactor`]: present a
+    /// factor for a parked sign-in, or for a parked password change.
     ///
-    /// The pending token is single-use; a wrong proof is an authentication
-    /// failure that does **not** consume it, so the client retries with the
-    /// same token. When the policy needs more than one factor the answer is
-    /// [`LoginStep::NeedsFactor`] again, under a **new** token.
-    ///
-    /// The session is the plain one [`login`](Self::login) issues: a
-    /// server-side session is not created on this path.
+    /// The pending token is single-use whatever happens: a wrong proof does
+    /// not leave it live for a replay. A refused proof is raised as
+    /// [`LoginStepRequired::FactorRejected`] carrying a **fresh** token to
+    /// retry with while attempts remain, and `None` once the journey is voided.
+    /// When the policy needs more than one factor the answer is
+    /// [`LoginStep::NeedsFactor`] again, under a **new** token. A parked
+    /// password change that completes is [`LoginStep::PasswordChanged`]; a
+    /// parked sign-in that completes is [`LoginStep::Complete`], with the
+    /// plain session [`login`](Self::login) issues (no server-side session is
+    /// created on this path).
     ///
     /// # Errors
     ///
-    /// [`KirinoError::AuthenticationFailed`] for a wrong proof or an unknown,
-    /// spent or expired token; the lockout message while the account is
-    /// blocked.
+    /// [`KirinoError::AuthenticationFailed`] for an unknown, spent or expired
+    /// token, or a proof the journey cannot use; the lockout message while
+    /// the account is blocked.
     #[cfg(feature = "login-pipeline")]
     pub async fn continue_login(
         &self,
@@ -1410,6 +1605,13 @@ where
                     self.issue_login(&user, roles, perm_names, None).await?,
                 ))
             }
+            FactorOutcome::PasswordChanged { account, .. } => {
+                // The change is written: the account's sessions go with the
+                // old password, as they do on the unparked path.
+                let user = self.load_active_user_by_name(&account).await?;
+                self.jwt.revoke_all_for_user(&user.id.to_string()).await;
+                Ok(LoginStep::PasswordChanged { username: account })
+            }
             FactorOutcome::NeedMore {
                 pending_token,
                 missing,
@@ -1418,165 +1620,40 @@ where
                 pending_token,
                 missing,
             }),
+            FactorOutcome::Rejected {
+                attempts_left,
+                pending_token,
+            } => Err(LoginStepRequired::FactorRejected {
+                attempts_left,
+                pending_token,
+            }
+            .into()),
         }
-    }
-
-    async fn fetch_user_roles_and_perms(
-        &self,
-        user_id: &str,
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        let subject = StringSubject::new(user_id);
-        let roles = self
-            .engine
-            .assignment_store()
-            .roles_of(&subject)
-            .await
-            .map_err(|e| {
-                tracing::warn!("failed to fetch roles for user {user_id}: {e}");
-                KirinoError::AuthorizationDenied("store unavailable".into())
-            })?;
-
-        let perm_names: Vec<String> = self
-            .engine
-            .effective_permissions(&subject)
-            .await
-            .map_err(|e| {
-                tracing::warn!("failed to fetch effective permissions: {e}");
-                KirinoError::AuthorizationDenied("store unavailable".into())
-            })?
-            .into_iter()
-            .map(|p| p.name().to_string())
-            .collect();
-
-        Ok((roles, perm_names))
-    }
-
-    /// Finish a sign-in whose identity was proven elsewhere.
-    ///
-    /// The single entry every externally-authenticated sign-in goes through
-    /// once the local account is known — a provider callback, the relay
-    /// source, a passkey assertion. It resolves the account, refuses an
-    /// inactive one, and issues exactly the token [`login`](Self::login)
-    /// would: same roles, same permissions, same `user_id` claim. It never
-    /// changes roles and never consults the password policy or the rate
-    /// limiter — the caller has already authenticated the visitor by another
-    /// means, and the password switch says nothing about those.
-    ///
-    /// Deciding *which* account an external identity maps to (and whether an
-    /// unknown one is provisioned, refused or offered a bind step) is the
-    /// caller's policy; this method starts after that decision.
-    ///
-    /// # Errors
-    ///
-    /// [`KirinoError::Validation`] for a malformed id,
-    /// [`KirinoError::NotFound`] for no such account,
-    /// [`KirinoError::AuthenticationFailed`] for an inactive account.
-    pub async fn complete_login(
-        &self,
-        user_id: &str,
-        method: AuthMethod,
-    ) -> Result<CompletedLogin> {
-        let user = self.load_active_user(user_id).await?;
-        let (roles, perm_names) = self
-            .fetch_user_roles_and_perms(&user.id.to_string())
-            .await?;
-        let login = self.issue_login(&user, roles, perm_names, None).await?;
-        Ok(CompletedLogin { login, method })
-    }
-
-    /// [`complete_login`](Self::complete_login) with a server-side session.
-    ///
-    /// Mirrors [`login_with_session`](Self::login_with_session) the way
-    /// `complete_login` mirrors `login`: the session is created with the
-    /// account's effective roles and bound into the token's session claim.
-    ///
-    /// # Errors
-    ///
-    /// As [`complete_login`](Self::complete_login), plus whatever the
-    /// session manager reports.
-    pub async fn complete_login_with_session<SM>(
-        &self,
-        user_id: &str,
-        method: AuthMethod,
-        session_mgr: &SM,
-        session_ttl: chrono::Duration,
-    ) -> Result<(CompletedLogin, crate::rbac::session::Session<StringSubject>)>
-    where
-        SM: crate::rbac::session::SessionManager<StringSubject>,
-    {
-        let user = self.load_active_user(user_id).await?;
-        let (login, session) = self
-            .finish_with_session(&user, session_mgr, session_ttl)
-            .await?;
-        Ok((CompletedLogin { login, method }, session))
-    }
-
-    /// Resolve a user id to an **active** account, or refuse.
-    ///
-    /// Shared by `complete_login` and `complete_login_with_session` so both
-    /// refuse the same accounts for the same reasons.
-    async fn load_active_user(&self, user_id: &str) -> Result<UserRecord> {
-        let uid = Uuid::parse_str(user_id)
-            .map_err(|_| KirinoError::Validation("invalid user_id".to_string()))?;
-        let user = self
-            .db
-            .find_by_id(&uid)
-            .await?
-            .ok_or_else(|| KirinoError::NotFound("user not found".to_string()))?;
-        if !user.is_active {
-            return Err(KirinoError::AuthenticationFailed.into());
-        }
-        Ok(user)
-    }
-
-    pub async fn verify_token(
-        &self,
-        token: &str,
-    ) -> Result<crate::auth::credential::basic::Claims> {
-        self.jwt.verify_with_revocation(token).await
-    }
-
-    #[must_use]
-    pub async fn check_permission(&self, user_id: &str, permission: &P) -> bool {
-        let subject = StringSubject::new(user_id);
-        self.engine.check(&subject, permission).await
-    }
-
-    #[cfg(feature = "rbac-dynamic")]
-    #[must_use]
-    pub async fn check_static_and_dynamic(
-        &self,
-        user_id: &str,
-        permission: &P,
-        action_request: &crate::rbac::dynamic::metrics::ActionRequest,
-    ) -> bool {
-        let subject = StringSubject::new(user_id);
-        if !self.engine.check(&subject, permission).await {
-            return false;
-        }
-        if let Some(ref arbiter) = self.arbiter {
-            let verdict = arbiter.authorize(action_request).await;
-            return verdict.allowed;
-        }
-        true
     }
 
     /// Change a password: verify the current one, store the new one.
     ///
-    /// With the login pipeline (a default feature) the change runs through it:
-    /// a locked account is refused, a wrong current password counts against
-    /// the lockout (this path verifies a password, so it is a guessing oracle
-    /// like login and is counted the same way), the new one must pass the
-    /// kernel's strength rules, and the fresh hash is stored together with a
+    /// With the login pipeline (a default feature) the change runs through it
+    /// and is gated like a sign-in, because it verifies a password and writes
+    /// a credential: a locked account is refused before anything is read; a
+    /// wrong current password takes an attempt slot against the lockout; the
+    /// new one must pass the kernel's strength rules; and under a second-factor
+    /// policy the change is **parked** and raised as
+    /// [`LoginStepRequired::NeedsFactor`] — it is written only when
+    /// [`continue_login`](Self::continue_login) proves the factor, answering
+    /// [`LoginStep::PasswordChanged`]. Otherwise the fresh hash is stored
+    /// together with a
     /// [`PasswordState::rotated`](crate::rbac::policy::PasswordState::rotated)
     /// state, which is what an expiry policy measures from. Every session of
-    /// the account is revoked afterwards.
+    /// the account is revoked once the change is written.
     ///
     /// # Errors
     ///
     /// [`KirinoError::Validation`] for a malformed id or a weak new password,
     /// [`KirinoError::NotFound`] for no such account,
-    /// [`KirinoError::AuthenticationFailed`] for a wrong current password.
+    /// [`KirinoError::AuthenticationFailed`] for a wrong current password,
+    /// [`LoginStepRequired::NeedsFactor`] / [`LoginStepRequired::NeedsEnrollment`]
+    /// under a second-factor policy.
     pub async fn change_password(
         &self,
         user_id: &str,
@@ -1594,10 +1671,27 @@ where
 
         #[cfg(feature = "login-pipeline")]
         {
-            self.pipeline()
+            match self
+                .pipeline()
                 .change_password(&user.username, old_password, new_password, None)
                 .await
-                .map_err(Self::login_error)?;
+                .map_err(Self::login_error)?
+            {
+                PasswordChangeOutcome::Changed => {}
+                PasswordChangeOutcome::NeedsFactor {
+                    pending_token,
+                    missing,
+                } => {
+                    return Err(LoginStepRequired::NeedsFactor {
+                        pending_token,
+                        missing,
+                    }
+                    .into())
+                }
+                PasswordChangeOutcome::NeedsEnrollment { missing } => {
+                    return Err(LoginStepRequired::NeedsEnrollment { missing }.into())
+                }
+            }
             self.jwt.revoke_all_for_user(user_id).await;
             Ok(())
         }
@@ -1624,6 +1718,7 @@ where
             self.db.update_password(&uid, &new_hash).await
         }
     }
+
     pub async fn list_users(&self) -> Result<Vec<UserInfo>> {
         let users = self.db.list_users().await?;
         Ok(users.iter().map(UserRecord::to_public).collect())
@@ -2065,7 +2160,7 @@ mod tests {
         limiter.check_and_record_failure("alice").await.unwrap();
         limiter.check_and_record_failure("alice").await.unwrap();
         assert!(matches!(
-            limiter.store.status(&key).await.unwrap(),
+            limiter.store.status(&key, Utc::now()).await.unwrap(),
             LockStatus::LockedUntil(_)
         ));
         let err = limiter
@@ -2082,7 +2177,10 @@ mod tests {
             "the whole window plus lockout is what remains: {err}"
         );
         limiter.reset("ALICE").await;
-        assert_eq!(limiter.store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert_eq!(
+            limiter.store.status(&key, Utc::now()).await.unwrap(),
+            LockStatus::Clear
+        );
         assert!(limiter.check_and_record_failure("alice").await.is_ok());
     }
 
@@ -2765,12 +2863,24 @@ mod tests {
                 .continue_login(&pending_token, &Presented::Otp, "000000", None)
                 .await
                 .unwrap_err();
-            assert!(matches!(
-                wrong.downcast_ref::<KirinoError>(),
-                Some(KirinoError::AuthenticationFailed)
-            ));
+            // A wrong proof is its own stop now: the token is spent and a
+            // fresh one comes back while attempts remain.
+            let LoginStepRequired::FactorRejected {
+                attempts_left,
+                pending_token: Some(ref fresh),
+            } = *wrong
+                .downcast_ref::<LoginStepRequired>()
+                .expect("typed stop")
+            else {
+                panic!("a wrong proof reports the retry shape, got {wrong:?}");
+            };
+            assert_eq!(
+                attempts_left,
+                crate::service::login::pipeline::MAX_PENDING_ATTEMPTS - 1
+            );
+            assert_ne!(fresh, &pending_token, "the refused token is spent");
             let LoginStep::Complete(result) = auth
-                .continue_login(&pending_token, &Presented::Otp, TOTP, None)
+                .continue_login(fresh, &Presented::Otp, TOTP, None)
                 .await
                 .unwrap()
             else {

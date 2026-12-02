@@ -31,7 +31,40 @@ use super::LoginError;
 /// account with it.
 pub const MAX_PENDING_ATTEMPTS: u32 = 5;
 
-/// One login in flight, parked between the password step and the factor step.
+/// What a parked journey is for: a sign-in, or a password change that has to
+/// pass the second-factor gate before it is written.
+///
+/// A password change verifies the current password, so under any policy that
+/// demands a second factor it is gated exactly like a sign-in — otherwise the
+/// change would be the way around the gate: prove the password once, replace
+/// it, and never present the factor. The change is parked with the **hash of
+/// the new password already computed**, and written only when the journey
+/// completes.
+///
+/// # What the pending store then holds
+///
+/// [`Self::PasswordChange`] carries the new password's PHC string — never
+/// the plaintext, which the pipeline discards as soon as it has hashed it.
+/// The hash is an offline-crackable artifact of exactly the kind the user
+/// table already holds for every account, at the live Argon2id cost, so a
+/// pending store that holds change journeys has the same threat surface as
+/// the user table and must be protected the same way (and swept on expiry,
+/// which the single-use store's `sweep` does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum JourneyPurpose {
+    /// A sign-in.
+    Login,
+    /// A password change, to be written when the journey completes.
+    PasswordChange {
+        /// The new password's PHC hash (Argon2id at the live cost), never
+        /// the plaintext.
+        new_password_hash: String,
+    },
+}
+
+/// One journey in flight, parked between the password step and the factor
+/// step.
 ///
 /// The fields are private: a host stores and hands back records, it never
 /// builds one. The accessors are what a host needs to show an operator who is
@@ -39,6 +72,7 @@ pub const MAX_PENDING_ATTEMPTS: u32 = 5;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JourneyRecord {
     account: String,
+    purpose: JourneyPurpose,
     policy: Policy,
     /// The `amr` so far, in presentation order: the factors proven, named the
     /// way the journey names them (`pwd`, `otp`, `fido`, `recovery`, or a
@@ -54,6 +88,7 @@ impl JourneyRecord {
     /// A record for a journey that has folded `presented` so far.
     pub(super) fn new(
         account: &str,
+        purpose: JourneyPurpose,
         policy: &Policy,
         presented: &[String],
         hop: Option<&str>,
@@ -62,6 +97,7 @@ impl JourneyRecord {
     ) -> Self {
         Self {
             account: account.to_owned(),
+            purpose,
             policy: policy.clone(),
             presented: presented.to_vec(),
             started_at,
@@ -71,10 +107,16 @@ impl JourneyRecord {
         }
     }
 
-    /// The account the login is for.
+    /// The account the journey is for.
     #[must_use]
     pub fn account(&self) -> &str {
         &self.account
+    }
+
+    /// What completes the journey: a sign-in, or a password change.
+    #[must_use]
+    pub fn purpose(&self) -> &JourneyPurpose {
+        &self.purpose
     }
 
     /// The client hop the login started from.
@@ -194,12 +236,49 @@ mod tests {
         let presented: Vec<String> = presented.iter().map(|s| (*s).to_owned()).collect();
         JourneyRecord::new(
             "alice",
+            JourneyPurpose::Login,
             &policy,
             &presented,
             Some("192.0.2.10"),
             now,
             now + Duration::seconds(300),
         )
+    }
+
+    /// A password-change record carries its purpose — and with it only the
+    /// new password's hash — through every re-park and through serialization;
+    /// the type has no field that could hold the plaintext.
+    #[test]
+    fn a_password_change_record_keeps_its_purpose_through_every_re_park() {
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA";
+        let mut r = record(
+            &["pwd"],
+            Policy::all([Factor::Password, Factor::Otp, Factor::Fido]).unwrap(),
+        );
+        r = JourneyRecord {
+            purpose: JourneyPurpose::PasswordChange {
+                new_password_hash: hash.to_owned(),
+            },
+            ..r
+        };
+        let mut journey = r.rebuild(&scale()).unwrap();
+        journey.verify(Presented::Otp, &scale()).unwrap();
+        let re_parked = r.with_progress(&journey).with_attempts(1);
+        assert_eq!(
+            re_parked.purpose(),
+            &JourneyPurpose::PasswordChange {
+                new_password_hash: hash.to_owned()
+            }
+        );
+        let json = serde_json::to_string(&re_parked).unwrap();
+        assert!(
+            json.contains(hash),
+            "the hash travels, the password does not"
+        );
+        assert_eq!(
+            serde_json::from_str::<JourneyRecord>(&json).unwrap(),
+            re_parked
+        );
     }
 
     #[test]

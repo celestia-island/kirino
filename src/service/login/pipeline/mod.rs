@@ -11,14 +11,15 @@
 //!
 //! ```mermaid
 //! flowchart LR
-//!   L["1 lockout.status"] --> V["2 verify_password"]
-//!   V -->|refused| F["3 record_failure<br/>InvalidCredentials"]
-//!   V -->|verified| S["4 PasswordState<br/>change_requirement"]
-//!   S --> C["PasswordChangeRequired"]
+//!   R["1 lockout.reserve<br/>(the attempt slot)"] --> V["2 verify_password"]
+//!   V -->|refused| F["InvalidCredentials<br/>(slot already counted)"]
+//!   V -->|verified| C["clear the slot"]
+//!   C --> S["4 PasswordState<br/>change_requirement"]
+//!   S --> P["PasswordChangeRequired"]
 //!   S --> M["5 MFA gate<br/>Policy / Journey"]
 //!   M --> N["NeedsFactor<br/>pending token"]
-//!   N -.->|complete_login| G
-//!   M --> G["6 lockout.clear<br/>Granted"]
+//!   N -.->|complete_login| G["Granted"]
+//!   M --> G
 //! ```
 //!
 //! The pipeline does the policy and never the storage or the cryptography: a
@@ -51,7 +52,8 @@
 //! by construction carries no password, proof or token. A pending token is
 //! 256 bits from the OS RNG and is parked under its
 //! [fingerprint](crate::auth::store::fingerprint) by the store, never in
-//! plain.
+//! plain. A parked password change holds the new password's hash, never the
+//! password (see [`JourneyPurpose`]).
 
 pub mod events;
 pub mod journey;
@@ -66,7 +68,7 @@ use thiserror::Error;
 use self::journey::amr_of;
 pub use self::{
     events::LoginEvent,
-    journey::{JourneyRecord, MAX_PENDING_ATTEMPTS},
+    journey::{JourneyPurpose, JourneyRecord, MAX_PENDING_ATTEMPTS},
     ports::{
         CredentialVerdict, CredentialVerifier, FactorSource, LoginAuditSink, MemoryLoginAuditSink,
         NoopLoginAuditSink,
@@ -88,23 +90,44 @@ use crate::{
     service::login::validate_password,
 };
 
+/// The pipeline's source of time. Every instant the pipeline uses — the
+/// attempt slot, the password state, the pending record's expiry — comes from
+/// one call, so a host with one clock stays consistent and a test drives a
+/// window without sleeping. Default: the wall clock.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 /// How an account with no recorded [`PasswordState`] is adopted.
 ///
 /// `Ok(None)` from the [`PasswordStateStore`] is the "predates the tracking"
 /// case; the pipeline does not guess, the deployment says: a closure of the
-/// account and the current instant. The default adopts as
-/// [`PasswordState::rotated`]`(now)` — no mass lockout, and the age clock
-/// starts at the account's first tracked login. A deployment that wants a
-/// one-off forced rotation of every legacy account adopts as
-/// [`PasswordState::initial`]`(now)` instead. A deployment that can justify
-/// the age from its own rows (a `created_at` column) does better still: it
-/// answers from its store and never reaches this rule.
+/// account and the current instant. Two modes matter for compliance, and the
+/// choice is the deployment's:
+///
+/// - **Lenient (the default):** adopt as [`PasswordState::rotated`]`(now)`.
+///   No mass lockout on the day the policy is switched on, and the age clock
+///   starts at the account's first tracked login — which means the real age of
+///   a legacy password is *not* recorded; the system only knows it from now.
+///   The adoption is written back and audited as
+///   [`LoginEvent::LegacyPasswordAdopted`], so the trail says which accounts
+///   have a guessed age.
+/// - **Strict:** `legacy_password_state(|account, now| PasswordState::initial(now))`.
+///   Every legacy account is treated as still holding a bootstrap password and
+///   is forced to change it on its first tracked login — the expiry question
+///   never arises for an old password, because the password is replaced. This
+///   is the mode a maximum-age rule is meant to be enforced with.
+///
+/// A deployment that can justify the age from its own rows (a `created_at`
+/// column) does better still: it answers from its store and never reaches
+/// this rule.
 pub type LegacyPasswordState = Arc<dyn Fn(&str, DateTime<Utc>) -> PasswordState + Send + Sync>;
 
 /// Whether, and how strictly, a second factor is demanded of a sign-in.
 ///
 /// An instance-level setting: the three values are the three deployments the
-/// family runs.
+/// family runs. The same setting gates a password change: a change verifies
+/// the current password, so under any policy that asks for a second factor
+/// the change is parked and completed through
+/// [`complete_login`](LoginPipeline::complete_login) exactly like a sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MfaRequirement {
@@ -125,16 +148,28 @@ pub enum MfaRequirement {
 /// Which attempts share a lockout bucket.
 ///
 /// The `hop` a caller passes is always recorded in the pending record and
-/// checked at the factor step; this setting says whether it also scopes the
-/// lockout.
+/// checked at the factor step; this setting says whether it also names a
+/// bucket. Whatever the setting, the account's own bucket is always counted:
+/// a hop is a caller-supplied string, and a bucket keyed by it alone would
+/// hand anyone who varies their hop a fresh budget per value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LockoutScope {
     /// One bucket per account, whatever the client. The default, and the
     /// kirino `LoginRateLimiter` rule.
     #[default]
     Account,
-    /// One bucket per (client hop, account) — a deployment that counts each
-    /// client's attempts separately. With no hop the bucket is the account's.
+    /// Two buckets per attempt — the account's and the (client hop, account)
+    /// one — and either one locked refuses the attempt. This lets a deployment
+    /// throttle one client of an account without widening the account's
+    /// budget: five failures from one hop lock that hop *and* count against
+    /// the account, so the next hop meets the account's lock.
+    ///
+    /// **The hop must come from the transport layer** (the peer address the
+    /// server sees, a mTLS identity), never from a header the client controls
+    /// (`X-Forwarded-For` unless it is set by a trusted proxy, a device id
+    /// the client picks): a client that can choose its hop can still split
+    /// its own failures across many hop buckets. It cannot escape the account
+    /// bucket, which is why that one is always counted.
     AccountAndHop,
 }
 
@@ -179,10 +214,32 @@ pub enum LoginOutcome {
     },
 }
 
-/// How one factor step ended. Both variants name the account the parked
-/// login was for: the host hands the pipeline an opaque token and gets back
-/// who to issue a session to, without keeping a token-to-account map of its
-/// own.
+/// How one password change ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PasswordChangeOutcome {
+    /// The new password is stored and its rotated state recorded.
+    Changed,
+    /// The current password was right, but the account's policy demands a
+    /// second factor before the change is written: the change is parked under
+    /// `pending_token` and the host calls [`LoginPipeline::complete_login`].
+    NeedsFactor {
+        /// The single-use token under which the change is parked.
+        pending_token: String,
+        /// What the client must present before the change is written.
+        missing: Vec<Factor>,
+    },
+    /// The account holds no factor able to satisfy the policy; the change is
+    /// not written.
+    NeedsEnrollment {
+        /// What the account must enroll in first.
+        missing: Vec<Factor>,
+    },
+}
+
+/// How one factor step ended. Every variant names the account the parked
+/// journey was for: the host hands the pipeline an opaque token and gets back
+/// who to act for, without keeping a token-to-account map of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FactorOutcome {
@@ -195,15 +252,35 @@ pub enum FactorOutcome {
         /// The class the deployment's [`AcrScale`] awarded, if it declared one.
         acr: Option<String>,
     },
-    /// The factor was accepted and more is needed. The token the client held
+    /// Every factor for a parked password change is proven; the new password
+    /// is stored and its rotated state recorded. No session is implied.
+    PasswordChanged {
+        /// The account whose password changed.
+        account: String,
+        /// The methods proven, most recent last.
+        amr: Vec<String>,
+        /// The class the deployment's [`AcrScale`] awarded, if it declared one.
+        acr: Option<String>,
+    },
+    /// A factor was accepted and more is needed. The token the client held
     /// is spent; **`pending_token` is a new one**.
     NeedMore {
-        /// The account the sign-in is for.
+        /// The account the journey is for.
         account: String,
         /// The new single-use token.
         pending_token: String,
         /// What is still outstanding.
         missing: Vec<Factor>,
+    },
+    /// The host's verifier refused the proof. The token the client held is
+    /// spent — a second concurrent presentation of it is simply unknown — and
+    /// if any attempts remain, `pending_token` is a fresh one to retry with.
+    /// `None` means the pending journey is voided: the client starts over.
+    Rejected {
+        /// Wrong proofs still tolerated on this journey after this one.
+        attempts_left: u32,
+        /// A fresh token to retry with, or `None` when the journey is voided.
+        pending_token: Option<String>,
     },
 }
 
@@ -223,9 +300,10 @@ pub enum LoginError {
     /// the audit sink is told the same single thing.
     #[error("authentication failed")]
     InvalidCredentials,
-    /// The factor proof was refused by the host's verifier, or the journey
-    /// cannot use it (a factor already presented, one the policy refuses).
-    #[error("the second factor is not valid")]
+    /// The host verified the proof but the journey cannot use it: a factor
+    /// already presented in this journey, or one the policy refuses. The
+    /// pending journey is spent.
+    #[error("the second factor is not valid for this login")]
     InvalidFactor,
     /// The pending token is unknown, expired, already spent, voided after too
     /// many wrong proofs, presented from another client hop, or names a
@@ -275,6 +353,7 @@ pub struct LoginPipeline {
     lockout_scope: LockoutScope,
     mfa: Option<MfaConfig>,
     acr_scale: AcrScale,
+    clock: Clock,
     audit: Arc<dyn LoginAuditSink>,
     /// The journey of a sign-in with no second factor: `all([Password])`,
     /// run for its `amr` / `acr` so every grant has the same shape.
@@ -295,8 +374,13 @@ pub struct LoginPipelineBuilder {
     lockout_scope: LockoutScope,
     mfa: Option<MfaConfig>,
     acr_scale: Option<AcrScale>,
+    clock: Clock,
     audit: Arc<dyn LoginAuditSink>,
 }
+
+/// The buckets one attempt is counted in: the account's, and under
+/// [`LockoutScope::AccountAndHop`] the (hop, account) one as well.
+type LockKeys = (LockKey, Option<LockKey>);
 
 impl LoginPipeline {
     /// A builder over `credentials`, the port that reads the user table.
@@ -318,6 +402,7 @@ impl LoginPipeline {
             lockout_scope: LockoutScope::Account,
             mfa: None,
             acr_scale: None,
+            clock: Arc::new(Utc::now),
             audit: Arc::new(NoopLoginAuditSink),
         }
     }
@@ -343,52 +428,115 @@ impl LoginPipeline {
         }
     }
 
-    fn lock_key(&self, account: &str, hop: Option<&str>) -> LockKey {
-        match (self.lockout_scope, hop) {
-            (LockoutScope::AccountAndHop, Some(hop)) => LockKey::scoped(hop, account),
-            _ => LockKey::account(account),
+    fn lock_keys(&self, account: &str, hop: Option<&str>) -> LockKeys {
+        let by_hop = match (self.lockout_scope, hop) {
+            (LockoutScope::AccountAndHop, Some(hop)) => Some(LockKey::scoped(hop, account)),
+            _ => None,
+        };
+        (LockKey::account(account), by_hop)
+    }
+
+    /// Take the attempt slot in every bucket before any credential is read:
+    /// `Some(until)` when any bucket is already blocked.
+    async fn reserve_attempt(
+        &self,
+        keys: &LockKeys,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, LoginError> {
+        for key in std::iter::once(&keys.0).chain(keys.1.iter()) {
+            if let LockStatus::LockedUntil(until) =
+                self.lockout.reserve(key, &self.lockout_policy, now).await?
+            {
+                return Ok(Some(until));
+            }
         }
+        Ok(None)
+    }
+
+    /// Whether any bucket is blocked at `now`, without counting. A pure read.
+    async fn blocked_at(
+        &self,
+        keys: &LockKeys,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, LoginError> {
+        for key in std::iter::once(&keys.0).chain(keys.1.iter()) {
+            if let LockStatus::LockedUntil(until) = self.lockout.status(key, now).await? {
+                return Ok(Some(until));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Release the attempt slot in every bucket: the identity is proven.
+    async fn release_attempt(&self, keys: &LockKeys) -> Result<(), LoginError> {
+        for key in std::iter::once(&keys.0).chain(keys.1.iter()) {
+            self.lockout.clear(key).await?;
+        }
+        Ok(())
+    }
+
+    /// Count a wrong factor proof in every bucket, after the fact. The only
+    /// post-hoc count in the pipeline: a pending token is a single-flight
+    /// credential (its claim is an atomic compare-and-swap), so concurrent
+    /// guesses cannot multiply against one journey, and the count is a
+    /// bookkeeping consequence rather than the thing that bounds concurrency.
+    async fn count_factor_failure(
+        &self,
+        keys: &LockKeys,
+        now: DateTime<Utc>,
+    ) -> Result<(), LoginError> {
+        for key in std::iter::once(&keys.0).chain(keys.1.iter()) {
+            self.lockout
+                .record_failure(key, &self.lockout_policy, now)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Run one password sign-in through every login-time policy.
     ///
     /// The order is the threat model, and each step is pinned by a test:
     ///
-    /// 1. **Lockout first.** [`LockoutStore::status`]. A blocked account is
-    ///    refused before any credential is read, hashed or compared, so a
-    ///    block costs an attacker nothing to probe and a legitimate user gets
-    ///    a plain answer: [`LoginOutcome::Locked`].
+    /// 1. **The attempt slot, first.** [`LockoutStore::reserve`] in every
+    ///    bucket, atomically, before any credential is read, hashed or
+    ///    compared. A key already at its budget is refused with
+    ///    [`LoginOutcome::Locked`] and the credential verifier is never
+    ///    called (the counting verifier in the tests asserts zero calls). The
+    ///    slot is taken for an unknown account too, so a lock says nothing
+    ///    about whether the account exists. Because the slot is taken before
+    ///    the attempt rather than after it, twenty concurrent wrong passwords
+    ///    against a budget of five put exactly five into the verifier.
     /// 2. **Verify.** [`CredentialVerifier::verify_password`]. An unknown
     ///    account is answered by paying one full Argon2id against
     ///    [`DUMMY_HASH`] *here* — the host's verifier is not asked to, so it
     ///    is never paid twice — and the unknown path costs what the
     ///    wrong-password path costs.
-    /// 3. **Count the failure.** Any refusal records one failure against the
-    ///    lockout key. If that record finds the key *already* blocked (a
-    ///    racing replica closed the window first) the answer is
-    ///    [`LoginOutcome::Locked`]; otherwise it is
-    ///    [`LoginError::InvalidCredentials`] — one error for "no such
-    ///    account" and "wrong password" alike, and one audit event. The
-    ///    attempt that *reaches* the limit is still a plain refusal; the block
-    ///    is observed by the next call, exactly as the in-process limiter has
-    ///    always answered.
-    /// 4. **Password state.** The recorded [`PasswordState`] — or, for an
-    ///    account with none, what `legacy_password_state` adopts it as — is
-    ///    asked [`PasswordPolicy::change_requirement`]. `Some(reason)` is
+    /// 3. **A refusal is one answer.** The slot was already counted, so
+    ///    nothing is recorded here: [`LoginError::InvalidCredentials`] for
+    ///    "no such account" and "wrong password" alike, and one audit event.
+    ///    The attempt that *reaches* the budget is still a plain refusal; the
+    ///    block is observed by the next call, exactly as the in-process
+    ///    limiter has always answered.
+    /// 4. **Release, then state.** The moment the password is proven the
+    ///    slot is released in every bucket — the limiter has always reset on
+    ///    a successful authentication, and a correct password that stops at
+    ///    a factor or a change must not leave the account locked behind it.
+    ///    Then the recorded [`PasswordState`] — or, for an account with
+    ///    none, what `legacy_password_state` adopts it as — is asked
+    ///    [`PasswordPolicy::change_requirement`]. `Some(reason)` is
     ///    [`LoginOutcome::PasswordChangeRequired`]: the host must answer it
     ///    with a session that can do nothing but change the password. An
-    ///    adoption is written back once the password is found acceptable, so
-    ///    the next replica reads the same state.
+    ///    adoption is written back once the password is found acceptable and
+    ///    audited as [`LoginEvent::LegacyPasswordAdopted`], so the next
+    ///    replica reads the same state.
     /// 5. **MFA gate.** The [`MfaRequirement`] is resolved against the
     ///    account's enabled factors and a [`Journey`] is started with the
     ///    password folded in. Factors still outstanding are
     ///    [`LoginOutcome::NeedsFactor`], parked under a fresh token; an
     ///    account that cannot meet a `Required` policy is
     ///    [`LoginOutcome::NeedsEnrollment`].
-    /// 6. **Clear, then grant.** Only when every factor is proven — here, or
-    ///    in [`complete_login`](Self::complete_login) — is the lockout
-    ///    [`LockoutStore::clear`]ed. Never after the password alone: an
-    ///    attacker who guesses a password must not reset the counter with it.
+    /// 6. **Grant.** With nothing outstanding the sign-in is
+    ///    [`LoginOutcome::Granted`].
     ///
     /// `account` is passed to every port exactly as given; the host decides
     /// what its canonical spelling is. `hop` is the client's hop (an address,
@@ -406,11 +554,11 @@ impl LoginPipeline {
         secret: &str,
         hop: Option<&str>,
     ) -> Result<LoginOutcome, LoginError> {
-        let now = Utc::now();
-        let key = self.lock_key(account, hop);
+        let now = (self.clock)();
+        let keys = self.lock_keys(account, hop);
 
-        // 1. A blocked account is refused before any credential work.
-        if let LockStatus::LockedUntil(until) = self.lockout.status(&key).await? {
+        // 1. The attempt slot, before any credential work.
+        if let Some(until) = self.reserve_attempt(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked {
                 account: account.to_owned(),
                 until,
@@ -422,22 +570,10 @@ impl LoginPipeline {
         // 2. Verify.
         let verdict = self.credentials.verify_password(account, secret).await?;
 
-        // 3. Count the failure, with one answer for every kind of refusal.
+        // 3. A refusal: one answer, already counted.
         if verdict != CredentialVerdict::Verified {
             if verdict == CredentialVerdict::UnknownAccount {
                 self.pay_dummy_cost(secret).await;
-            }
-            if let LockStatus::LockedUntil(until) = self
-                .lockout
-                .record_failure(&key, &self.lockout_policy, now)
-                .await?
-            {
-                self.audit(LoginEvent::AccountLocked {
-                    account: account.to_owned(),
-                    until,
-                })
-                .await;
-                return Ok(LoginOutcome::Locked { until });
             }
             self.audit(LoginEvent::PasswordRejected {
                 account: account.to_owned(),
@@ -446,8 +582,9 @@ impl LoginPipeline {
             .await;
             return Err(LoginError::InvalidCredentials);
         }
+        // 4. The password is proven: release the slot, then read the state.
+        self.release_attempt(&keys).await?;
 
-        // 4. Password state.
         let stored = self.password_states.get(account).await?;
         let state = match stored {
             Some(state) => state,
@@ -463,6 +600,10 @@ impl LoginPipeline {
         }
         if stored.is_none() {
             self.password_states.put(account, state).await?;
+            self.audit(LoginEvent::LegacyPasswordAdopted {
+                account: account.to_owned(),
+            })
+            .await;
         }
 
         // 5. MFA gate.
@@ -485,11 +626,10 @@ impl LoginPipeline {
                 LoginError::Port(anyhow::anyhow!("the MFA policy cannot be started: {e}"))
             })?;
 
-        // 6. Clear, then grant — or park what is still outstanding.
+        // 6. Grant — or park what is still outstanding.
         match step {
             JourneyOutcome::Done { amr, acr } => {
-                self.clear_and_record_grant(account, &key, &amr, &acr)
-                    .await?;
+                self.record_grant(account, &amr, &acr).await?;
                 Ok(LoginOutcome::Granted { amr, acr })
             }
             JourneyOutcome::NeedMore(missing) => {
@@ -499,8 +639,15 @@ impl LoginPipeline {
                     ))
                 })?;
                 let expires_at = now + mfa.ttl;
-                let record =
-                    JourneyRecord::new(account, &policy, journey.amr(), hop, now, expires_at);
+                let record = JourneyRecord::new(
+                    account,
+                    JourneyPurpose::Login,
+                    &policy,
+                    journey.amr(),
+                    hop,
+                    now,
+                    expires_at,
+                );
                 let token = new_pending_token();
                 mfa.pending.put(&token, record, expires_at, now).await?;
                 self.audit(LoginEvent::FactorRequired {
@@ -516,8 +663,9 @@ impl LoginPipeline {
         }
     }
 
-    /// Finish a sign-in that needs a factor: fold one presented factor into
-    /// the parked journey.
+    /// Finish a parked journey: fold one presented factor into it and, when
+    /// it completes, do what it was parked for — issue the grant of a sign-in,
+    /// or write the password of a change.
     ///
     /// The order:
     ///
@@ -525,26 +673,30 @@ impl LoginPipeline {
     ///    what makes it single-use: a second presentation of the same token,
     ///    by anyone, is [`LoginError::InvalidPending`]. The claim happens
     ///    *first*, so a token is spent by the attempt that presents it, not
-    ///    by the one that happens to win a race later.
+    ///    by the one that happens to win a race later — and whatever happens
+    ///    next, the token the client held is gone: a refused proof comes back
+    ///    with a fresh token or with none.
     /// 2. **Expiry and hop.** The record must not be past its expiry and must
-    ///    have been started from the same `hop`. A mismatch is refused and —
-    ///    having been claimed — the token is burned: a token lifted from one
+    ///    have been started from the same `hop`. A mismatch is refused and,
+    ///    the token being spent, burns the journey: a token lifted from one
     ///    client cannot be retried from the right one afterwards.
-    /// 3. **Lockout.** A blocked account is refused here too, so the factor
-    ///    step is never a way around a lock.
+    /// 3. **Lockout.** A blocked account — in any bucket — is refused here
+    ///    too, so the factor step is never a way around a lock.
     /// 4. **Verify the factor.** [`FactorSource::verify_factor`] does the
-    ///    real check. A refused proof is [`LoginError::InvalidFactor`] and
-    ///    counts against the lockout — otherwise an attacker holding the
-    ///    password could buy unlimited factor guesses by starting a fresh
-    ///    login each time — **and does not consume the pending login**: the
-    ///    record is re-parked under the same token with one more attempt, up
-    ///    to [`MAX_PENDING_ATTEMPTS`], after which it is voided and the next
-    ///    presentation of the token is simply unknown.
+    ///    real check. A refused proof is [`FactorOutcome::Rejected`]: the
+    ///    old token is spent and, while attempts remain, a **new** one is
+    ///    issued for the retry; after [`MAX_PENDING_ATTEMPTS`] the journey is
+    ///    voided (`pending_token: None`). The refusal is also counted against
+    ///    the lockout after the fact — the one post-hoc count in the
+    ///    pipeline, safe because the claim above makes a journey
+    ///    single-flight — so an attacker holding the password cannot buy
+    ///    unlimited factor guesses by starting a fresh login each time.
     /// 5. **Fold.** [`Journey::verify`] decides what the proven factor means
-    ///    for the policy. Done is cleared and granted (step 6 of
-    ///    [`password_login`](Self::password_login)); still outstanding is
-    ///    [`FactorOutcome::NeedMore`] under a **new** token — the old one is
-    ///    spent.
+    ///    for the policy. Still outstanding is [`FactorOutcome::NeedMore`]
+    ///    under a **new** token. Done releases the slot and completes the
+    ///    journey's purpose: a sign-in is [`FactorOutcome::Granted`], a
+    ///    password change writes the parked hash and is
+    ///    [`FactorOutcome::PasswordChanged`].
     ///
     /// # Errors
     ///
@@ -557,7 +709,7 @@ impl LoginPipeline {
         proof: &str,
         hop: Option<&str>,
     ) -> Result<FactorOutcome, LoginError> {
-        let now = Utc::now();
+        let now = (self.clock)();
         let Some(mfa) = &self.mfa else {
             return Err(LoginError::InvalidPending);
         };
@@ -591,15 +743,15 @@ impl LoginPipeline {
             return Err(LoginError::InvalidPending);
         }
 
-        // 3. Lockout.
-        let key = self.lock_key(&account, hop);
-        if let LockStatus::LockedUntil(until) = self.lockout.status(&key).await? {
+        // 3. Lockout, in every bucket.
+        let keys = self.lock_keys(&account, hop);
+        if let Some(until) = self.blocked_at(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked { account, until })
                 .await;
             return Err(LoginError::Locked { until });
         }
 
-        // 4. Verify the factor; a refusal re-parks rather than consumes.
+        // 4. Verify the factor; a refusal spends the token and re-issues.
         let proven = mfa.factors.verify_factor(&account, factor, proof).await?;
         if !proven {
             self.audit(LoginEvent::FactorRejected {
@@ -607,27 +759,45 @@ impl LoginPipeline {
                 method: amr_of(factor).to_owned(),
             })
             .await;
-            self.lockout
-                .record_failure(&key, &self.lockout_policy, now)
-                .await?;
-            if record.attempts() + 1 >= MAX_PENDING_ATTEMPTS {
-                return Err(LoginError::InvalidFactor);
+            self.count_factor_failure(&keys, now).await?;
+            let attempts = record.attempts() + 1;
+            if attempts >= MAX_PENDING_ATTEMPTS {
+                return Ok(FactorOutcome::Rejected {
+                    attempts_left: 0,
+                    pending_token: None,
+                });
             }
-            let record = record.with_attempts(record.attempts() + 1);
+            let record = record.with_attempts(attempts);
             let expires_at = record.expires_at();
-            mfa.pending
-                .put(pending_token, record, expires_at, now)
-                .await?;
-            return Err(LoginError::InvalidFactor);
+            let token = new_pending_token();
+            mfa.pending.put(&token, record, expires_at, now).await?;
+            return Ok(FactorOutcome::Rejected {
+                attempts_left: MAX_PENDING_ATTEMPTS - attempts,
+                pending_token: Some(token),
+            });
         }
 
         // 5. Fold.
         let mut journey = record.rebuild(&self.acr_scale)?;
         match journey.verify(factor.clone(), &self.acr_scale) {
             Ok(JourneyOutcome::Done { amr, acr }) => {
-                self.clear_and_record_grant(&account, &key, &amr, &acr)
-                    .await?;
-                Ok(FactorOutcome::Granted { account, amr, acr })
+                self.release_attempt(&keys).await?;
+                match record.purpose() {
+                    JourneyPurpose::Login => {
+                        self.record_grant(&account, &amr, &acr).await?;
+                        Ok(FactorOutcome::Granted { account, amr, acr })
+                    }
+                    JourneyPurpose::PasswordChange { new_password_hash } => {
+                        self.credentials
+                            .set_password(&account, new_password_hash, &PasswordState::rotated(now))
+                            .await?;
+                        self.audit(LoginEvent::PasswordChanged {
+                            account: account.clone(),
+                        })
+                        .await;
+                        Ok(FactorOutcome::PasswordChanged { account, amr, acr })
+                    }
+                }
             }
             Ok(JourneyOutcome::NeedMore(missing)) => {
                 let record = record.with_progress(&journey);
@@ -645,22 +815,31 @@ impl LoginPipeline {
                     missing,
                 })
             }
-            // A journey that is already complete cannot be a pending login.
+            // A journey that is already complete cannot be a pending one.
             Err(JourneyError::Complete) => Err(LoginError::InvalidPending),
             Err(_) => Err(LoginError::InvalidFactor),
         }
     }
 
-    /// Change a password: the one path that writes a credential.
+    /// Change a password: the one path that writes a credential, gated like a
+    /// sign-in.
     ///
-    /// A locked account is refused first — a password change verifies the
-    /// current password, so it is a guessing oracle like login and is counted
-    /// the same way: a wrong current password is one failure against the
-    /// lockout. The current password is verified; the new one must pass the
-    /// kernel's strength rules; and the host stores the fresh hash **and** the
-    /// [`PasswordState::rotated`] state in one transaction through
-    /// [`CredentialVerifier::set_password`]. The old password stops working
-    /// the moment that returns.
+    /// A password change verifies the current password, so it is a guessing
+    /// oracle like login and takes an attempt slot like one — a locked account
+    /// is refused with [`LoginError::Locked`] before anything is read, an
+    /// unknown account pays the dummy cost, and a wrong current password is
+    /// [`LoginError::InvalidCredentials`]. The new password must pass the
+    /// kernel's strength rules and is hashed at once. Then the **MFA gate**:
+    /// a change is a credential write, and under any policy that demands a
+    /// second factor it is parked under a pending token
+    /// ([`PasswordChangeOutcome::NeedsFactor`]) and written only when
+    /// [`complete_login`](Self::complete_login) proves the factor — otherwise
+    /// the change would be the way around the gate. An account with no factor
+    /// able to satisfy the policy is [`PasswordChangeOutcome::NeedsEnrollment`]
+    /// and nothing is written. With no second factor demanded the host stores
+    /// the fresh hash **and** the [`PasswordState::rotated`] state in one
+    /// transaction through [`CredentialVerifier::set_password`], and the old
+    /// password stops working the moment that returns.
     ///
     /// Revoking the account's sessions is the host's: it knows what a session
     /// is.
@@ -675,10 +854,10 @@ impl LoginPipeline {
         current: &str,
         new: &str,
         hop: Option<&str>,
-    ) -> Result<(), LoginError> {
-        let now = Utc::now();
-        let key = self.lock_key(account, hop);
-        if let LockStatus::LockedUntil(until) = self.lockout.status(&key).await? {
+    ) -> Result<PasswordChangeOutcome, LoginError> {
+        let now = (self.clock)();
+        let keys = self.lock_keys(account, hop);
+        if let Some(until) = self.reserve_attempt(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked {
                 account: account.to_owned(),
                 until,
@@ -692,15 +871,14 @@ impl LoginPipeline {
             if verdict == CredentialVerdict::UnknownAccount {
                 self.pay_dummy_cost(current).await;
             }
-            self.lockout
-                .record_failure(&key, &self.lockout_policy, now)
-                .await?;
             self.audit(LoginEvent::PasswordChangeRejected {
                 account: account.to_owned(),
             })
             .await;
             return Err(LoginError::InvalidCredentials);
         }
+        // The current password is proven: release the slot before the gate.
+        self.release_attempt(&keys).await?;
 
         validate_password(new).map_err(|e| {
             LoginError::WeakPassword(match e.downcast_ref::<KirinoError>() {
@@ -710,8 +888,65 @@ impl LoginPipeline {
         })?;
         let hash = hash_password(new)?;
 
+        // The MFA gate, the same resolution a sign-in gets.
+        let policy = match self.resolve_mfa(account).await? {
+            ResolvedMfa::Enroll(missing) => {
+                return Ok(PasswordChangeOutcome::NeedsEnrollment { missing });
+            }
+            ResolvedMfa::Need(policy) => policy,
+            ResolvedMfa::Off => self.password_only.clone(),
+        };
+        let mut journey = Journey::start(policy.clone(), now);
+        match journey.verify(Presented::Password, &self.acr_scale) {
+            Ok(JourneyOutcome::Done { .. }) => {
+                self.write_new_password(account, &hash, now).await?;
+                Ok(PasswordChangeOutcome::Changed)
+            }
+            Ok(JourneyOutcome::NeedMore(missing)) => {
+                let mfa = self.mfa.as_ref().ok_or_else(|| {
+                    LoginError::Port(anyhow::anyhow!(
+                        "a password-only journey reported factors outstanding"
+                    ))
+                })?;
+                let expires_at = now + mfa.ttl;
+                let record = JourneyRecord::new(
+                    account,
+                    JourneyPurpose::PasswordChange {
+                        new_password_hash: hash,
+                    },
+                    &policy,
+                    journey.amr(),
+                    hop,
+                    now,
+                    expires_at,
+                );
+                let token = new_pending_token();
+                mfa.pending.put(&token, record, expires_at, now).await?;
+                self.audit(LoginEvent::FactorRequired {
+                    account: account.to_owned(),
+                    missing: missing.clone(),
+                })
+                .await;
+                Ok(PasswordChangeOutcome::NeedsFactor {
+                    pending_token: token,
+                    missing,
+                })
+            }
+            Err(e) => Err(LoginError::Port(anyhow::anyhow!(
+                "the MFA policy cannot be started: {e}"
+            ))),
+        }
+    }
+
+    /// Store the new hash with its rotated state and record the change.
+    async fn write_new_password(
+        &self,
+        account: &str,
+        hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), LoginError> {
         self.credentials
-            .set_password(account, &hash, &PasswordState::rotated(now))
+            .set_password(account, hash, &PasswordState::rotated(now))
             .await?;
         self.audit(LoginEvent::PasswordChanged {
             account: account.to_owned(),
@@ -753,16 +988,15 @@ impl LoginPipeline {
         }
     }
 
-    /// Step 6: the identity is proven, so the lockout is cleared and the
-    /// grant recorded. Callers turn it into their outcome.
-    async fn clear_and_record_grant(
+    /// The identity is fully proven: record the grant. (The attempt slot was
+    /// released when the password was proven; the factor path releases it
+    /// again after its own count.)
+    async fn record_grant(
         &self,
         account: &str,
-        key: &LockKey,
         amr: &[String],
         acr: &Option<String>,
     ) -> Result<(), LoginError> {
-        self.lockout.clear(key).await?;
         self.audit(LoginEvent::Granted {
             account: account.to_owned(),
             amr: amr.to_vec(),
@@ -812,7 +1046,8 @@ impl LoginPipelineBuilder {
     }
 
     /// How an account with no recorded state is adopted. Default: rotated at
-    /// the login instant.
+    /// the login instant (the lenient mode; see [`LegacyPasswordState`] for
+    /// the strict one).
     #[must_use]
     pub fn legacy_password_state(
         mut self,
@@ -838,8 +1073,8 @@ impl LoginPipelineBuilder {
     }
 
     /// Second factors: the requirement, where they are read and verified, the
-    /// store pending logins are parked in, and how long a pending login stays
-    /// claimable.
+    /// store pending journeys are parked in, and how long a pending journey
+    /// stays claimable.
     #[must_use]
     pub fn mfa(
         mut self,
@@ -865,6 +1100,13 @@ impl LoginPipelineBuilder {
         self
     }
 
+    /// Where the pipeline gets the time. Default: the wall clock.
+    #[must_use]
+    pub fn clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
     /// Where the pipeline's events go. Default: nowhere.
     #[must_use]
     pub fn audit(mut self, sink: Arc<dyn LoginAuditSink>) -> Self {
@@ -885,6 +1127,7 @@ impl LoginPipelineBuilder {
             lockout_scope: self.lockout_scope,
             mfa: self.mfa,
             acr_scale: self.acr_scale.unwrap_or_default(),
+            clock: self.clock,
             audit: self.audit,
             password_only: Policy::all([Factor::Password])
                 .expect("a one-factor policy is never empty"),

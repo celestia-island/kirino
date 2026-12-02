@@ -60,9 +60,13 @@ pub trait CredentialVerifier: Send + Sync {
     /// **One transaction.** The two facts describe one credential: a hash
     /// stored without its `rotated` state reads back as an expired or
     /// bootstrap password, and a state stored without its hash vouches for a
-    /// credential that was never set. An implementation that writes them in
-    /// two steps must make the second failure visible (return `Err`), so the
-    /// pipeline reports the change as failed rather than half-done.
+    /// credential that was never set. A host with a real database writes both
+    /// in one statement. An implementation that cannot (kirino's own
+    /// in-memory `UserDatabase` adapter, whose hash and state live in two
+    /// stores) must at least compensate — put the previous hash back when the
+    /// state write fails — and still return `Err`, so the change is reported
+    /// as failed rather than half-done. The pipeline never retries a change
+    /// on an `Err` from this method.
     async fn set_password(
         &self,
         account: &str,

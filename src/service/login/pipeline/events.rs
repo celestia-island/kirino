@@ -99,6 +99,14 @@ pub enum LoginEvent {
         /// The account name as presented.
         account: String,
     },
+    /// An account with no recorded password state was adopted under the
+    /// deployment's legacy rule and the adoption written back. Recorded so
+    /// the compliance trail says which accounts have an age the system only
+    /// guessed at.
+    LegacyPasswordAdopted {
+        /// The account name as presented.
+        account: String,
+    },
 }
 
 impl LoginEvent {
@@ -117,6 +125,7 @@ impl LoginEvent {
             Self::Granted { .. } => "granted",
             Self::PasswordChangeRejected { .. } => "password_change_rejected",
             Self::PasswordChanged { .. } => "password_changed",
+            Self::LegacyPasswordAdopted { .. } => "legacy_password_adopted",
         }
     }
 }
@@ -169,6 +178,7 @@ mod tests {
             },
             LoginEvent::PasswordChangeRejected { account: account() },
             LoginEvent::PasswordChanged { account: account() },
+            LoginEvent::LegacyPasswordAdopted { account: account() },
         ];
         for event in &events {
             let json = serde_json::to_string(event).unwrap();

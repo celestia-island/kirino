@@ -1,3 +1,10 @@
+//! The pipeline's end-to-end tests over in-memory ports.
+//!
+//! Every test builds its own ports (`rig`), so nothing here depends on order
+//! or on another test's state; every "negative control" named in a doc
+//! comment is a mutation that was applied to the pipeline and seen to turn
+//! the named assertion red.
+
 use chrono::Duration;
 use std::{
     collections::HashMap,
@@ -22,10 +29,12 @@ macro_rules! refused_with {
 }
 
 /// A user table — account to Argon2id hash — that writes password state
-/// through the same store the pipeline reads, the way a host would.
+/// through the same store the pipeline reads, the way a host would, and
+/// counts how often its verifier is reached.
 struct Table {
     hashes: Mutex<HashMap<String, String>>,
     states: Arc<dyn PasswordStateStore>,
+    verify_calls: AtomicUsize,
 }
 
 impl Table {
@@ -33,6 +42,7 @@ impl Table {
         Arc::new(Self {
             hashes: Mutex::new(HashMap::new()),
             states,
+            verify_calls: AtomicUsize::new(0),
         })
     }
 
@@ -41,6 +51,10 @@ impl Table {
             .lock()
             .unwrap()
             .insert(account.to_owned(), hash_password(password).unwrap());
+    }
+
+    fn verify_calls(&self) -> usize {
+        self.verify_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -51,6 +65,7 @@ impl CredentialVerifier for Table {
         account: &str,
         secret: &str,
     ) -> anyhow::Result<CredentialVerdict> {
+        self.verify_calls.fetch_add(1, Ordering::SeqCst);
         let hash = self.hashes.lock().unwrap().get(account).cloned();
         let Some(hash) = hash else {
             // No dummy cost here: the pipeline pays it, once, for this verdict.
@@ -74,6 +89,36 @@ impl CredentialVerifier for Table {
             .unwrap()
             .insert(account.to_owned(), password_hash.to_owned());
         self.states.put(account, *state).await
+    }
+}
+
+/// A verifier that holds every caller inside `verify_password` until the test
+/// releases it: the window in which a "verify, then count" implementation lets
+/// a whole burst through is held open on purpose, not hoped for.
+struct Rendezvous {
+    entered: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl CredentialVerifier for Rendezvous {
+    async fn verify_password(
+        &self,
+        _account: &str,
+        _secret: &str,
+    ) -> anyhow::Result<CredentialVerdict> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.release.notified().await;
+        Ok(CredentialVerdict::WrongSecret)
+    }
+
+    async fn set_password(
+        &self,
+        _account: &str,
+        _password_hash: &str,
+        _state: &PasswordState,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("not used")
     }
 }
 
@@ -122,8 +167,9 @@ impl FactorSource for Totp {
     }
 }
 
-/// A factor source with every factor enrolled that verifies every proof,
-/// so a test can ask what the *journey* does with a factor the host would
+/// A factor source with every factor enrolled that verifies every proof, so a
+/// test can ask what the *journey* does with a factor the host would have
+/// vouched for.
 struct Permissive;
 
 #[async_trait::async_trait]
@@ -173,10 +219,12 @@ fn rig(
 ) -> (LoginPipeline, Arc<Table>, Arc<dyn PasswordStateStore>) {
     let states = memory_states();
     let table = Table::new(Arc::clone(&states));
-    let pipeline = edit(LoginPipeline::builder(table.clone()))
-        .password_states(Arc::clone(&states))
-        .acr_scale(scale())
-        .build();
+    let pipeline = edit(LoginPipeline::builder(
+        table.clone() as Arc<dyn CredentialVerifier>
+    ))
+    .password_states(Arc::clone(&states))
+    .acr_scale(scale())
+    .build();
     (pipeline, table, states)
 }
 
@@ -186,8 +234,7 @@ fn replica(
     states: &Arc<dyn PasswordStateStore>,
     edit: impl FnOnce(LoginPipelineBuilder) -> LoginPipelineBuilder,
 ) -> LoginPipeline {
-    let table: Arc<Table> = Arc::clone(table);
-    let credentials: Arc<dyn CredentialVerifier> = table;
+    let credentials: Arc<dyn CredentialVerifier> = table.clone();
     edit(LoginPipeline::builder(credentials))
         .password_states(Arc::clone(states))
         .acr_scale(scale())
@@ -206,6 +253,14 @@ fn shape(outcome: &LoginOutcome) -> &'static str {
     }
 }
 
+fn change_shape(outcome: &PasswordChangeOutcome) -> &'static str {
+    match outcome {
+        PasswordChangeOutcome::Changed => "changed",
+        PasswordChangeOutcome::NeedsFactor { .. } => "needs_factor",
+        PasswordChangeOutcome::NeedsEnrollment { .. } => "needs_enrollment",
+    }
+}
+
 async fn needs_token(outcome: LoginOutcome) -> String {
     let LoginOutcome::NeedsFactor { pending_token, .. } = outcome else {
         panic!("expected NeedsFactor, got {outcome:?}");
@@ -213,20 +268,39 @@ async fn needs_token(outcome: LoginOutcome) -> String {
     pending_token
 }
 
+async fn change_token(outcome: PasswordChangeOutcome) -> String {
+    let PasswordChangeOutcome::NeedsFactor { pending_token, .. } = outcome else {
+        panic!("expected NeedsFactor, got {outcome:?}");
+    };
+    pending_token
+}
+
+/// The fresh token a refused proof came back with.
+fn retry_token(outcome: FactorOutcome) -> (u32, String) {
+    let FactorOutcome::Rejected {
+        attempts_left,
+        pending_token: Some(token),
+    } = outcome
+    else {
+        panic!("expected Rejected with a fresh token, got {outcome:?}");
+    };
+    (attempts_left, token)
+}
+
 // ------------------------------------------------------------------
 // MFA policy wiring
 // ------------------------------------------------------------------
 
-/// Map §G, MFA policy wiring: an account with an enabled TOTP never gets
-/// a grant from the password alone — the password step parks the login,
-/// nothing is granted and no `Granted` is audited until the factor is
-/// proven, and the spent token grants nothing on replay.
+/// Map §G, MFA policy wiring: an account with an enabled TOTP never gets a
+/// grant from the password alone — the password step parks the journey,
+/// nothing is granted and no `Granted` is audited until the factor is proven,
+/// and a spent token grants nothing on replay.
 ///
-/// Negative controls (each must turn this red):
-/// - resolving `Required(all([Password, Otp]))` as `all([Password])`, or
-///   as `Off`: the password step would return `Granted` here;
+/// Negative controls (each was applied and seen red):
+/// - resolving `Required(all([Password, Otp]))` as `all([Password])`:
+///   `left: "granted"` / `right: "needs_factor"` at the first assertion;
 /// - `enabled_factors` answering `[]` for an enrolled account: the step
-///   would return `NeedsEnrollment`, not `NeedsFactor`.
+///   returns `NeedsEnrollment`, not `NeedsFactor`.
 #[tokio::test]
 async fn a_second_factor_account_never_gets_a_token_from_password_alone() {
     let totp = Arc::new(Totp::default());
@@ -268,18 +342,27 @@ async fn a_second_factor_account_never_gets_a_token_from_password_alone() {
         audit.events()
     );
 
-    // A wrong proof does not consume the login, and still grants nothing…
-    assert!(refused_with!(
+    // A wrong proof is refused with a fresh token, and still grants nothing…
+    let (left, fresh) = retry_token(
         pipeline
             .complete_login(&token, &Presented::Otp, "000000", Some("192.0.2.10"))
-            .await,
-        LoginError::InvalidFactor
-    ));
+            .await
+            .unwrap(),
+    );
+    assert_eq!(left, MAX_PENDING_ATTEMPTS - 1);
+    assert_ne!(fresh, token, "the refused token is spent");
     assert!(no_grant(&audit));
-    // …and the right one completes it, with the 2fa `acr`.
-    assert_eq!(
+    // …the old token is dead…
+    assert!(refused_with!(
         pipeline
             .complete_login(&token, &Presented::Otp, TOTP, Some("192.0.2.10"))
+            .await,
+        LoginError::InvalidPending
+    ));
+    // …and the right one on the fresh token completes it, with the 2fa `acr`.
+    assert_eq!(
+        pipeline
+            .complete_login(&fresh, &Presented::Otp, TOTP, Some("192.0.2.10"))
             .await
             .unwrap(),
         FactorOutcome::Granted {
@@ -291,7 +374,7 @@ async fn a_second_factor_account_never_gets_a_token_from_password_alone() {
     // The token is spent: a replay grants nothing.
     assert!(refused_with!(
         pipeline
-            .complete_login(&token, &Presented::Otp, TOTP, Some("192.0.2.10"))
+            .complete_login(&fresh, &Presented::Otp, TOTP, Some("192.0.2.10"))
             .await,
         LoginError::InvalidPending
     ));
@@ -307,8 +390,8 @@ async fn a_second_factor_account_never_gets_a_token_from_password_alone() {
 }
 
 /// The journey, not the host's verifier, keeps the password from counting
-/// twice: even a source that vouches for anything cannot get a second
-/// grant by presenting the password again.
+/// twice: even a source that vouches for anything cannot get a second grant by
+/// presenting the password again.
 #[tokio::test]
 async fn the_journey_refuses_the_password_as_a_second_factor_however_the_host_vouches_for_it() {
     let (pipeline, table, _) = rig(|b| {
@@ -335,8 +418,8 @@ async fn the_journey_refuses_the_password_as_a_second_factor_however_the_host_vo
     ));
 }
 
-/// A host that lists the password among its factors has a bug; the
-/// pipeline must not let it turn a second-factor policy into a grant.
+/// A host that lists the password among its factors has a bug; the pipeline
+/// must not let it turn a second-factor policy into a grant.
 #[tokio::test]
 async fn a_password_listed_as_a_second_factor_is_ignored() {
     struct PasswordListed;
@@ -413,18 +496,24 @@ async fn when_enrolled_asks_only_an_enrolled_account_for_a_factor() {
     );
 }
 
-/// `Required`: an account with no factor able to satisfy the policy is
-/// told to enroll — never granted, never parked — and what it is told to
-/// enroll in is exactly what the policy asks for and the account lacks.
+/// `Required`: an account with no factor able to satisfy the policy is told
+/// to enroll — never granted, never parked — and what it is told to enroll in
+/// is exactly what the policy asks for and the account lacks.
 ///
-/// Negative control: treating "cannot satisfy" as "password only" would
-/// grant here.
+/// Negative controls (each was applied and seen red): treating "cannot
+/// satisfy" as "password only" grants at the first assertion.
 #[tokio::test]
 async fn a_required_policy_an_account_cannot_meet_asks_for_enrollment() {
     let totp = Arc::new(Totp::default());
-    let parked = pending();
-    let (pipeline, table, states) =
-        rig(|b| b.mfa(two_factor(), totp.clone(), parked.clone(), five_minutes()));
+    let parked = Arc::new(crate::auth::store::MemoryConsumableStore::<JourneyRecord>::new());
+    let (pipeline, table, states) = rig(|b| {
+        b.mfa(
+            two_factor(),
+            totp.clone(),
+            parked.clone() as Arc<dyn ConsumableStore<JourneyRecord>>,
+            five_minutes(),
+        )
+    });
     table.add("alice", PASSWORD);
 
     assert_eq!(
@@ -436,10 +525,35 @@ async fn a_required_policy_an_account_cannot_meet_asks_for_enrollment() {
             missing: vec![Factor::Otp],
         }
     );
-    assert_eq!(
-        parked.claim("nothing", Utc::now()).await.unwrap(),
-        Claim::Lost
-    );
+    // The store is enumerable, and the enrollment-required path parked nothing
+    // in it: no token exists that would continue this account's journey. (A
+    // claim of a token that was never parked proves nothing on its own, so
+    // the positive half below shows a claim succeeding on a real record.)
+    assert!(parked.is_empty().await, "nothing was parked");
+    // Positive half: a real record under a known token claims as `Won`.
+    let now = Utc::now();
+    parked
+        .put(
+            "parked-for-the-claim",
+            JourneyRecord::new(
+                "alice",
+                JourneyPurpose::Login,
+                &Policy::all([Factor::Password, Factor::Otp]).unwrap(),
+                &["pwd".to_owned()],
+                None,
+                now,
+                now + Duration::seconds(60),
+            ),
+            now + Duration::seconds(60),
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        parked.claim("parked-for-the-claim", now).await.unwrap(),
+        Claim::Won(_)
+    ));
+    assert!(parked.is_empty().await);
 
     // With otp enrolled the policy is satisfiable…
     totp.enroll("alice");
@@ -494,16 +608,18 @@ async fn a_required_policy_an_account_cannot_meet_asks_for_enrollment() {
 // ------------------------------------------------------------------
 
 /// Map §G, password expiry wiring: a password older than the maximum age
-/// grants nothing but a change, at and past the boundary. And an account
-/// with no recorded state is adopted as rotated-now by default, so a
-/// deployment that turns expiry on does not lock out every legacy account.
+/// grants nothing but a change, at and past the boundary. An account with no
+/// recorded state is adopted as rotated-now by default (and that adoption is
+/// audited, so the guessed age is on the record), so a deployment that turns
+/// expiry on does not lock out every legacy account.
 ///
-/// Negative controls (each must turn this red):
-/// - `max_age_days = None`: the stale account would be `Granted`;
-/// - `age_days > max_age_days` instead of `>=`: the 90-day leg would be
-///   `Granted`;
+/// Negative controls (each was applied and seen red):
+/// - `max_age_days = None`: the stale account is `Granted`;
+/// - `age_days > max_age_days` instead of `>=`: the 90-day leg is `Granted`,
+///   `left: Granted { .. }` / `right: PasswordChangeRequired { Expired { 90, 90 } }`;
 /// - `legacy_password_state` adopting as `initial(now)`: the no-record
-///   account would be `PasswordChangeRequired`, not `Granted`.
+///   account is `PasswordChangeRequired`, not `Granted`;
+/// - dropping the `LegacyPasswordAdopted` event: the audit assertion below.
 #[tokio::test]
 async fn an_expired_password_grants_nothing_but_a_change() {
     let audit = Arc::new(MemoryLoginAuditSink::new());
@@ -562,8 +678,8 @@ async fn an_expired_password_grants_nothing_but_a_change() {
         LoginOutcome::Granted { .. }
     ));
 
-    // No recorded state: adopted as rotated at this login, and the
-    // adoption written back so the next replica reads it.
+    // No recorded state: adopted as rotated at this login, written back so the
+    // next replica reads it, and put on the audit trail.
     assert_eq!(
         pipeline
             .password_login("legacy", PASSWORD, None)
@@ -577,17 +693,32 @@ async fn an_expired_password_grants_nothing_but_a_change() {
     let adopted = states.get("legacy").await.unwrap().expect("adopted");
     assert!(!adopted.is_initial());
     assert_eq!(adopted.age_days(now), 0);
+    let events = audit.events();
+    let adopted_accounts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoginEvent::LegacyPasswordAdopted { account } => Some(account.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        adopted_accounts,
+        vec!["legacy"],
+        "the guessed age is recorded for exactly the adopted account"
+    );
 }
 
-/// The adoption rule is the deployment's: adopting legacy accounts as
-/// `initial` turns their first tracked login into a forced change — the
-/// negative control of the test above, run for real — and nothing is
-/// written back for an account that still has to change.
+/// The adoption rule is the deployment's: the strict mode adopts legacy
+/// accounts as `initial` and turns their first tracked login into a forced
+/// change — the negative control of the test above, run for real — and
+/// nothing is written back for an account that still has to change.
 #[tokio::test]
 async fn adopting_legacy_accounts_as_initial_forces_a_change() {
+    let audit = Arc::new(MemoryLoginAuditSink::new());
     let (pipeline, table, states) = rig(|b| {
         b.password_policy(PasswordPolicy::default())
             .legacy_password_state(|_account, now| PasswordState::initial(now))
+            .audit(audit.clone())
     });
     table.add("legacy", PASSWORD);
     assert_eq!(
@@ -604,10 +735,23 @@ async fn adopting_legacy_accounts_as_initial_forces_a_change() {
         None,
         "a required change is not an adoption"
     );
+    assert!(!audit
+        .events()
+        .iter()
+        .any(|e| matches!(e, LoginEvent::LegacyPasswordAdopted { .. })));
     pipeline
         .change_password("legacy", PASSWORD, OTHER_PASSWORD, None)
         .await
         .unwrap();
+    assert!(
+        matches!(
+            pipeline
+                .change_password("legacy", PASSWORD, OTHER_PASSWORD, None)
+                .await,
+            Err(LoginError::InvalidCredentials)
+        ),
+        "the old password is dead"
+    );
     assert!(matches!(
         pipeline
             .password_login("legacy", OTHER_PASSWORD, None)
@@ -637,10 +781,13 @@ async fn an_initial_password_must_be_changed_and_a_change_clears_it() {
             reason: PasswordChangeReason::InitialPassword,
         }
     );
-    pipeline
-        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        pipeline
+            .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+            .await
+            .unwrap(),
+        PasswordChangeOutcome::Changed
+    );
     assert!(!states.get("alice").await.unwrap().unwrap().is_initial());
     assert!(matches!(
         pipeline
@@ -655,17 +802,19 @@ async fn an_initial_password_must_be_changed_and_a_change_clears_it() {
 // Lockout wiring
 // ------------------------------------------------------------------
 
-/// Map §G, persistent lockout: two pipelines over one `LockoutStore` are
-/// two replicas. Five failures recorded by one are seen by the other on
-/// the sixth attempt — even with the right password — and by a pipeline
-/// rebuilt afterwards; and `Admin` cannot step around `admin`'s lock.
+/// Map §G, persistent lockout: two pipelines over one `LockoutStore` are two
+/// replicas. Five failures recorded by one are seen by the other on the sixth
+/// attempt — even with the right password — and by a pipeline rebuilt
+/// afterwards; and `Admin` cannot step around `admin`'s lock.
 ///
-/// Negative controls (each must turn this red):
-/// - each pipeline counting in its own process-local store: the sixth
-///   attempt would be `Granted`;
-/// - `clear` moved ahead of `verify_password`: every failure would reset
-///   the bucket and the count would never reach five;
-/// - a key that does not fold case: the `Admin` leg would be `Granted`.
+/// Negative controls (each was applied and seen red):
+/// - each pipeline counting in its own process-local store: the sixth attempt
+///   is `Granted` (the contrast leg at the end is that defect, run for real);
+/// - the slot taken after `verify_password` instead of before: the sixth
+///   attempt is still refused, so this test survives it — the pin that
+///   catches it is `a_locked_account_never_reaches_the_credential_verifier`;
+/// - a key that does not fold case: `left: "granted"` / `right: "locked"` at
+///   the `Admin` assertion.
 #[tokio::test]
 async fn a_lockout_outlives_the_process_and_counts_across_replicas() {
     let policy = LockoutPolicy::new(5, 300, 900);
@@ -674,8 +823,8 @@ async fn a_lockout_outlives_the_process_and_counts_across_replicas() {
     table.add("alice", PASSWORD);
     table.add("Admin", PASSWORD);
 
-    // Replica A burns the budget; the failure that reaches the limit is
-    // still a plain refusal.
+    // Replica A burns the budget; the attempt that reaches it is still a
+    // plain refusal.
     let a = replica(&table, &states, |b| b.lockout(Arc::clone(&shared), policy));
     for _ in 0..5 {
         assert!(refused_with!(
@@ -728,12 +877,137 @@ async fn a_lockout_outlives_the_process_and_counts_across_replicas() {
     assert_eq!(shape(&unshared), "granted");
 }
 
+/// "Locked means no credential work" is pinned directly: once the budget is
+/// spent, a further `password_login` is `Locked` and the credential verifier
+/// is not called at all.
+///
+/// Negative control (applied and seen red): the attempt slot taken after
+/// `verify_password` instead of before — `left: 6` / `right: 5`.
+#[tokio::test]
+async fn a_locked_account_never_reaches_the_credential_verifier() {
+    let (pipeline, table, _) = rig(|b| b);
+    table.add("alice", PASSWORD);
+    for _ in 0..5 {
+        let _ = pipeline.password_login("alice", "wrong", None).await;
+    }
+    assert_eq!(table.verify_calls(), 5, "the budget's worth of attempts");
+    let again = pipeline
+        .password_login("alice", PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(shape(&again), "locked");
+    assert_eq!(
+        table.verify_calls(),
+        5,
+        "a locked account's credential is never read or hashed"
+    );
+    // The change path is gated the same way.
+    assert!(matches!(
+        pipeline
+            .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+            .await,
+        Err(LoginError::Locked { .. })
+    ));
+    assert_eq!(table.verify_calls(), 5);
+}
+
+/// The attempt slot is atomic, so a burst cannot slip past a budget: of
+/// twenty concurrent wrong passwords against a budget of five, exactly five
+/// reach the verifier — the other fifteen are refused without any credential
+/// work. The verifier holds each caller until the test releases it, so the
+/// window a "verify, then count" implementation leaves open is held wide.
+///
+/// Negative control (applied and seen red): `reserve` replaced by "verify,
+/// then record" — `left: 20` / `right: 5`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_concurrent_wrong_passwords_put_exactly_five_into_the_verifier() {
+    let rendezvous = Arc::new(Rendezvous {
+        entered: AtomicUsize::new(0),
+        release: tokio::sync::Notify::new(),
+    });
+    let pipeline = LoginPipeline::builder(rendezvous.clone() as Arc<dyn CredentialVerifier>)
+        .lockout(
+            Arc::new(InMemoryLockoutStore::new()),
+            LockoutPolicy::new(5, 300, 900),
+        )
+        .build();
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let pipeline = pipeline.clone();
+        handles.push(tokio::spawn(async move {
+            pipeline.password_login("alice", "wrong", None).await
+        }));
+    }
+    // Let every attempt take its slot (or be refused) before any verifier
+    // returns, so the count below is the whole burst's.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    rendezvous.release.notify_waiters();
+
+    let mut locked = 0;
+    let mut refused = 0;
+    for handle in handles {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("no attempt may hang")
+            .unwrap()
+        {
+            Ok(outcome) => {
+                assert_eq!(shape(&outcome), "locked");
+                locked += 1;
+            }
+            Err(LoginError::InvalidCredentials) => refused += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(
+        rendezvous.entered.load(Ordering::SeqCst),
+        5,
+        "exactly the budget"
+    );
+    assert_eq!(refused, 5);
+    assert_eq!(locked, 15);
+}
+
+/// The attempt slot is taken for an unknown account too, so a lock is not an
+/// account-existence oracle: after the budget is spent on a name that does
+/// not exist, the next attempt gets the same `Locked` a real account would.
+#[tokio::test]
+async fn an_unknown_account_is_locked_exactly_like_a_real_one() {
+    let (pipeline, table, _) = rig(|b| b);
+    table.add("real", PASSWORD);
+    for _ in 0..5 {
+        let _ = pipeline.password_login("ghost", "wrong", None).await;
+    }
+    let ghost = pipeline
+        .password_login("ghost", PASSWORD, None)
+        .await
+        .unwrap();
+    let real = pipeline
+        .password_login("real", PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(shape(&ghost), "locked", "an unknown account locks too");
+    assert_eq!(shape(&real), "granted", "and only its own bucket");
+    // A real account's lock reads the same.
+    for _ in 0..5 {
+        let _ = pipeline.password_login("real", "wrong", None).await;
+    }
+    let real = pipeline
+        .password_login("real", PASSWORD, None)
+        .await
+        .unwrap();
+    match (ghost, real) {
+        (LoginOutcome::Locked { .. }, LoginOutcome::Locked { .. }) => {}
+        _ => panic!("both must be Locked"),
+    }
+}
+
 /// A wrong password and an unknown account are the same answer: one error,
 /// one audit event, and one full hashing cost on each path.
 ///
-/// Negative controls: a distinct verdict for unknown accounts, or skipping
-/// the dummy verification (or verifying against a cheaper hash), turns the
-/// probe or the error comparison red.
+/// Negative controls (applied and seen red): a distinct verdict for unknown
+/// accounts; skipping the dummy verification (`left: []` against the dummy
+/// hash).
 #[tokio::test]
 async fn a_wrong_password_and_an_unknown_account_are_indistinguishable() {
     use crate::auth::passport::static_password::verify_probe;
@@ -781,9 +1055,9 @@ async fn factor_guesses_count_toward_the_lockout() {
     table.add("alice", PASSWORD);
     totp.enroll("alice");
 
-    // One pending login, five wrong proofs: five failures against the
-    // default budget of five.
-    let token = needs_token(
+    // One pending login, five wrong proofs (each on the fresh token the
+    // refusal issued): five failures against the default budget of five.
+    let mut token = needs_token(
         pipeline
             .password_login("alice", PASSWORD, None)
             .await
@@ -791,12 +1065,23 @@ async fn factor_guesses_count_toward_the_lockout() {
     )
     .await;
     for _ in 0..MAX_PENDING_ATTEMPTS {
-        assert!(refused_with!(
-            pipeline
-                .complete_login(&token, &Presented::Otp, "000000", None)
-                .await,
-            LoginError::InvalidFactor
-        ));
+        let outcome = pipeline
+            .complete_login(&token, &Presented::Otp, "000000", None)
+            .await
+            .unwrap();
+        let FactorOutcome::Rejected {
+            attempts_left,
+            pending_token,
+        } = outcome
+        else {
+            panic!("a wrong proof is Rejected: {outcome:?}");
+        };
+        if let Some(fresh) = pending_token {
+            assert!(attempts_left > 0);
+            token = fresh;
+        } else {
+            assert_eq!(attempts_left, 0, "the last wrong proof voids the journey");
+        }
     }
     // The next password attempt — with the right password — is locked…
     assert!(matches!(
@@ -806,8 +1091,7 @@ async fn factor_guesses_count_toward_the_lockout() {
             .unwrap(),
         LoginOutcome::Locked { .. }
     ));
-    // …and so is the factor step: the voided token is simply unknown, and
-    // a live one would meet the lock at its own step 3.
+    // …and the voided token is simply unknown.
     assert!(refused_with!(
         pipeline
             .complete_login(&token, &Presented::Otp, TOTP, None)
@@ -816,56 +1100,142 @@ async fn factor_guesses_count_toward_the_lockout() {
     ));
 }
 
-/// A client-scoped lockout (`hop|username`) counts each hop's attempts
-/// separately, while the default scope does not.
+/// A client-scoped lockout never widens the account's budget: the account's
+/// bucket is always counted, so five failures from one hop lock every hop,
+/// and the hop bucket on its own refuses that hop while the account's stays
+/// clear.
+///
+/// Negative control (applied and seen red): only the account bucket reserved,
+/// the hop bucket ignored — the hop-locked leg is `granted`.
 #[tokio::test]
-async fn a_scoped_lockout_counts_each_hop_on_its_own() {
-    let policy = LockoutPolicy::new(1, 300, 900);
+async fn a_scoped_lockout_never_widens_the_accounts_budget() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
     let (scoped, table, _) = rig(|b| {
-        b.lockout(Arc::new(InMemoryLockoutStore::new()), policy)
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
             .lockout_scope(LockoutScope::AccountAndHop)
     });
     table.add("alice", PASSWORD);
-    let _ = scoped
-        .password_login("alice", "wrong", Some("192.0.2.10"))
-        .await;
-    assert!(matches!(
-        scoped
-            .password_login("alice", PASSWORD, Some("192.0.2.20"))
-            .await
-            .unwrap(),
-        LoginOutcome::Granted { .. }
-    ));
-    assert!(matches!(
-        scoped
-            .password_login("alice", PASSWORD, Some("192.0.2.10"))
-            .await
-            .unwrap(),
-        LoginOutcome::Locked { .. }
-    ));
 
-    let (plain, table, _) = rig(|b| b.lockout(Arc::new(InMemoryLockoutStore::new()), policy));
+    // Five failures from one hop lock the account for every hop…
+    for _ in 0..5 {
+        let _ = scoped
+            .password_login("alice", "wrong", Some("192.0.2.10"))
+            .await;
+    }
+    let other_hop = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.20"))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&other_hop),
+        "locked",
+        "another hop meets the account's lock"
+    );
+
+    // …and a hop bucket that filled up on its own also counts against the
+    // account: reserving charges BOTH buckets, so no hop string mints a
+    // fresh budget (that is the whole point of the double reservation).
+    let now = Utc::now();
+    for _ in 0..5 {
+        // What `reserve_attempt` does for one attempt: charge both buckets.
+        store
+            .reserve(&LockKey::account("alice"), &policy, now)
+            .await
+            .unwrap();
+        store
+            .reserve(&LockKey::scoped("192.0.2.30", "alice"), &policy, now)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !matches!(
+            store.status(&LockKey::account("alice"), now).await.unwrap(),
+            LockStatus::Clear
+        ),
+        "the account bucket is charged by a hop-scoped flood"
+    );
+    let from_locked_hop = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.30"))
+        .await
+        .unwrap();
+    assert_eq!(shape(&from_locked_hop), "locked", "a locked hop is refused");
+    // A correct password from yet another hop is still refused: the account
+    // bucket carries the lock, which is exactly the property under test (a
+    // hop string must not mint a fresh budget).
+    let elsewhere = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.40"))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&elsewhere),
+        "locked",
+        "no hop escapes a locked account"
+    );
+
+    // Under the default scope the hop names no bucket: one lock for all.
+    let (plain, table, _) = rig(|b| {
+        b.lockout(
+            Arc::new(InMemoryLockoutStore::new()),
+            LockoutPolicy::new(1, 300, 900),
+        )
+    });
     table.add("alice", PASSWORD);
     let _ = plain
         .password_login("alice", "wrong", Some("192.0.2.10"))
         .await;
-    assert!(matches!(
-        plain
-            .password_login("alice", PASSWORD, Some("192.0.2.20"))
-            .await
-            .unwrap(),
-        LoginOutcome::Locked { .. }
-    ));
+    let other = plain
+        .password_login("alice", PASSWORD, Some("192.0.2.20"))
+        .await
+        .unwrap();
+    assert_eq!(shape(&other), "locked");
+}
+
+/// The pipeline reads one clock. A fixed one drives the window: the block ends
+/// exactly when the recorded instant passes, with no sleeping.
+#[tokio::test]
+async fn a_fixed_clock_drives_the_lockout_window() {
+    let now = Arc::new(std::sync::Mutex::new(Utc::now()));
+    let clock = {
+        let now = Arc::clone(&now);
+        move || *now.lock().unwrap()
+    };
+    let (pipeline, table, _) = rig(|b| {
+        b.lockout(
+            Arc::new(InMemoryLockoutStore::new()),
+            LockoutPolicy::new(1, 10, 0),
+        )
+        .clock(clock)
+    });
+    table.add("alice", PASSWORD);
+    let _ = pipeline.password_login("alice", "wrong", None).await;
+    let locked = pipeline
+        .password_login("alice", PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(shape(&locked), "locked");
+    *now.lock().unwrap() += Duration::seconds(9);
+    let still = pipeline
+        .password_login("alice", PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(shape(&still), "locked");
+    *now.lock().unwrap() += Duration::seconds(2);
+    let after = pipeline
+        .password_login("alice", PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(shape(&after), "granted", "the window rolled over at t+10s");
 }
 
 // ------------------------------------------------------------------
 // Pending journey
 // ------------------------------------------------------------------
 
-/// A wrong proof does not consume the pending login, a step that still
-/// needs more issues a new token and spends the old one, the journey then
-/// completes with the `acr` its factors earn, and a token that was never
-/// issued gets the same answer as a spent one.
+/// A wrong proof is refused with a fresh token, a step that still needs more
+/// issues a new token and spends the old one, the journey then completes with
+/// the `acr` its factors earn, and a token that was never issued gets the same
+/// answer as a spent one.
 #[tokio::test]
 async fn a_pending_login_survives_a_wrong_proof_and_rotates_its_token_when_more_is_needed() {
     /// Two enrolled factors, each verified against its own proof.
@@ -907,15 +1277,17 @@ async fn a_pending_login_survives_a_wrong_proof_and_rotates_its_token_when_more_
     )
     .await;
 
-    // Wrong proof: refused, and the token still works.
-    assert!(refused_with!(
+    // Wrong proof: refused with a fresh token.
+    let (left, fresh) = retry_token(
         pipeline
             .complete_login(&token, &Presented::Otp, "wrong", Some("h"))
-            .await,
-        LoginError::InvalidFactor
-    ));
+            .await
+            .unwrap(),
+    );
+    assert_eq!(left, MAX_PENDING_ATTEMPTS - 1);
+    assert_ne!(fresh, token);
     let step = pipeline
-        .complete_login(&token, &Presented::Otp, TOTP, Some("h"))
+        .complete_login(&fresh, &Presented::Otp, TOTP, Some("h"))
         .await
         .unwrap();
     let FactorOutcome::NeedMore {
@@ -928,16 +1300,18 @@ async fn a_pending_login_survives_a_wrong_proof_and_rotates_its_token_when_more_
     };
     assert_eq!(account, "alice");
     assert_eq!(missing, vec![Factor::Fido]);
-    assert_ne!(second, token, "a new token is issued");
+    assert_ne!(second, fresh, "a new token is issued");
     assert_eq!(second.len(), 64, "256 bits of hex");
 
-    // The old token is spent; the new one finishes the journey.
-    assert!(refused_with!(
-        pipeline
-            .complete_login(&token, &Presented::Otp, TOTP, Some("h"))
-            .await,
-        LoginError::InvalidPending
-    ));
+    // Every earlier token is spent; the new one finishes the journey.
+    for spent in [&token, &fresh] {
+        assert!(refused_with!(
+            pipeline
+                .complete_login(spent, &Presented::Otp, TOTP, Some("h"))
+                .await,
+            LoginError::InvalidPending
+        ));
+    }
     assert_eq!(
         pipeline
             .complete_login(&second, &Presented::Fido, "assertion", Some("h"))
@@ -958,13 +1332,69 @@ async fn a_pending_login_survives_a_wrong_proof_and_rotates_its_token_when_more_
     ));
 }
 
-/// Five wrong proofs void the pending login; the sixth presentation of
-/// the token, even with the right code, is refused as unknown.
+/// Five wrong proofs void the pending journey: the fifth comes back with no
+/// token, and even the right code on the last token is simply unknown.
 #[tokio::test]
 async fn a_pending_login_is_voided_after_five_wrong_proofs() {
     let totp = Arc::new(Totp::default());
-    // A lockout budget wide enough that the void, not the lock, is what
-    // this test measures.
+    // A lockout budget wide enough that the void, not the lock, is what this
+    // test measures.
+    let (pipeline, table, _) = rig(|b| {
+        b.lockout(
+            Arc::new(InMemoryLockoutStore::new()),
+            LockoutPolicy::new(50, 300, 900),
+        )
+        .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    let mut token = needs_token(
+        pipeline
+            .password_login("alice", PASSWORD, None)
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    for left in (1..MAX_PENDING_ATTEMPTS).rev() {
+        let (attempts_left, fresh) = retry_token(
+            pipeline
+                .complete_login(&token, &Presented::Otp, "000000", None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(attempts_left, left);
+        token = fresh;
+    }
+    assert_eq!(
+        pipeline
+            .complete_login(&token, &Presented::Otp, "000000", None)
+            .await
+            .unwrap(),
+        FactorOutcome::Rejected {
+            attempts_left: 0,
+            pending_token: None,
+        },
+        "the fifth wrong proof voids the journey"
+    );
+    assert!(refused_with!(
+        pipeline
+            .complete_login(&token, &Presented::Otp, TOTP, None)
+            .await,
+        LoginError::InvalidPending
+    ));
+}
+
+/// A refused proof spends the old token before it issues a new one, so two
+/// concurrent presentations of one token cannot both be honoured: exactly one
+/// is `Rejected` with a fresh token, the other finds the token already gone.
+///
+/// Negative control (applied and seen red): re-parking under the *same*
+/// token — the loser's re-park collides with the winner's live entry and
+/// surfaces as `Port(...)`, or the token is honoured twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_second_presentation_of_a_refused_token_is_simply_unknown() {
+    let totp = Arc::new(Totp::default());
     let (pipeline, table, _) = rig(|b| {
         b.lockout(
             Arc::new(InMemoryLockoutStore::new()),
@@ -982,19 +1412,41 @@ async fn a_pending_login_is_voided_after_five_wrong_proofs() {
     )
     .await;
 
-    for _ in 0..MAX_PENDING_ATTEMPTS {
-        assert!(refused_with!(
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let pipeline = pipeline.clone();
+        let token = token.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
             pipeline
                 .complete_login(&token, &Presented::Otp, "000000", None)
-                .await,
-            LoginError::InvalidFactor
-        ));
+                .await
+        }));
     }
-    assert!(refused_with!(
+    let mut rejected = 0;
+    let mut unknown = 0;
+    let mut fresh = None;
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(outcome @ FactorOutcome::Rejected { .. }) => {
+                rejected += 1;
+                fresh = Some(outcome);
+            }
+            Err(LoginError::InvalidPending) => unknown += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(rejected, 1, "exactly one presentation is honoured");
+    assert_eq!(unknown, 1, "the other finds the token spent");
+    let (_, fresh) = retry_token(fresh.expect("one fresh token"));
+    assert!(matches!(
         pipeline
-            .complete_login(&token, &Presented::Otp, TOTP, None)
-            .await,
-        LoginError::InvalidPending
+            .complete_login(&fresh, &Presented::Otp, TOTP, None)
+            .await
+            .unwrap(),
+        FactorOutcome::Granted { .. }
     ));
 }
 
@@ -1031,7 +1483,7 @@ async fn a_pending_login_from_another_hop_is_refused_and_burned() {
 
 /// The pipeline checks the record's expiry itself: through a store that
 /// hands out an expired record (a buggy one, or one whose sweep has not
-/// run), an old login still cannot be continued.
+/// run), an old journey still cannot be continued.
 #[tokio::test]
 async fn an_expired_pending_login_is_refused_even_through_a_lenient_store() {
     /// Claims with a clock a day behind, so an expired entry comes back.
@@ -1077,6 +1529,7 @@ async fn an_expired_pending_login_is_refused_even_through_a_lenient_store() {
     let expired = |account: &str| {
         JourneyRecord::new(
             account,
+            JourneyPurpose::Login,
             &Policy::all([Factor::Password, Factor::Otp]).unwrap(),
             &["pwd".to_owned()],
             Some("h"),
@@ -1128,9 +1581,9 @@ async fn an_expired_pending_login_is_refused_even_through_a_lenient_store() {
 // Password change
 // ------------------------------------------------------------------
 
-/// A change writes the rotated state and the old password stops working
-/// at once; a wrong current password changes nothing and counts as a
-/// failure; a weak new password is refused before anything is written.
+/// A change with no second factor demanded writes the rotated state and the
+/// old password stops working at once; a wrong current password changes
+/// nothing; a weak new password is refused before anything is written.
 #[tokio::test]
 async fn a_password_change_records_a_rotated_state_and_retires_the_old_password() {
     let audit = Arc::new(MemoryLoginAuditSink::new());
@@ -1156,10 +1609,13 @@ async fn a_password_change_records_a_rotated_state_and_retires_the_old_password(
         "nothing written yet"
     );
 
-    pipeline
-        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        pipeline
+            .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+            .await
+            .unwrap(),
+        PasswordChangeOutcome::Changed
+    );
     assert!(!states.get("alice").await.unwrap().unwrap().is_initial());
     assert!(refused_with!(
         pipeline.password_login("alice", PASSWORD, None).await,
@@ -1179,7 +1635,7 @@ async fn a_password_change_records_a_rotated_state_and_retires_the_old_password(
 }
 
 /// A locked account cannot change its password either: the change verifies
-/// the current password, so it is gated by the same lock.
+/// the current password, so it takes an attempt slot and is gated by the lock.
 #[tokio::test]
 async fn a_locked_account_cannot_change_its_password() {
     let (pipeline, table, _) = rig(|b| {
@@ -1200,6 +1656,120 @@ async fn a_locked_account_cannot_change_its_password() {
     ));
 }
 
+/// A change on a second-factor account is parked until the factor is proven:
+/// knowing the current password is not enough to replace it. Nothing is
+/// written at the parking, the old password keeps working meanwhile, and the
+/// written change retires it at once.
+///
+/// Negative controls (applied and seen red): the change written at once for an
+/// MFA account (`left: "needs_factor"` / `right: "changed"`); the parked
+/// change completing without `set_password` (the old password still logs in).
+#[tokio::test]
+async fn a_password_change_on_a_second_factor_account_is_parked_until_the_factor_is_proven() {
+    let totp = Arc::new(Totp::default());
+    let audit = Arc::new(MemoryLoginAuditSink::new());
+    let (pipeline, table, states) = rig(|b| {
+        b.mfa(two_factor(), totp.clone(), pending(), five_minutes())
+            .audit(audit.clone())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        change_shape(&parked),
+        "needs_factor",
+        "an MFA account's change is not written on the password alone: {parked:?}"
+    );
+    let token = change_token(parked.clone()).await;
+    assert_eq!(
+        parked,
+        PasswordChangeOutcome::NeedsFactor {
+            pending_token: token.clone(),
+            missing: vec![Factor::Otp],
+        }
+    );
+    // Nothing written: the old password still works, the new one does not.
+    assert!(matches!(
+        pipeline
+            .password_login("alice", PASSWORD, None)
+            .await
+            .unwrap(),
+        LoginOutcome::NeedsFactor { .. }
+    ));
+    assert!(refused_with!(
+        pipeline.password_login("alice", OTHER_PASSWORD, None).await,
+        LoginError::InvalidCredentials
+    ));
+    assert!(!audit
+        .events()
+        .iter()
+        .any(|e| matches!(e, LoginEvent::PasswordChanged { .. })));
+
+    // A wrong proof is refused with a fresh token, still nothing written.
+    let (_, fresh) = retry_token(
+        pipeline
+            .complete_login(&token, &Presented::Otp, "000000", None)
+            .await
+            .unwrap(),
+    );
+    assert!(refused_with!(
+        pipeline.password_login("alice", OTHER_PASSWORD, None).await,
+        LoginError::InvalidCredentials
+    ));
+    // The right proof writes the change…
+    assert_eq!(
+        pipeline
+            .complete_login(&fresh, &Presented::Otp, TOTP, None)
+            .await
+            .unwrap(),
+        FactorOutcome::PasswordChanged {
+            account: "alice".to_owned(),
+            amr: vec!["pwd".to_owned(), "otp".to_owned()],
+            acr: Some("urn:c:2fa".to_owned()),
+        }
+    );
+    assert!(!states.get("alice").await.unwrap().unwrap().is_initial());
+    assert!(audit
+        .events()
+        .iter()
+        .any(|e| matches!(e, LoginEvent::PasswordChanged { .. })));
+    // …and the old password is dead at once.
+    assert!(refused_with!(
+        pipeline.password_login("alice", PASSWORD, None).await,
+        LoginError::InvalidCredentials
+    ));
+    assert!(matches!(
+        pipeline
+            .password_login("alice", OTHER_PASSWORD, None)
+            .await
+            .unwrap(),
+        LoginOutcome::NeedsFactor { .. }
+    ));
+    // Under the same policy an account with no enrolled factor is told to
+    // enroll, and nothing is written.
+    table.add("bob", PASSWORD);
+    assert_eq!(
+        pipeline
+            .change_password("bob", PASSWORD, OTHER_PASSWORD, None)
+            .await
+            .unwrap(),
+        PasswordChangeOutcome::NeedsEnrollment {
+            missing: vec![Factor::Otp],
+        }
+    );
+    assert!(matches!(
+        pipeline
+            .password_login("bob", PASSWORD, None)
+            .await
+            .unwrap(),
+        LoginOutcome::NeedsEnrollment { .. }
+    ));
+}
+
 // ------------------------------------------------------------------
 // Audit
 // ------------------------------------------------------------------
@@ -1207,8 +1777,8 @@ async fn a_locked_account_cannot_change_its_password() {
 /// No event the pipeline emits carries a password, a proof or a pending
 /// token, in serialized form — so a sink may persist or log them raw.
 ///
-/// Negative control: a `secret` / `proof` / `token` field on any event
-/// this flow produces turns the `contains` assertions red.
+/// Negative control (applied and seen red): a `secret` field on
+/// `PasswordRejected` carrying the real password.
 #[tokio::test]
 async fn no_event_ever_carries_a_secret() {
     let totp = Arc::new(Totp::default());
@@ -1220,8 +1790,9 @@ async fn no_event_ever_carries_a_secret() {
     table.add("alice", PASSWORD);
     totp.enroll("alice");
 
-    // Rejected password, unknown account, parked login, rejected proof,
-    // grant, hop mismatch, refused change, change: every event the flow emits.
+    // Rejected password, unknown account, parked login, refused proof with its
+    // fresh token, grant, hop mismatch, parked change, refused change, change:
+    // every event the flows emit.
     let _ = pipeline.password_login("alice", "hunter2", Some("h")).await;
     let _ = pipeline
         .password_login("nobody", "hunter2", Some("h"))
@@ -1233,11 +1804,14 @@ async fn no_event_ever_carries_a_secret() {
             .unwrap(),
     )
     .await;
+    let (_, fresh) = retry_token(
+        pipeline
+            .complete_login(&token, &Presented::Otp, "111111", Some("h"))
+            .await
+            .unwrap(),
+    );
     let _ = pipeline
-        .complete_login(&token, &Presented::Otp, "111111", Some("h"))
-        .await;
-    let _ = pipeline
-        .complete_login(&token, &Presented::Otp, TOTP, Some("h"))
+        .complete_login(&fresh, &Presented::Otp, TOTP, Some("h"))
         .await;
     let second = needs_token(
         pipeline
@@ -1252,10 +1826,16 @@ async fn no_event_ever_carries_a_secret() {
     let _ = pipeline
         .change_password("alice", "not-it", OTHER_PASSWORD, Some("h"))
         .await;
-    pipeline
-        .change_password("alice", PASSWORD, OTHER_PASSWORD, Some("h"))
-        .await
-        .unwrap();
+    let change = change_token(
+        pipeline
+            .change_password("alice", PASSWORD, OTHER_PASSWORD, Some("h"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let _ = pipeline
+        .complete_login(&change, &Presented::Otp, TOTP, Some("h"))
+        .await;
 
     let events = audit.events();
     for kind in [
@@ -1280,7 +1860,9 @@ async fn no_event_ever_carries_a_secret() {
         "not-it",
         OTHER_PASSWORD,
         token.as_str(),
+        fresh.as_str(),
         second.as_str(),
+        change.as_str(),
     ];
     for event in &events {
         let json = serde_json::to_string(event).unwrap();
@@ -1322,7 +1904,7 @@ async fn a_port_failure_refuses_the_sign_in() {
     struct Down;
     #[async_trait::async_trait]
     impl LockoutStore for Down {
-        async fn status(&self, _key: &LockKey) -> anyhow::Result<LockStatus> {
+        async fn status(&self, _key: &LockKey, _now: DateTime<Utc>) -> anyhow::Result<LockStatus> {
             anyhow::bail!("lockout table unavailable")
         }
         async fn record_failure(
@@ -1363,6 +1945,11 @@ async fn a_port_failure_refuses_the_sign_in() {
         locked_out.password_login("alice", PASSWORD, None).await,
         Err(LoginError::Port(_))
     ));
+    assert_eq!(
+        table.verify_calls(),
+        0,
+        "fail-closed before any credential work"
+    );
 
     let unverifiable = LoginPipeline::builder(Arc::new(NoVerifier)).build();
     assert!(matches!(

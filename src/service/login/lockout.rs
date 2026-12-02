@@ -176,38 +176,67 @@ pub enum LockStatus {
 ///
 /// # Contract an implementation must honour
 ///
-/// 1. **Fixed window, exactly as [`InMemoryLockoutStore`].** `record_failure`
-///    counts one failure for the key under `policy`, and answers
-///    [`LockedUntil`](LockStatus::LockedUntil) **only** when the key was
-///    already blocked when the call arrived (so a racing replica's failure that
-///    closed the window is seen by this one); a failure that merely reaches the
-///    limit answers [`Clear`](LockStatus::Clear) and the block is observed by
-///    the next call. This is what the limiter has always done, and the login
-///    pipeline's error shape depends on it: the attempt that trips the limit
-///    is a wrong password like any other, never a different answer.
-/// 2. **`status` is a pure read.** It never counts, never resets and never
-///    extends anything; it consults the store's own clock for whether a
-///    recorded block still holds.
-/// 3. **Atomic counting.** Two concurrent `record_failure`s for one key must
-///    both be counted; a read-then-write in two statements is not.
-/// 4. **`clear` forgets.** Only ever called once the identity is proven; see
+/// 1. **`reserve` is the attempt slot, taken before the attempt.** It is one
+///    atomic step: if the key already holds `max_attempts` counted attempts in
+///    its window, answer [`LockedUntil`](LockStatus::LockedUntil) and count
+///    nothing; otherwise count one attempt and answer
+///    [`Clear`](LockStatus::Clear). The attempt that *reaches* the limit still
+///    proceeds — its slot was free when it was taken — and the next one is
+///    refused. These are the numbers the in-process limiter has always had
+///    (five wrong passwords are checked, the sixth is not), and the login
+///    pipeline's error shape depends on them: the attempt that trips the limit
+///    is a wrong password like any other, never a different answer. A policy
+///    of `max_attempts == 0` refuses the first attempt.
+/// 2. **`record_failure` is the same arithmetic, after the fact.** It exists
+///    for the one place a failure cannot be pre-paid: a wrong factor proof on
+///    a pending login, where the pending token is already a single-flight
+///    credential (its claim is an atomic compare-and-swap, so concurrent
+///    guesses cannot amplify) and the count is a bookkeeping consequence.
+///    Never use it on a path that verifies a password.
+/// 3. **The caller's clock decides.** Every method takes `now`; the store
+///    reads no clock of its own, so a test can drive a window without sleeping
+///    and a replica compares against the same instant the pipeline used for
+///    the rest of the sign-in. Timestamps are wall-clock, because a value that
+///    is to be persisted in a table and compared across replicas can only be a
+///    timestamp: a clock that steps backwards lengthens a block, and one that
+///    jumps forward ends it early.
+/// 4. **`status` is a pure read.** It never counts, never resets and never
+///    extends anything.
+/// 5. **Atomic counting.** Two concurrent `reserve`s for one key must both be
+///    decided against the same count; a read-then-write in two statements is
+///    not — it is the concurrency hole the "reserve first" order exists to
+///    close.
+/// 6. **`clear` forgets.** Only ever called once the identity is proven; see
 ///    the pipeline's step order.
 ///
 /// # Errors
 ///
 /// Storage failures, as whatever the backend produced. Callers treat every
-/// `Err` as fail-closed (the login is refused), so an implementation must not
+/// `Err` as fail-closed (the sign-in is refused), so an implementation must not
 /// report "unreachable" as [`Clear`](LockStatus::Clear).
 #[async_trait]
 pub trait LockoutStore: Send + Sync {
-    /// Whether `key` is blocked right now, by the store's clock.
-    ///
-    /// Only the login pipeline peeks; the limiter learns of a block from
-    /// `record_failure` itself.
+    /// Whether `key` is blocked at `now`. A pure read.
     #[cfg_attr(not(feature = "login-pipeline"), allow(dead_code))]
-    async fn status(&self, key: &LockKey) -> Result<LockStatus>;
+    async fn status(&self, key: &LockKey, now: DateTime<Utc>) -> Result<LockStatus>;
 
-    /// Count one failure for `key` at `now` under `policy`.
+    /// Take the attempt slot for `key` at `now`: refused if the key is
+    /// already blocked, counted otherwise. One atomic step.
+    ///
+    /// Provided over [`record_failure`](Self::record_failure), which has the
+    /// same window arithmetic; a host implements the one it can make atomic
+    /// and gets the other.
+    async fn reserve(
+        &self,
+        key: &LockKey,
+        policy: &LockoutPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<LockStatus> {
+        self.record_failure(key, policy, now).await
+    }
+
+    /// Count one failure for `key` at `now` under `policy`, after it happened.
+    /// Only for the pending-factor path; see the contract.
     async fn record_failure(
         &self,
         key: &LockKey,
@@ -229,13 +258,13 @@ struct LockEntry {
 /// Process-local [`LockoutStore`]; the reference implementation, and what
 /// [`LoginRateLimiter`](super::LoginRateLimiter) wraps.
 ///
-/// **Clock.** `record_failure` uses the `now` the caller passes (the trait's
-/// contract, so a caller's clock decides and the rule is testable without
-/// sleeping); `status` has no clock parameter and reads the wall clock. Both
-/// are wall-clock instants rather than a monotonic source, because a value that
-/// is to be persisted in a table and compared across replicas can only be a
-/// timestamp; a clock that jumps backwards lengthens a block and never
-/// shortens one.
+/// **Clock.** The store reads no clock: every method decides by the `now` the
+/// caller passes. The limiter passes the wall clock, so its counting, window
+/// and error text are the ones it has always had — but its time source is no
+/// longer the monotonic `Instant` of the original in-process map and is now a
+/// timestamp, which is what a value shared across replicas has to be. A clock
+/// that steps backwards lengthens a block and never shortens one; a clock
+/// that jumps forward ends a block early.
 ///
 /// **Replica scope.** Share one instance through an `Arc` to let limiters in
 /// one process count together; a deployment with more than one replica needs a
@@ -284,9 +313,8 @@ impl InMemoryLockoutStore {
 
 #[async_trait]
 impl LockoutStore for InMemoryLockoutStore {
-    /// A block is reported only while its recorded end is still ahead.
-    async fn status(&self, key: &LockKey) -> Result<LockStatus> {
-        let now = Utc::now();
+    /// A block is reported only while its recorded end is still ahead of `now`.
+    async fn status(&self, key: &LockKey, now: DateTime<Utc>) -> Result<LockStatus> {
         let entries = self.entries.read().await;
         Ok(entries
             .get(key.as_str())
@@ -295,7 +323,8 @@ impl LockoutStore for InMemoryLockoutStore {
             .map_or(LockStatus::Clear, LockStatus::LockedUntil))
     }
 
-    /// The fixed window, under one write lock so concurrent failures all count.
+    /// The fixed window, under one write lock so concurrent attempts are
+    /// decided against one count.
     async fn record_failure(
         &self,
         key: &LockKey,
@@ -323,7 +352,7 @@ impl LockoutStore for InMemoryLockoutStore {
         let window = policy.window();
 
         // The window is fixed, not sliding: it opens on the first counted
-        // failure and is reset once the whole span has elapsed, or once the
+        // attempt and is reset once the whole span has elapsed, or once the
         // window has passed with fewer than the limit.
         let should_reset =
             elapsed > total_window || (elapsed > window && entry.attempts < policy.max_attempts);
@@ -335,7 +364,8 @@ impl LockoutStore for InMemoryLockoutStore {
 
         if entry.attempts >= policy.max_attempts {
             let until = entry.window_start + total_window;
-            // Already blocked when this call arrived: report it, count nothing.
+            // Already at the limit when this call arrived: refuse it, count
+            // nothing. (With `max_attempts == 0` this is every call.)
             if now < until {
                 return Ok(LockStatus::LockedUntil(until));
             }
@@ -365,55 +395,69 @@ mod tests {
 
     use super::*;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc::now() + Duration::seconds(secs)
+    /// One instant per test, moved by explicit offsets: the store reads no
+    /// clock, so nothing here sleeps.
+    fn t(secs: i64) -> DateTime<Utc> {
+        // A fixed base: assertions compare instants across several `t(..)`
+        // calls, so deriving each from `Utc::now()` makes the two sides
+        // differ by the microseconds the calls take.
+        DateTime::from_timestamp(1_700_000_000, 0).expect("valid base instant")
+            + Duration::seconds(secs)
     }
 
     /// The shape the limiter and the pipeline both rely on: the attempt that
-    /// reaches the limit is still `Clear`; the block shows on the next call.
+    /// reaches the limit still gets its slot; the block shows on the next one,
+    /// and that one is refused without being counted.
     #[tokio::test]
-    async fn the_limit_is_observed_after_the_last_counted_failure_not_on_it() {
+    async fn the_limit_is_observed_after_the_last_counted_attempt_not_on_it() {
         let store = InMemoryLockoutStore::new();
         let key = LockKey::account("alice");
         let policy = LockoutPolicy::new(2, 300, 900);
-        let now = Utc::now();
         assert_eq!(
-            store.record_failure(&key, &policy, now).await.unwrap(),
+            store.reserve(&key, &policy, t(0)).await.unwrap(),
             LockStatus::Clear
         );
         assert_eq!(
-            store.record_failure(&key, &policy, now).await.unwrap(),
+            store.reserve(&key, &policy, t(1)).await.unwrap(),
             LockStatus::Clear,
-            "the failure that reaches the limit is counted, not reported"
+            "the attempt that reaches the limit gets its slot"
         );
         assert_eq!(
-            store.status(&key).await.unwrap(),
-            LockStatus::LockedUntil(now + policy.total_window())
+            store.status(&key, t(1)).await.unwrap(),
+            LockStatus::LockedUntil(t(0) + policy.total_window())
         );
-        // A further failure on a blocked key changes nothing and is refused.
+        // A further attempt on a blocked key is refused and changes nothing.
         assert_eq!(
-            store.record_failure(&key, &policy, at(1)).await.unwrap(),
-            LockStatus::LockedUntil(now + policy.total_window())
+            store.reserve(&key, &policy, t(2)).await.unwrap(),
+            LockStatus::LockedUntil(t(0) + policy.total_window())
+        );
+        assert_eq!(
+            store.record_failure(&key, &policy, t(2)).await.unwrap(),
+            LockStatus::LockedUntil(t(0) + policy.total_window()),
+            "the after-the-fact count is the same arithmetic"
         );
     }
 
-    /// `status` reads the clock: a block whose span has elapsed is `Clear`
-    /// without any call having reset it.
+    /// A block ends on its own at the instant it was recorded to end, with no
+    /// call having reset it, and the next attempt opens a fresh window.
     #[tokio::test]
     async fn a_block_ends_on_its_own() {
         let store = InMemoryLockoutStore::new();
         let key = LockKey::account("alice");
-        let policy = LockoutPolicy::new(1, 1, 0);
-        let opened = Utc::now() - Duration::seconds(5);
-        store.record_failure(&key, &policy, opened).await.unwrap();
-        assert_eq!(store.status(&key).await.unwrap(), LockStatus::Clear);
-        // And the next failure starts a fresh window.
+        let policy = LockoutPolicy::new(1, 60, 60);
+        store.reserve(&key, &policy, t(0)).await.unwrap();
         assert_eq!(
-            store
-                .record_failure(&key, &policy, Utc::now())
-                .await
-                .unwrap(),
+            store.status(&key, t(119)).await.unwrap(),
+            LockStatus::LockedUntil(t(120))
+        );
+        assert_eq!(store.status(&key, t(120)).await.unwrap(), LockStatus::Clear);
+        assert_eq!(
+            store.reserve(&key, &policy, t(120)).await.unwrap(),
             LockStatus::Clear
+        );
+        assert_eq!(
+            store.status(&key, t(121)).await.unwrap(),
+            LockStatus::LockedUntil(t(240))
         );
     }
 
@@ -422,38 +466,61 @@ mod tests {
         let store = InMemoryLockoutStore::new();
         let key = LockKey::account("alice");
         let policy = LockoutPolicy::new(3, 60, 60);
-        let opened = Utc::now() - Duration::seconds(61);
-        store.record_failure(&key, &policy, opened).await.unwrap();
-        store.record_failure(&key, &policy, opened).await.unwrap();
-        // Past the window with two of three failures: the window is reset, so
-        // this is failure one of a new window, not three of three.
+        store.reserve(&key, &policy, t(0)).await.unwrap();
+        store.reserve(&key, &policy, t(1)).await.unwrap();
+        // Past the window with two of three attempts: the window is reset, so
+        // this is attempt one of a new window, not three of three.
         assert_eq!(
-            store
-                .record_failure(&key, &policy, Utc::now())
-                .await
-                .unwrap(),
+            store.reserve(&key, &policy, t(61)).await.unwrap(),
             LockStatus::Clear
         );
-        assert_eq!(store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert_eq!(store.status(&key, t(61)).await.unwrap(), LockStatus::Clear);
         assert_eq!(
-            store
-                .record_failure(&key, &policy, Utc::now())
-                .await
-                .unwrap(),
+            store.reserve(&key, &policy, t(62)).await.unwrap(),
+            LockStatus::Clear
+        );
+        assert_eq!(
+            store.reserve(&key, &policy, t(63)).await.unwrap(),
             LockStatus::Clear,
-            "two more are needed in the new window"
+            "two more were needed in the new window"
         );
         assert_eq!(
-            store
-                .record_failure(&key, &policy, Utc::now())
-                .await
-                .unwrap(),
-            LockStatus::Clear
+            store.status(&key, t(63)).await.unwrap(),
+            LockStatus::LockedUntil(t(61) + policy.total_window())
         );
-        assert!(matches!(
-            store.status(&key).await.unwrap(),
-            LockStatus::LockedUntil(_)
-        ));
+    }
+
+    /// `max_attempts == 0` refuses the very first attempt: the limiter's
+    /// historical reading of the degenerate policy, not "unlimited".
+    #[tokio::test]
+    async fn a_zero_attempt_policy_refuses_the_first_attempt() {
+        let store = InMemoryLockoutStore::new();
+        let key = LockKey::account("alice");
+        let policy = LockoutPolicy::new(0, 300, 900);
+        assert_eq!(
+            store.reserve(&key, &policy, t(0)).await.unwrap(),
+            LockStatus::LockedUntil(t(0) + policy.total_window())
+        );
+        assert_eq!(
+            store.record_failure(&key, &policy, t(1)).await.unwrap(),
+            LockStatus::LockedUntil(t(0) + policy.total_window())
+        );
+    }
+
+    /// A clock that steps backwards never shortens a block; one that jumps
+    /// forward ends it early. The store decides by the instant it is given.
+    #[tokio::test]
+    async fn a_backwards_clock_lengthens_a_block_and_a_forward_one_ends_it() {
+        let store = InMemoryLockoutStore::new();
+        let key = LockKey::account("alice");
+        let policy = LockoutPolicy::new(1, 60, 60);
+        store.reserve(&key, &policy, t(0)).await.unwrap();
+        let until = t(120);
+        assert_eq!(
+            store.status(&key, t(-30)).await.unwrap(),
+            LockStatus::LockedUntil(until)
+        );
+        assert_eq!(store.status(&key, until).await.unwrap(), LockStatus::Clear);
     }
 
     #[test]
@@ -490,21 +557,44 @@ mod tests {
     async fn clear_forgets_the_bucket_and_a_missing_key_is_clear() {
         let store = InMemoryLockoutStore::new();
         let key = LockKey::account("alice");
-        assert_eq!(store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert_eq!(store.status(&key, t(0)).await.unwrap(), LockStatus::Clear);
         let policy = LockoutPolicy::new(1, 300, 900);
-        store
-            .record_failure(&key, &policy, Utc::now())
-            .await
-            .unwrap();
+        store.reserve(&key, &policy, t(0)).await.unwrap();
         store.clear(&key).await.unwrap();
-        assert_eq!(store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert_eq!(store.status(&key, t(1)).await.unwrap(), LockStatus::Clear);
         assert!(store.is_empty().await);
         // Normalized: a clear under one spelling clears every spelling.
-        store
-            .record_failure(&key, &policy, Utc::now())
-            .await
-            .unwrap();
+        store.reserve(&key, &policy, t(2)).await.unwrap();
         store.clear(&LockKey::account("ALICE")).await.unwrap();
-        assert_eq!(store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert_eq!(store.status(&key, t(3)).await.unwrap(), LockStatus::Clear);
+    }
+
+    /// The atomicity the reserve-first order buys: of many concurrent
+    /// attempts against a budget of five, exactly five get a slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reserves_hand_out_exactly_the_budget() {
+        let store = std::sync::Arc::new(InMemoryLockoutStore::new());
+        let policy = LockoutPolicy::new(5, 300, 900);
+        let now = t(0);
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let store = std::sync::Arc::clone(&store);
+            handles.push(tokio::spawn(async move {
+                matches!(
+                    store
+                        .reserve(&LockKey::account("alice"), &policy, now)
+                        .await
+                        .unwrap(),
+                    LockStatus::Clear
+                )
+            }));
+        }
+        let mut slots = 0;
+        for handle in handles {
+            if handle.await.unwrap() {
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, 5, "exactly the budget gets a slot");
     }
 }
