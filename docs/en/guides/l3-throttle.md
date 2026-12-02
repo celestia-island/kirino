@@ -136,9 +136,10 @@ The **reset** is *not* the lockout's, on purpose. A lockout resets in two steps:
 a key that reached its limit stays blocked for `window_secs + lockout_secs`, so
 a burst is followed by a quiet observation period. A rate limit has no second
 phase — speed is continuous, so the budget is whole again the moment the window
-is. Copying the lockout tail would refuse the sixth action at 6 s and still
-refuse it at 64 s, which is not what "30 per minute" says. So: boundary shared,
-reset different.
+is. Copying the lockout tail would keep the action that went over refused for
+the whole of `window_secs + lockout_secs`, which is not what "30 per minute"
+says. So: boundary shared, reset different (and identical again when
+`lockout_secs` is 0, where the lockout's own reset degenerates to this one).
 
 `take` is one atomic step under a single write lock. Reading the count and
 writing it back in two statements is the concurrency hole the trait contract

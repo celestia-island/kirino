@@ -289,7 +289,8 @@ impl RateDecision {
 ///    [`LockoutStore::reserve`](crate::service::login::pipeline::LockoutStore::reserve)
 ///    uses (the attempt that reaches `max_attempts` is checked, the next one is
 ///    not), so both counters refuse "one past the budget" rather than "on it".
-///    Only the boundary is shared; see point 3 for how the window *resets*
+///    The boundary, the atomic single-step `take` and the caller-supplied
+///    clock are all shared; see point 3 for how the window *resets*
 ///    differently, and why.
 ///    `max_per_window == 0` refuses every action (not just the first): the
 ///    count starts at 0 and `0 >= 0` refuses before any increment.
@@ -303,18 +304,25 @@ impl RateDecision {
 ///    a sliding log would need. The price is the classic fixed window
 ///    sawtooth -- up to `2 x max_per_window` actions can land in a short span
 ///    across a boundary -- which this module accepts and documents rather than
-///    hiding. Sliding the window is a backend's prerogative; the contract only
-///    requires the boundary in point 2 and the atomicity in point 1.
+///    hiding. Sliding the window is a backend's prerogative, but the contract
+///    still requires the boundary in point 2 -- a sliding backend must show
+///    that the action which reaches `max_per_window` is still permitted -- and
+///    the atomicity in point 1. The `2 x max_per_window` bound above is a
+///    property of the fixed window alone; it does not carry over to a sliding
+///    backend.
 ///
 ///    **Reset differs from `LockoutStore` on purpose, and only here.** The
 ///    lockout resets in two steps: a key that hit `max_attempts` stays blocked
 ///    for `window_secs + lockout_secs`, so a burst is followed by a quiet
 ///    observation period even after the counting window has passed. A rate
 ///    limit has no such second phase -- speed is a *continuous* property, so
-///    the budget is full again the moment the window is; carrying a lockout
-///    tail would refuse the sixth action at t=6 s and still refuse it at
-///    t=64 s, which is not what "30 per minute" says. The two therefore agree
-///    on the boundary (point 2) and disagree on reset, by design.
+///    the budget is full again the moment the window is. Carrying a lockout
+///    tail would keep refusing the action that first went over for the whole
+///    of `window_secs + lockout_secs`, which is not what "30 per minute"
+///    says. The two therefore agree on the boundary (point 2) and differ on
+///    reset -- by design, and only while `lockout_secs` is non-zero: with
+///    `lockout_secs = 0` the lockout's own reset collapses to the same
+///    `elapsed > window` test this module uses, so the two coincide.
 /// 4. **The caller's clock decides.** Every method takes `now`; the store reads
 ///    no clock of its own, so a test drives a window without sleeping and a
 ///    replica compares against the same instant the host used for the rest of
