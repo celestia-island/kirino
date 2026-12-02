@@ -44,6 +44,7 @@ const ALL_IDS: &[AlgId] = &[
 #[test]
 fn rule_1_every_implementation_reports_alg_and_its_own_sizes() {
     // A digest does not assume 32 bytes: SHA-1 is 20.
+    // MUT:sm3-digest-assumes-32 (a 32-byte assumption reds here).
     let sha256 = StaticRegistry.digest(HASH_SHA2_256).unwrap();
     let sha1 = StaticRegistry.digest(HASH_SHA1).unwrap();
     assert_eq!(sha256.alg(), HASH_SHA2_256);
@@ -172,6 +173,7 @@ fn rule_2_same_family_is_not_interchangeable() {
 
 // =========================================================================
 // Rule 3: unsupported is an Err or None, never a substitute.
+// MUT:registry-falls-back-to-a-default (a fallback reds these tests).
 // =========================================================================
 
 #[test]
@@ -228,6 +230,7 @@ fn rule_3_sm2_kex_refuses_with_a_reason() {
     ));
     // ...and the registry does not offer an implementation under that id at
     // all, so a caller cannot reach it by identifier either.
+    // MUT:registry-offers-kex-sm2 (offering it reds the assertion below).
     assert!(StaticRegistry.kex(KEX_SM2).is_none());
 }
 
