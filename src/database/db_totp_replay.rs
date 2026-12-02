@@ -140,7 +140,10 @@ impl DbTotpReplayGuard {
         let (table, id, step) = self.qualified_names();
         let mut txn = self.conn.begin().await?;
         txn.execute(&raw::sql(
-            "SELECT pg_advisory_xact_lock($1)",
+            // `::text` is not cosmetic: without it PostgreSQL returns a
+            // `VOID` column, which the driver cannot decode, so the warm-up
+            // failed before the DDL ever ran. Same cast as `db_consumable`.
+            "SELECT pg_advisory_xact_lock($1)::text AS locked",
             vec![Value::I64(SCHEMA_WARMUP_LOCK_KEY)],
         ))
         .await?;
