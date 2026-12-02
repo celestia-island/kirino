@@ -153,11 +153,12 @@ impl ConfigStoreBuilder {
         )?);
 
         // A deployment that names its file through an env variable and then
-        // leaves that variable unset gets every key on its default with no
-        // file — and until now, no word either. That is the shape a rollout
-        // drifts into when it forgets to carry the file (scepter-demo ran
-        // eight hours on 2026-12-01 with its chat log and catalog source
-        // silently off). A caller that never named a file at all (tests,
+        // leaves that variable unset resolves every key from its env, else
+        // its default, else nothing (Absent) — with no file, and until now,
+        // no word either. That is the shape a rollout drifts into when it
+        // forgets to carry the file (scepter-demo ran eight hours on
+        // 2026-12-01 with its chat log and catalog source silently off). A
+        // caller that never named a file at all (tests,
         // `.file(&path)` only) is not this case and stays at info.
         //
         // Every current consumer calls `load()` before it installs its own
@@ -239,8 +240,11 @@ fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String>
         return None;
     }
     Some(format!(
-        "no configuration file: {env_name} is not set, so every key is on its \
-         built-in default (set {env_name}=/path/to/the-file.toml to supply values)"
+        "no configuration file: {env_name} is not set, so every key resolves from \
+         its own declared environment variable (if the key has one), else its \
+         built-in default, else nothing — a key with neither is simply absent and \
+         reads whatever the caller falls back to \
+         (set {env_name}=/path/to/the-file.toml to supply values)"
     ))
 }
 
@@ -750,9 +754,30 @@ mod startup_notice_tests {
             notice.contains("SCEPTER_CONFIG is not set"),
             "must name the variable and say it is unset: {notice}"
         );
+        // The ORDER is the contract — it is `Snapshot::resolve`'s order — and
+        // pinning the ordered phrase is what refuses the old claim: "every key
+        // is on its built-in default" has no env clause, so it cannot match.
+        // (Review: a bare `contains("built-in default")` was satisfied by the
+        // old wording too, leaving only a blacklist to catch it.)
         assert!(
-            notice.contains("built-in default"),
-            "must state the consequence: {notice}"
+            notice.contains(
+                "its own declared environment variable (if the key has one), else its \
+                 built-in default, else nothing"
+            ),
+            "must state the resolution order: environment variable, default, absent: {notice}"
+        );
+        // For a key with no default "every key is on its built-in default" was
+        // false — its real source is Absent (the caller's unwrap_or), the exact
+        // 2026-12-01 shape where scepter-demo ran eight hours on caller
+        // fallbacks while the notice called them defaults. `absent` is the
+        // public spelling `Source::Absent::as_str()` and `provenance()` both emit.
+        assert!(
+            notice.contains("simply absent and reads whatever the caller falls back to"),
+            "must say an absent key reads the caller's fallback: {notice}"
+        );
+        assert!(
+            !notice.contains("every key is on its built-in default"),
+            "must not claim every key is on its default: {notice}"
         );
         assert!(
             notice.contains("SCEPTER_CONFIG="),
