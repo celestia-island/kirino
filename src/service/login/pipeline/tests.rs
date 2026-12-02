@@ -249,9 +249,11 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         .await
         .unwrap();
 
-    // Observe the bucket at the instant the credential is verified: the slot
-    // for THIS attempt must already be taken. An implementation that verifies
-    // first and counts afterwards shows one fewer failure here.
+    // Observe the account bucket at the instant the credential is verified:
+    // the slot for THIS attempt must already be taken. An implementation that
+    // verifies first and counts afterwards shows one fewer failure here. The
+    // sample is the account key because this test passes no hop; a hop-scoped
+    // run would need the scoped key instead.
     let observed: Arc<std::sync::Mutex<Vec<Option<u32>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     {
@@ -333,8 +335,10 @@ async fn a_change_password_flood_counts_before_it_verifies() {
 /// fails, the previous hash is put back, so the old password still works and
 /// the new one never does.
 ///
-/// Negative control (applied and seen red): drop the compensating write -
-/// the new password is accepted while the state still says otherwise.
+/// Negative control (applied and seen red): drop the compensating write - the
+/// old password stops working, reding on `the previous hash must be restored`.
+/// (The leg further down that shows the rejected new password does not work
+/// is the secondary half: the first one fires whether or not that is reached.)
 #[tokio::test]
 async fn a_failed_state_write_restores_the_previous_password() {
     let states = Arc::new(FailingPut::new());
@@ -1308,16 +1312,126 @@ async fn factor_guesses_count_toward_the_lockout() {
     ));
 }
 
-/// A hop bucket is charged by the real sign-in path, not only by a test
-/// that reserves it by hand: a flood from one hop fills THAT bucket, and the
-/// next attempt from the same hop is refused even though the account bucket
-/// still has room.
+/// A hop lock is the hop's own: give the hop bucket a tighter budget than
+/// the account and the two become distinguishable. Five attempts from one hop
+/// fill only the hop's budget, so that hop is refused while a different hop
+/// is still granted - which is exactly what "reserve only the account bucket"
+/// would get wrong in the other direction, and what a shared bucket cannot
+/// show.
 ///
-/// This is the pin for `reserve_attempt` charging every bucket. Negative
-/// control (applied and seen red): reserve only the account bucket - the
-/// sixth attempt from the flooded hop is granted instead of locked.
+/// Implemented with a decorator rather than a second policy field: the store
+/// below charges a tighter budget under hop keys, which is a property only of
+/// the test.
+///
+/// Negative control (applied and seen red): charge the hop key with the
+/// account policy - the "another hop is granted" leg still holds, but the
+/// "this hop is refused" leg reds (`left: "granted" / right: "locked"`).
 #[tokio::test]
-async fn a_flooded_hop_is_refused_on_its_own_before_the_account_fills() {
+async fn a_hop_lock_is_its_own() {
+    let account_policy = LockoutPolicy::new(50, 300, 900);
+    let hop_policy = LockoutPolicy::new(5, 300, 900);
+    let inner = Arc::new(InMemoryLockoutStore::new());
+    let store = Arc::new(TighterHopStore {
+        inner: Arc::clone(&inner),
+        hop_policy,
+        account_policy,
+    });
+    let (scoped, table, _) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, account_policy)
+            .lockout_scope(LockoutScope::AccountAndHop)
+    });
+    table.add("alice", PASSWORD);
+
+    for _ in 0..5 {
+        assert!(scoped
+            .password_login("alice", "wrong", Some("192.0.2.60"))
+            .await
+            .is_err());
+    }
+    let from_locked_hop = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.60"))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&from_locked_hop),
+        "locked",
+        "the tighter hop budget is spent"
+    );
+    let from_other_hop = scoped
+        .password_login("alice", PASSWORD, Some("192.0.2.61"))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&from_other_hop),
+        "granted",
+        "the account still has room, so another hop is served"
+    );
+}
+
+/// Charges hop-scoped keys with the tighter policy and account keys with the
+/// wide one, so a test can tell the two buckets apart.
+struct TighterHopStore {
+    inner: Arc<InMemoryLockoutStore>,
+    hop_policy: LockoutPolicy,
+    account_policy: LockoutPolicy,
+}
+
+#[async_trait::async_trait]
+impl LockoutStore for TighterHopStore {
+    async fn status(&self, key: &LockKey, now: DateTime<Utc>) -> anyhow::Result<LockStatus> {
+        self.inner.status(key, now).await
+    }
+
+    async fn reserve(
+        &self,
+        key: &LockKey,
+        _policy: &LockoutPolicy,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<LockStatus> {
+        let policy = if key.as_str().contains('|') {
+            &self.hop_policy
+        } else {
+            &self.account_policy
+        };
+        self.inner.reserve(key, policy, now).await
+    }
+
+    async fn record_failure(
+        &self,
+        key: &LockKey,
+        _policy: &LockoutPolicy,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<LockStatus> {
+        let policy = if key.as_str().contains('|') {
+            &self.hop_policy
+        } else {
+            &self.account_policy
+        };
+        self.inner.record_failure(key, policy, now).await
+    }
+
+    async fn clear(&self, key: &LockKey) -> anyhow::Result<()> {
+        self.inner.clear(key).await
+    }
+}
+
+/// A hop bucket is charged by the real sign-in path, not only by a test that
+/// reserves it by hand: a flood from one hop fills that hop's bucket, and the
+/// bucket is observably blocked.
+///
+/// Note the shape: both buckets share one [`LockoutPolicy`], so the same
+/// flood also fills the account bucket. That is why this test observes the
+/// hop bucket directly instead of inferring it from a login outcome - under
+/// "reserve only the account bucket" the outcome legs stay green and only the
+/// probe below is left to catch it.
+///
+/// Contrast [`a_hop_lock_is_its_own`], which gives the hop bucket a tighter
+/// policy so the two buckets cannot be confused.
+///
+/// Negative control (applied and seen red): reserve only the account bucket -
+/// this test reds on `the flooded hop's own bucket must hold the block`.
+#[tokio::test]
+async fn a_flooded_hop_fills_its_own_bucket() {
     let policy = LockoutPolicy::new(5, 300, 900);
     let store = Arc::new(InMemoryLockoutStore::new());
     let (scoped, table, _) = rig(|b| {
