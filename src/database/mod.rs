@@ -3,10 +3,16 @@ pub mod memory;
 #[cfg(feature = "rbac-db-session")]
 pub mod db_session;
 
-/// Fixtures for the PostgreSQL integration tests (`#[cfg(test)]` only): one
-/// connection policy, one `rbac_sessions` DDL, one serialising lock, shared by
-/// every suite that talks to the database.
+/// Shared fixtures for the PostgreSQL integration tests (`#[cfg(test)]` only):
+/// one connection policy, one `rbac_sessions` DDL, one serialising lock, shared
+/// by every suite that talks to the database.
 #[cfg(all(test, feature = "rbac-db-session"))]
+pub(crate) mod pg_test_support;
+
+/// The same fixtures, compiled for the two features on their own: a suite
+/// that only needs the connection policy and the database guard (`db_lockout`)
+/// must not pull in the session DDL to get them.
+#[cfg(all(test, not(feature = "rbac-db-session"), feature = "login-lockout-db"))]
 pub(crate) mod pg_test_support;
 
 /// Audit kirino-R1-SESS-4: DB-backed revocation backend (feature
@@ -24,10 +30,22 @@ pub mod db_totp_replay;
 #[cfg(feature = "store-db")]
 pub mod db_consumable;
 
+/// PostgreSQL backends for the login pipeline's two stateful ports (feature
+/// `login-lockout-db`): the lockout counter, counted inside one transaction
+/// that locks the key before reading its row, and the password state as one
+/// row per account.
+#[cfg(feature = "login-lockout-db")]
+pub mod db_lockout;
+
 /// Shared glue for the raw-SQL stores (features `rbac-db-session` /
-/// `store-db`): builds lacrymira `Command::Sql` values and reads typed cells
-/// back out of `Reply::Rows` without any ORM entity machinery.
-#[cfg(any(feature = "rbac-db-session", feature = "store-db"))]
+/// `store-db` / `login-lockout-db`): builds lacrymira `Command::Sql` values
+/// and reads typed cells back out of `Reply::Rows` without any ORM entity
+/// machinery.
+#[cfg(any(
+    feature = "rbac-db-session",
+    feature = "store-db",
+    feature = "login-lockout-db"
+))]
 pub(crate) mod raw {
     use anyhow::Result;
     use lacrymira::{Command, Dialect, Reply, Value};
@@ -80,7 +98,9 @@ pub(crate) mod raw {
         }
     }
 
-    // Used by the rbac stores only; `store-db` alone must not need them.
+    // Used by the rbac stores only; `store-db` alone must not need them, and
+    // neither does `login-lockout-db` (`db_lockout` reads its own NULL arm
+    // straight off `Value::Null`).
     #[cfg(feature = "rbac-db-session")]
     /// [`as_text`] with SQL NULL mapped to `None`.
     pub(crate) fn as_opt_text(v: &Value) -> Result<Option<String>> {

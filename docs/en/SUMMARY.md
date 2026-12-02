@@ -10,6 +10,7 @@
 - [Installation](./guides/installation.md)
 - [RBAC Core Concepts](./guides/concepts.md)
 - [Glossary](./guides/glossary.md)
+- [Durable Login State](./guides/durable-login-state.md)
 
 ---
 

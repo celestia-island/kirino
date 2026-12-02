@@ -20,17 +20,20 @@ use std::env;
 
 use lacrymira_pg::PgExecutor;
 
+#[cfg(feature = "rbac-db-session")]
 use crate::database::raw;
 
 /// A one-shot latch a test arms to make the store fail at a chosen point.
 ///
 /// Only compiled for tests: the production path never consults it, so the
 /// rollback it lets a test observe is the rollback the real method performs.
+#[cfg(feature = "rbac-db-session")]
 #[derive(Default)]
 pub(crate) struct AnchorFault {
     armed: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(feature = "rbac-db-session")]
 impl AnchorFault {
     /// Arms the fault for the next attempt.
     pub(crate) fn trigger(&self) {
@@ -44,6 +47,7 @@ impl AnchorFault {
     }
 }
 
+#[cfg(feature = "rbac-db-session")]
 impl Clone for AnchorFault {
     fn clone(&self) -> Self {
         Self {
@@ -52,6 +56,7 @@ impl Clone for AnchorFault {
     }
 }
 
+#[cfg(feature = "rbac-db-session")]
 impl std::fmt::Debug for AnchorFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnchorFault")
@@ -238,6 +243,7 @@ pub(crate) async fn connect() -> PgExecutor {
 /// depend on a host's migrations - but it is the same contract the store's
 /// `ensure_schema` creates, and both are checked against each other by the
 /// tests that run the warm-up.
+#[cfg(feature = "rbac-db-session")]
 pub(crate) async fn setup_schema(conn: &PgExecutor) {
     conn.execute(&raw::sql(
         "CREATE TABLE IF NOT EXISTS rbac_sessions ( \
@@ -282,6 +288,7 @@ pub(crate) async fn setup_schema(conn: &PgExecutor) {
 /// Comparing at that granularity is the strictest assertion the column can
 /// support; tests that care about the *value* (a past instant, a bump) use
 /// differences far larger than a microsecond.
+#[cfg(feature = "rbac-db-session")]
 pub(crate) fn to_stored_precision(
     value: chrono::DateTime<chrono::Utc>,
 ) -> chrono::DateTime<chrono::Utc> {
