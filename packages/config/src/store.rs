@@ -5,16 +5,20 @@
 //! a half-applied mixture: either the whole new file parsed and decrypted, or
 //! the previous snapshot keeps serving.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
 
-use crate::envelope;
-use crate::error::{ConfigError, ReloadOutcome, Source};
-use crate::identity::{IdentitySource, SecretIdentity};
-use crate::schema::{Kind, Schema};
-use crate::secret::SecretValue;
-use crate::watch::{WatchOptions, Watcher};
+use crate::{
+    envelope,
+    error::{ConfigError, ReloadOutcome, Source},
+    identity::{IdentitySource, SecretIdentity},
+    schema::{Kind, Schema},
+    secret::SecretValue,
+    watch::{WatchOptions, Watcher},
+};
 
 /// One resolved value.
 #[derive(Clone)]

@@ -29,14 +29,14 @@ version = "0.11.0"
 crate-type = ["rlib"]
 
 [features]
-default = ["rbac-inmemory", "auth-password", "auth-jwt"]
+default = ["rbac-inmemory", "auth-password", "auth-jwt", "auth-mfa", "login-pipeline"]
 rbac-core = []
 rbac-inmemory = ["rbac-core"]
 rbac-hierarchy = ["rbac-core"]
 rbac-constraints = ["rbac-core"]
 rbac-db-session = ["rbac-core", "dep:lacrymira", "dep:lacrymira-pg"]
 rbac-dynamic = ["rbac-core"]
-rbac-full = ["rbac-inmemory", "rbac-hierarchy", "rbac-constraints", "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth"]
+rbac-full = ["rbac-inmemory", "rbac-hierarchy", "rbac-constraints", "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth", "auth-mfa", "login-pipeline"]
 auth-password = ["dep:argon2"]
 auth-jwt = ["dep:jsonwebtoken"]
 auth-webauthn = ["dep:coset", "dep:p256"]
@@ -61,6 +61,12 @@ config = ["dep:kirino-config"]
 # default; a host wires it to its own router and ConsumableStore.
 auth-oidc-provider = ["auth-oauth"]
 auth-mfa = ["auth-password"]
+# The login-time policies as an execution entry point: `service::login::pipeline`
+# runs one password sign-in through lockout, password state (expiry / first-login
+# rotation) and the MFA gate over host-supplied ports. A default feature so a
+# downstream that upgrades inherits the capability; needs the password hasher
+# and the MFA policy machinery.
+login-pipeline = ["auth-password", "auth-mfa"]
 auth-dpop = ["auth-jwt", "dep:base64"]
 auth-mtls = ["dep:base64"]
 

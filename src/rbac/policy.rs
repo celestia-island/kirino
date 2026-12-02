@@ -65,7 +65,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use async_trait::async_trait;
 
@@ -373,18 +372,26 @@ impl PasswordState {
 /// whatever it already uses for auth state — typically two columns (`password_is_initial`,
 /// `password_changed_at`) on its user table, next to the password hash.
 ///
+/// The account is addressed by the string the service signs the account in under — the same
+/// identifier [`LoginPipeline`](crate::service::login::pipeline::LoginPipeline) hands its
+/// credential and factor ports — so one spelling of the account keys every port of a login
+/// (a service whose rows are keyed by a UUID passes its textual form). Nothing here interprets
+/// the string: it is an opaque key, and the service is responsible for using one canonical
+/// spelling per account.
+///
 /// `get` returning `Ok(None)` means the account has no recorded password state: a row that
 /// predates this feature, or an account created outside kirino. The kernel does not guess —
 /// a deployment that wants no mass lockout adopts such accounts with the password age it can
 /// already justify, e.g. `PasswordState::rotated(user.created_at)`, and a deployment that
-/// wants a one-off forced rotation adopts them as `PasswordState::initial(now)`.
+/// wants a one-off forced rotation adopts them as `PasswordState::initial(now)`. The login
+/// pipeline's `legacy_password_state` setting is where that rule is expressed for a sign-in.
 #[async_trait]
 pub trait PasswordStateStore: Send + Sync {
     /// Returns the recorded state, or `None` when the account has none yet.
-    async fn get(&self, account: &Uuid) -> Result<Option<PasswordState>>;
+    async fn get(&self, account: &str) -> Result<Option<PasswordState>>;
 
     /// Records (or replaces) the state of one account.
-    async fn put(&self, account: &Uuid, state: PasswordState) -> Result<()>;
+    async fn put(&self, account: &str, state: PasswordState) -> Result<()>;
 }
 
 /// In-memory [`PasswordStateStore`], the reference implementation for tests and single-node
@@ -398,7 +405,7 @@ pub trait PasswordStateStore: Send + Sync {
 /// restarts.
 #[derive(Clone, Default)]
 pub struct InMemoryPasswordStateStore {
-    states: Arc<RwLock<HashMap<Uuid, PasswordState>>>,
+    states: Arc<RwLock<HashMap<String, PasswordState>>>,
 }
 
 impl InMemoryPasswordStateStore {
@@ -416,7 +423,7 @@ impl PasswordStateStore for InMemoryPasswordStateStore {
     /// A miss is `Ok(None)` - the pre-tracking case the trait documents, never a store error -
     /// so the caller's adoption rule decides, and [`PasswordPolicy::change_requirement`] cannot
     /// be consulted at all without a state to pass it.
-    async fn get(&self, account: &Uuid) -> Result<Option<PasswordState>> {
+    async fn get(&self, account: &str) -> Result<Option<PasswordState>> {
         Ok(self.states.read().await.get(account).copied())
     }
 
@@ -425,8 +432,8 @@ impl PasswordStateStore for InMemoryPasswordStateStore {
     /// Nothing is validated here: recording `rotated` for an account that still holds its
     /// bootstrap password drops the bootstrap rule for that account, so the caller owns the
     /// invariant that the recorded state describes the hash that is actually stored.
-    async fn put(&self, account: &Uuid, state: PasswordState) -> Result<()> {
-        self.states.write().await.insert(*account, state);
+    async fn put(&self, account: &str, state: PasswordState) -> Result<()> {
+        self.states.write().await.insert(account.to_owned(), state);
         Ok(())
     }
 }
@@ -520,7 +527,7 @@ impl std::fmt::Debug for BootstrapCredential {
 /// // First install (no user in the database yet):
 /// let credential = bootstrap_credential("admin", Utc::now());
 /// db.create_user(&UserRecord { password_hash: hash_password(credential.password())?, .. });
-/// store.put(&user_id, credential.state()).await?;
+/// store.put("admin", credential.state()).await?;   // keyed by the sign-in name
 /// credential.emit_log(); // prints the temporary password exactly once
 /// ```
 #[cfg(feature = "auth-password")]
@@ -749,20 +756,23 @@ mod tests {
     #[tokio::test]
     async fn test_store_round_trip() {
         let store = InMemoryPasswordStateStore::new();
-        let account = Uuid::now_v7();
+        let account = "alice";
         let now = Utc::now();
 
-        assert_eq!(store.get(&account).await.unwrap(), None);
+        assert_eq!(store.get(account).await.unwrap(), None);
 
         let state = PasswordState::initial(now);
-        store.put(&account, state).await.unwrap();
-        assert_eq!(store.get(&account).await.unwrap(), Some(state));
+        store.put(account, state).await.unwrap();
+        assert_eq!(store.get(account).await.unwrap(), Some(state));
 
         let rotated = PasswordState::rotated(now);
-        store.put(&account, rotated).await.unwrap();
-        assert_eq!(store.get(&account).await.unwrap(), Some(rotated));
+        store.put(account, rotated).await.unwrap();
+        assert_eq!(store.get(account).await.unwrap(), Some(rotated));
 
-        assert_eq!(store.get(&Uuid::now_v7()).await.unwrap(), None);
+        // The key is the exact string, not a case-folded or trimmed form: the
+        // store is opaque, and one spelling per account is the caller's job.
+        assert_eq!(store.get("Alice").await.unwrap(), None);
+        assert_eq!(store.get("nobody").await.unwrap(), None);
     }
 
     #[cfg(feature = "auth-password")]

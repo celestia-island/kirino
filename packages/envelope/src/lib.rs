@@ -27,12 +27,14 @@
 //! unambiguous prefix, so a pasted key fails loudly on a typo rather than
 //! decrypting to garbage.
 
+use rand::Rng;
 use std::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Key, Nonce,
+};
 use hkdf::Hkdf;
-use rand::Rng;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 use zeroize::Zeroize;

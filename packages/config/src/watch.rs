@@ -7,9 +7,13 @@
 //! polling `metadata` costs microseconds and is the one shape that works
 //! identically on every platform.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use crate::store::ConfigStore;
 
