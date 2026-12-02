@@ -239,8 +239,10 @@ fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String>
         return None;
     }
     Some(format!(
-        "no configuration file: {env_name} is not set, so every key is on its \
-         built-in default (set {env_name}=/path/to/the-file.toml to supply values)"
+        "no configuration file: {env_name} is not set, so every key resolves from \
+         its environment variable, else its built-in default, else nothing — a key \
+         with neither is simply absent and reads whatever the caller falls back to \
+         (set {env_name}=/path/to/the-file.toml to supply values)"
     ))
 }
 
@@ -753,6 +755,18 @@ mod startup_notice_tests {
         assert!(
             notice.contains("built-in default"),
             "must state the consequence: {notice}"
+        );
+        // The old wording claimed "every key is on its built-in default". For a
+        // key with no default that was false — its real source is Absent (the
+        // caller's unwrap_or), which is exactly the 2026-12-01 shape where
+        // scepter-demo ran eight hours on caller fallbacks believing them defaults.
+        assert!(
+            notice.contains("absent"),
+            "must say that a key with neither env nor default is absent: {notice}"
+        );
+        assert!(
+            !notice.contains("every key is on its built-in default"),
+            "must not claim every key is on its default: {notice}"
         );
         assert!(
             notice.contains("SCEPTER_CONFIG="),
