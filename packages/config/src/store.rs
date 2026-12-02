@@ -240,8 +240,9 @@ fn startup_notice(file: Option<&Path>, file_env: Option<&str>) -> Option<String>
     }
     Some(format!(
         "no configuration file: {env_name} is not set, so every key resolves from \
-         its environment variable, else its built-in default, else nothing — a key \
-         with neither is simply absent and reads whatever the caller falls back to \
+         its own declared environment variable (if the key has one), else its \
+         built-in default, else nothing — a key with neither is simply absent and \
+         reads whatever the caller falls back to \
          (set {env_name}=/path/to/the-file.toml to supply values)"
     ))
 }
@@ -752,17 +753,26 @@ mod startup_notice_tests {
             notice.contains("SCEPTER_CONFIG is not set"),
             "must name the variable and say it is unset: {notice}"
         );
+        // The ORDER is the contract — it is `Snapshot::resolve`'s order — and
+        // pinning the ordered phrase is what refuses the old claim: "every key
+        // is on its built-in default" has no env clause, so it cannot match.
+        // (Review: a bare `contains("built-in default")` was satisfied by the
+        // old wording too, leaving only a blacklist to catch it.)
         assert!(
-            notice.contains("built-in default"),
-            "must state the consequence: {notice}"
+            notice.contains(
+                "its own declared environment variable (if the key has one), else its \
+                 built-in default, else nothing"
+            ),
+            "must state the resolution order: environment variable, default, absent: {notice}"
         );
-        // The old wording claimed "every key is on its built-in default". For a
-        // key with no default that was false — its real source is Absent (the
-        // caller's unwrap_or), which is exactly the 2026-12-01 shape where
-        // scepter-demo ran eight hours on caller fallbacks believing them defaults.
+        // For a key with no default "every key is on its built-in default" was
+        // false — its real source is Absent (the caller's unwrap_or), the exact
+        // 2026-12-01 shape where scepter-demo ran eight hours on caller
+        // fallbacks while the notice called them defaults. `absent` is the
+        // public spelling `Source::Absent::as_str()` and `provenance()` both emit.
         assert!(
-            notice.contains("absent"),
-            "must say that a key with neither env nor default is absent: {notice}"
+            notice.contains("simply absent and reads whatever the caller falls back to"),
+            "must say an absent key reads the caller's fallback: {notice}"
         );
         assert!(
             !notice.contains("every key is on its built-in default"),
