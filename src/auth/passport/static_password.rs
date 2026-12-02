@@ -29,11 +29,26 @@ use argon2::{
 //
 // Changing these values changes both the encoded hash strings and the cost of a
 // verification. Every timing-equalization path in `service::login` depends on that
-// cost being the same everywhere, so keep the m/t/p in
-// `AuthService::DUMMY_HASH` in sync with these constants.
+// cost being the same everywhere, so they live next to `DUMMY_HASH` below, which
+// must encode the same m/t/p or the equalized paths become measurably cheaper.
 const ARGON2_M_COST: u32 = 19456;
 const ARGON2_T_COST: u32 = 2;
 const ARGON2_P_COST: u32 = 1;
+
+/// A well-formed Argon2id hash with an all-zero salt, verified against when
+/// an account does not exist so that path pays the same hashing cost as a
+/// wrong password on a real account.
+///
+/// Its m/t/p are the `ARGON2_M_COST` / `ARGON2_T_COST` / `ARGON2_P_COST`
+/// above: the cost is the point, so this constant is defined beside them and
+/// must be re-encoded if they change. Removing the verification, or cheapening it,
+/// restores the account-enumeration timing oracle that
+/// [`verify_password`] against this value exists to close. The login
+/// pipeline pays this cost for an `UnknownAccount` verdict itself; a host
+/// that equalizes an inactive or password-less account inside its own
+/// credential verifier verifies against the same constant.
+pub const DUMMY_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// Length, in characters, of a password minted by [`generate_temporary_password`].
 ///
@@ -181,6 +196,21 @@ mod tests {
     fn test_invalid_hash_format() {
         assert!(verify_password("anything", "not-a-valid-phc-hash").is_err());
         assert!(verify_password("anything", "").is_err());
+    }
+
+    /// The dummy hash must parse and carry the live cost parameters: the
+    /// unknown-account path is only equalized while it pays the same Argon2id
+    /// work as a real verification.
+    #[test]
+    fn test_dummy_hash_matches_the_live_cost() {
+        let parsed = PasswordHash::new(DUMMY_HASH).expect("dummy hash must parse");
+        let params = Params::try_from(&parsed).expect("dummy hash carries params");
+        assert_eq!(params.m_cost(), ARGON2_M_COST);
+        assert_eq!(params.t_cost(), ARGON2_T_COST);
+        assert_eq!(params.p_cost(), ARGON2_P_COST);
+        // And it is a real verification: never true for any password, never an
+        // error.
+        assert!(!verify_password("anything", DUMMY_HASH).unwrap());
     }
 
     #[test]

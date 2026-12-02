@@ -16,11 +16,9 @@
 //! Whichever shape is used, the value is a single line of secret-key text
 //! (`kirino-secret-key-1…`).
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
-use crate::envelope;
-use crate::error::ConfigError;
+use crate::{envelope, error::ConfigError};
 
 /// Where the identity came from. Reported in the store's provenance table.
 #[derive(Debug, Clone, PartialEq, Eq)]

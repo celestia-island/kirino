@@ -38,6 +38,15 @@ pub struct AcrScale {
     ranked: Vec<(String, BTreeSet<Factor>)>,
 }
 
+impl Default for AcrScale {
+    /// No classes: every journey reports `acr: None`. A deployment that wants
+    /// an `acr` declares its scale; one that has none is not wrongly awarded
+    /// a class it never named.
+    fn default() -> Self {
+        Self { ranked: Vec::new() }
+    }
+}
+
 impl AcrScale {
     /// Declare the scale in rank order, lowest first.
     ///

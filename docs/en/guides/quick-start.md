@@ -106,19 +106,35 @@ async fn main() {
 
 ## Use the Built-in AuthService
 
-For a complete setup with authentication, use `AuthService`:
+For a complete setup with authentication, use `AuthService`. It takes the user
+store, the JWT secret and lifetime, the RBAC engine, and the role names for the
+first and for later accounts:
 
-```rust
-use kirino::service::login::{AuthService, build_default_engine};
-use std::sync::Arc;
+```rust,no_run
+use kirino::database::memory::InMemoryUserDatabase;
+use kirino::service::login::{build_default_engine, AuthService};
 
-let engine = Arc::new(build_default_engine());
-let service = AuthService::new(engine);
+let service = AuthService::new(
+    InMemoryUserDatabase::new(),
+    "<a-jwt-secret-of-at-least-32-bytes>",
+    24,
+    build_default_engine(),
+    "admin",
+    "viewer",
+)
+.unwrap();
 
-// First user gets admin role automatically
-service.register("admin", "password123").await.unwrap();
-let token = service.login("admin", "password123").await.unwrap();
+// The first user gets "viewer" like everyone else; opt in with
+// `.with_auto_admin_first_user(true)` for "admin".
+service.register("admin", "<Your-Passw0rd>", None).await.unwrap();
+let token = service.login("admin", "<Your-Passw0rd>").await.unwrap().token;
 ```
+
+Registration validates the username and the password's strength up front, and a
+login records its failures in a per-account lockout counter. To also enforce
+password expiry, a second factor or a shared lockout store, switch them on with
+the `with_*` builders and read `login_step` instead of `login` — see
+`kirino::service::login::pipeline`.
 
 ## Verify
 

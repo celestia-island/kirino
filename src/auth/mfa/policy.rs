@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 /// One authentication factor, in the `amr` vocabulary.
 ///
 /// The names are the ones this family writes into `amr`; a deployment with
 /// its own vocabulary uses [`Factor::Other`] and declares its own `acr`
-/// scale (see [`super::AcrScale`]).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// scale (see [`super::AcrScale`]). The type serializes so a host can park
+/// a policy in its settings and a half-finished journey in its pending-store.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Factor {
     /// A password or passphrase: `amr: ["pwd"]`.
     Password,
@@ -66,7 +69,13 @@ pub enum PolicyError {
 ///
 /// `allow_recovery` admits a recovery code in place of the second factor
 /// (never in place of the password).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The type serializes as a whole so the login pipeline can park it inside a
+/// pending journey (see [`crate::service::login::pipeline`]). Serialization
+/// is not a constructor: a value read back from an untrusted source must still
+/// be treated as a policy somebody chose, so the pending store is trusted
+/// infrastructure exactly like a session store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     /// The factors that must be presented.
     required: BTreeSet<Factor>,
@@ -217,5 +226,30 @@ mod tests {
     fn a_deduplicated_set_is_the_set() {
         let p = Policy::all([Factor::Otp, Factor::Otp, Factor::Password]).unwrap();
         assert_eq!(p.required().count(), 2);
+    }
+
+    /// The pipeline parks a policy inside a pending journey; the private
+    /// fields must survive the round trip, recovery flag included.
+    #[test]
+    fn a_policy_and_its_factors_survive_serialization() {
+        let p = Policy::all([Factor::Password, Factor::Other("sms".into())])
+            .unwrap()
+            .with_recovery();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Policy>(&json).unwrap(),
+            p,
+            "round trip through {json}"
+        );
+        assert!(p.allows_recovery());
+        for f in [
+            Factor::Password,
+            Factor::Otp,
+            Factor::Fido,
+            Factor::Other("hwk".into()),
+        ] {
+            let json = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<Factor>(&json).unwrap(), f);
+        }
     }
 }

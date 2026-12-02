@@ -305,6 +305,10 @@ assert_eq!(
 
 A service persists the pair (`is_initial`, `changed_at`) next to the password hash — see `PasswordStateStore` — and writes `PasswordState::rotated(now)` when the user changes it. Accounts that predate the tracking are adopted by the service, not guessed by the kernel.
 
+### Login Pipeline
+
+The policies above — second factors, password expiry, lockout — each had a decision function and no caller: every consuming service hand-wrote its own sequence. `kirino::service::login::pipeline` (feature `login-pipeline`, on by default) is the sequence, written once. A host supplies four ports over its own tables — `CredentialVerifier`, `FactorSource`, `LockoutStore` (a table, so a lockout outlives the process and counts across replicas) and `LoginAuditSink` — plus the `PasswordStateStore` and a `ConsumableStore` for logins parked between the password and the factor step. `LoginPipeline::password_login` runs one sign-in through, in a fixed order the tests pin: lockout check, credential check (an unknown account pays the same Argon2id cost as a wrong password), failure counting with one `InvalidCredentials` for both, password state (a stale password yields `PasswordChangeRequired`, never a token), the MFA gate (`NeedsFactor` under a single-use token), and only then `lockout.clear` and `Granted { amr, acr }`. `complete_login` finishes a parked sign-in — a wrong proof does not consume it, a token is bound to the client hop it was issued to, five wrong proofs void it — and `change_password` writes the hash and the rotated state in one transaction. No event the pipeline audits carries a password, a proof or a token. kirino's own `AuthService` runs through it too (`with_password_policy`, `with_mfa`, `with_lockout_store` …), with defaults that keep its historical behaviour.
+
 **First user**: the deployment model is invitation-only, with one deliberate exemption — the first account on an empty install may become an administrator without an invitation, because an empty install cannot otherwise be operated. It is opt-in (`AuthService::with_auto_admin_first_user(true)`, off by default) and applies to the first account only; every later account goes through the invitation path.
 
 ### Login Modes
@@ -434,7 +438,7 @@ Trust scores decay exponentially over time. Anomaly detection uses sliding-windo
 
 ```toml
 [features]
-default = ["rbac-inmemory", "auth-password", "auth-jwt"]
+default = ["rbac-inmemory", "auth-password", "auth-jwt", "auth-mfa", "login-pipeline"]
 rbac-core = []                     # Traits and engine only
 rbac-inmemory = ["rbac-core"]      # In-memory assignment/role stores
 rbac-hierarchy = ["rbac-core"]     # RBAC1 hierarchical role inheritance
@@ -442,16 +446,18 @@ rbac-constraints = ["rbac-core"]   # RBAC2 constraint models (SSD/DSD)
 rbac-dynamic = ["rbac-core"]       # Dynamic risk-based authorization
 rbac-full = [                      # All features enabled
     "rbac-inmemory", "rbac-hierarchy", "rbac-constraints",
-    "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth"
+    "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth",
+    "auth-mfa", "login-pipeline"
 ]
 auth-password = ["dep:argon2"]     # Argon2 password hashing
 auth-jwt = ["dep:jsonwebtoken"]    # JWT token issuance/verification
 auth-webauthn = ["dep:coset", "dep:p256"]  # WebAuthn assertion/attestation verification
 auth-oauth = ["dep:base64", "dep:subtle", "auth-jwt"]  # OAuth relying-party core (PKCE, state, token exchange)
 auth-oidc-provider = ["auth-oauth"]  # OAuth/OIDC provider core: clients, authorize, codes, ID tokens, userinfo, discovery
-auth-mfa = ["auth-password"]
+auth-mfa = ["auth-password"]           # MFA orchestration: factor policies, the journey, step-up (acr/amr), recovery codes
+login-pipeline = ["auth-password", "auth-mfa"]  # The login-time policies as an execution path (service::login::pipeline)
 auth-dpop = ["auth-jwt", "dep:base64"]   # RFC 9449: proof-of-possession bound tokens
-auth-mtls = ["dep:base64"]              # RFC 8705: certificate-bound tokens          # MFA orchestration: factor policies, the journey, step-up (acr/amr), recovery codes
+auth-mtls = ["dep:base64"]              # RFC 8705: certificate-bound tokens
 store-db = ["dep:lacrymira", "dep:lacrymira-pg"]  # DB-backed single-use credential store (multi-replica)
 ts = ["dep:ts-rs"]                 # Generate TypeScript bindings for the wire-contract types
 ```

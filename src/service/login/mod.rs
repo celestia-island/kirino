@@ -1,5 +1,10 @@
 pub mod policy;
 
+mod lockout;
+/// The login-time policies as an execution path, over host-supplied ports.
+#[cfg(feature = "login-pipeline")]
+pub mod pipeline;
+
 use anyhow::Result;
 use chrono::Utc;
 // `HashSet` has its only users inside the `AuthService` impl below, which is
@@ -7,11 +12,22 @@ use chrono::Utc;
 // would be unused, and the crate denies warnings.
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use std::collections::HashSet;
-use std::{collections::HashMap, sync::Arc, time::Instant};
-use tokio::sync::RwLock;
+use std::sync::Arc;
 use uuid::Uuid;
 
+use self::lockout::{InMemoryLockoutStore, LockKey, LockStatus, LockoutPolicy, LockoutStore};
 use self::policy::PasswordLoginPolicy;
+// The pipeline's types, for the `AuthService` impl below (same gate as the
+// settings that hold them).
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+use self::pipeline::{
+    CredentialVerdict, CredentialVerifier, FactorOutcome, LoginAuditSink, LoginError, LoginOutcome,
+    LoginPipeline, MfaRequirement,
+};
 // JwtManager is only held by the AuthService struct/impl below, which needs
 // password login and JWT minting together; `auth-jwt` alone leaves it unused
 // and the crate denies warnings.
@@ -19,7 +35,13 @@ use self::policy::PasswordLoginPolicy;
 use crate::auth::credential::basic::JwtManager;
 use crate::auth::mode::AuthMethod;
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
-use crate::auth::passport::static_password::{hash_password, verify_password};
+use crate::auth::passport::static_password::{hash_password, verify_password, DUMMY_HASH};
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+use crate::auth::store::ConsumableStore;
 // The arbiter is only held by the AuthService struct/impl below (same gate as
 // JwtManager) plus the dynamic feature itself.
 #[cfg(all(
@@ -36,6 +58,16 @@ use crate::rbac::traits::AssignmentStore;
 // them.
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 use crate::rbac::traits::Permission;
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+use crate::{
+    auth::mfa::Presented,
+    rbac::policy::{PasswordChangeReason, PasswordPolicy, PasswordState, PasswordStateStore},
+    service::login::pipeline::JourneyRecord,
+};
 use crate::{
     error::KirinoError,
     models::identity::Identity,
@@ -50,12 +82,6 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
-struct RateLimitEntry {
-    attempts: u32,
-    window_start: Instant,
-}
-
 /// Fixed-window rate limiter keyed by an opaque string (a username).
 ///
 /// A key accumulates failures; after `max_attempts` failures within
@@ -67,21 +93,29 @@ struct RateLimitEntry {
 ///   knows a victim's username can use it to keep that account locked out.
 /// - State is in-process and unshared. N replicas allow N times the attempts, and a
 ///   restart clears every lockout, so a deployment that needs a hard guarantee must
-///   put a shared limiter (or per-IP limiting) in front of this one.
+///   put a shared limiter (or per-IP limiting) in front of this one — or move the
+///   counting behind a [`pipeline::LockoutStore`] through the
+///   [`pipeline::LoginPipeline`], which is the same rule with a host-supplied
+///   store and the form that spans replicas.
+///
+///   Both are behind the `login-pipeline` feature, a default one.
 ///
 /// The limiter is also not an existence oracle: it counts attempts for any key,
 /// whether or not the account exists, and its error carries no account state.
+///
+/// The bucket rule itself lives in the lockout store
+/// (`pipeline::InMemoryLockoutStore`); the limiter is the process-local
+/// packaging of it that every consumer already uses, and its public API and
+/// behaviour are unchanged.
 ///
 /// A limiter additionally carries a
 /// [`PasswordLoginPolicy`] (default
 /// [`Enabled`](policy::PasswordLoginPolicy::Enabled)); see
 /// [`with_policy`](LoginRateLimiter::with_policy) for what `Disabled` skips.
 pub struct LoginRateLimiter {
-    max_attempts: u32,
-    window_secs: u64,
-    lockout_secs: u64,
+    store: Arc<InMemoryLockoutStore>,
+    lockout: LockoutPolicy,
     policy: PasswordLoginPolicy,
-    entries: Arc<RwLock<HashMap<String, RateLimitEntry>>>,
 }
 
 /// Minimum password length in bytes, enforced by [`validate_password`].
@@ -103,7 +137,7 @@ const MIN_USERNAME_LEN: usize = 2;
 /// Maximum username length in bytes.
 ///
 /// Bounds the size of every derived identifier: rate-limiter bucket key (see
-/// [`RATE_LIMITER_MAX_ENTRIES`]), audit subject id, store rows and log lines.
+/// the lockout store's capacity cap), audit subject id, store rows and log lines.
 const MAX_USERNAME_LEN: usize = 64;
 
 /// Normalize and validate a username, returning the trimmed canonical form.
@@ -194,23 +228,6 @@ pub fn validate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
-/// Soft cap on how many rate-limit buckets a [`LoginRateLimiter`] tracks.
-///
-/// At the cap the limiter first drops buckets whose window has fully elapsed and
-/// then inserts the new key unconditionally, so this is a memory-hygiene bound,
-/// not a hard ceiling: a burst of distinct usernames (credential stuffing, or a
-/// scanner walking the namespace) keeps every live bucket and can push the map
-/// past 10k. Keys are attacker-supplied and, on the login path, only trimmed -
-/// the number of distinct keys is not bounded by the user table, and neither is
-/// key length, so both are unbounded inputs and the real ceiling is process
-/// memory. Because only elapsed buckets are pruned, the cap can never shorten an
-/// active lockout: the failure mode it permits is memory growth, not a weakened
-/// block. 10k matches the in-memory audit sink and TTL permission cache
-/// defaults, so one process's in-memory security state has a single predictable
-/// ceiling; the number itself has no recorded derivation and is to be confirmed
-/// with security review before being treated as a DoS control.
-const RATE_LIMITER_MAX_ENTRIES: usize = 10_000;
-
 impl LoginRateLimiter {
     /// Create a limiter allowing `max_attempts` failures per `window_secs`, then
     /// blocking the key for `lockout_secs`.
@@ -223,13 +240,11 @@ impl LoginRateLimiter {
     #[must_use]
     pub fn new(max_attempts: u32, window_secs: u64, lockout_secs: u64) -> Self {
         Self {
-            max_attempts,
-            window_secs,
-            lockout_secs,
+            store: Arc::new(InMemoryLockoutStore::new()),
+            lockout: LockoutPolicy::new(max_attempts, window_secs, lockout_secs),
             // Default-keep: a limiter built without an explicit policy keeps
             // counting, so every existing caller is unaffected.
             policy: PasswordLoginPolicy::Enabled,
-            entries: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -277,6 +292,29 @@ impl LoginRateLimiter {
         self.policy = policy;
     }
 
+    /// The store the buckets live in, so the login pipeline counts through the
+    /// same buckets this limiter does.
+    ///
+    /// `pub(crate)`: the pipeline-backed `AuthService` is its only caller.
+    #[cfg(all(
+        feature = "auth-password",
+        feature = "auth-jwt",
+        feature = "login-pipeline"
+    ))]
+    pub(crate) fn store(&self) -> Arc<InMemoryLockoutStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// The fixed-window numbers this limiter counts by.
+    #[cfg(all(
+        feature = "auth-password",
+        feature = "auth-jwt",
+        feature = "login-pipeline"
+    ))]
+    pub(crate) fn lockout_policy(&self) -> LockoutPolicy {
+        self.lockout
+    }
+
     /// Record one failed attempt for `key`, failing while the key is blocked.
     ///
     /// The window is fixed, not sliding: it opens on the first counted failure and is
@@ -293,8 +331,8 @@ impl LoginRateLimiter {
     /// must stay that way, since callers surface it to unauthenticated clients.
     ///
     /// While this limiter's [`PasswordLoginPolicy`]
-    /// is `Disabled` the call is a no-op that returns `Ok(())` without taking
-    /// the write lock: see [`with_policy`](LoginRateLimiter::with_policy).
+    /// is `Disabled` the call is a no-op that returns `Ok(())` without taking the
+    /// write lock: see [`with_policy`](LoginRateLimiter::with_policy).
     pub async fn check_and_record_failure(&self, key: &str) -> Result<()> {
         if !self.policy.is_enabled() {
             return Ok(());
@@ -304,47 +342,27 @@ impl LoginRateLimiter {
         // variants of one account name share a lockout, and no consumer
         // call site can forget to normalize (the account lookup itself
         // stays exact-match; only the limiter bucket collapses).
-        let key = key.trim().to_lowercase();
-        let mut entries = self.entries.write().await;
-        let now = Instant::now();
-
-        if entries.len() >= RATE_LIMITER_MAX_ENTRIES {
-            let total_window = std::time::Duration::from_secs(self.window_secs + self.lockout_secs);
-            entries.retain(|_, entry| now.duration_since(entry.window_start) <= total_window);
-        }
-
-        let entry = entries.entry(key.to_string()).or_insert(RateLimitEntry {
-            attempts: 0,
-            window_start: now,
-        });
-
-        let elapsed = now.duration_since(entry.window_start);
-        let total_window = std::time::Duration::from_secs(self.window_secs + self.lockout_secs);
-        let window_duration = std::time::Duration::from_secs(self.window_secs);
-
-        let should_reset = elapsed > total_window
-            || (elapsed > window_duration && entry.attempts < self.max_attempts);
-
-        if should_reset {
-            entry.attempts = 0;
-            entry.window_start = now;
-        }
-
-        if entry.attempts >= self.max_attempts {
-            let remaining = total_window.saturating_sub(elapsed);
-            if remaining > std::time::Duration::ZERO {
-                return Err(KirinoError::Validation(format!(
+        let now = Utc::now();
+        match self
+            .store
+            .record_failure(&LockKey::account(key), &self.lockout, now)
+            .await?
+        {
+            LockStatus::Clear => Ok(()),
+            LockStatus::LockedUntil(until) => {
+                // The attempt that reached the limit was counted, not
+                // refused; this one found the key already closed.
+                let remaining = until
+                    .signed_duration_since(now)
+                    .to_std()
+                    .unwrap_or_default();
+                Err(KirinoError::Validation(format!(
                     "too many login attempts, try again in {} seconds",
                     remaining.as_secs()
                 ))
-                .into());
+                .into())
             }
-            entry.attempts = 0;
-            entry.window_start = now;
         }
-
-        entry.attempts += 1;
-        Ok(())
     }
 
     /// Forget `key`'s failures, clearing any active lockout.
@@ -363,10 +381,10 @@ impl LoginRateLimiter {
         }
 
         // Same normalization as check_and_record_failure: a success for
-        // `Admin` must clear the bucket an `admin` failure filled.
-        let key = key.trim().to_lowercase();
-        let mut entries = self.entries.write().await;
-        entries.remove(&key);
+        // `Admin` must clear the bucket an `admin` failure filled. The
+        // reference store cannot fail; a backend that could is surfaced
+        // through the pipeline's lockout port, not here.
+        let _ = self.store.clear(&LockKey::account(key)).await;
     }
 }
 
@@ -507,6 +525,28 @@ pub struct CompletedLogin {
 /// before any credential is read. Third-party-only deployments (the family
 /// ERP signs in via Feishu only) configure it from their settings; see the
 /// [`policy`] module docs for the full contract.
+///
+/// # Login pipeline
+///
+/// With the `login-pipeline` feature (a default one) every password sign-in
+/// — [`login`](AuthService::login), [`login_with_session`](AuthService::login_with_session)
+/// and [`change_password`](AuthService::change_password) — runs through the
+/// [`LoginPipeline`], so the service's own entry point is where the login-time
+/// policies execute: lockout, password expiry and first-login rotation, and
+/// the second-factor gate. The defaults keep the historical behaviour exactly
+/// (no password policy, no MFA, the service's own limiter as the lockout
+/// store); the `with_*` builders below switch each policy on:
+/// [`with_password_policy`](AuthService::with_password_policy),
+/// [`with_password_state_store`](AuthService::with_password_state_store),
+/// [`with_lockout_store`](AuthService::with_lockout_store),
+/// [`with_mfa`](AuthService::with_mfa) and
+/// [`with_login_audit`](AuthService::with_login_audit).
+///
+/// [`login`](AuthService::login) keeps returning a finished [`LoginResult`]
+/// and refuses with a typed [`LoginStepRequired`] error when the sign-in
+/// needs a second factor or a password change; [`login_step`](AuthService::login_step)
+/// returns those as answers, and [`continue_login`](AuthService::continue_login)
+/// finishes a parked sign-in.
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
 pub struct AuthService<DB, P, A>
 where
@@ -525,6 +565,224 @@ where
     default_role: String,
     auto_admin_first_user: bool,
     has_first_user: std::sync::atomic::AtomicBool,
+    /// What the login pipeline reads for this service: the policies switched
+    /// on through the `with_*` builders. The pipeline itself is assembled per
+    /// call from these and the limiter, so no builder order can leave a
+    /// stale pipeline behind.
+    #[cfg(feature = "login-pipeline")]
+    login: LoginSettings,
+}
+
+/// What [`AuthService::sign_in`] resolved a pipeline grant to: the account,
+/// or a stop the client must act on.
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+enum SignedIn {
+    Done(UserRecord),
+    NeedsFactor {
+        pending_token: String,
+        missing: Vec<pipeline::Factor>,
+    },
+    PasswordChangeRequired {
+        reason: PasswordChangeReason,
+    },
+}
+
+/// The service's user table as the pipeline's credential port.
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+struct DbCredentialVerifier<DB> {
+    db: DB,
+    states: Arc<dyn PasswordStateStore>,
+}
+
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+#[async_trait::async_trait]
+impl<DB> CredentialVerifier for DbCredentialVerifier<DB>
+where
+    DB: UserDatabase,
+{
+    /// The legacy `authenticate_user` rule, told apart by verdict: an unknown
+    /// account is `UnknownAccount` and the pipeline pays the dummy cost; an
+    /// inactive account or one without a local password pays the cost **here**
+    /// and is `WrongSecret`, so neither answers faster nor differently from a
+    /// wrong password.
+    async fn verify_password(&self, account: &str, secret: &str) -> Result<CredentialVerdict> {
+        let Some(user) = self.db.find_by_username(account).await? else {
+            return Ok(CredentialVerdict::UnknownAccount);
+        };
+        if !user.is_active {
+            // Timing equalization, not authentication (see the legacy path's
+            // note): the deactivated-account path pays the same Argon2id cost
+            // as a wrong password, so response time is not an account-state
+            // oracle. The result is discarded on purpose; never an early return.
+            let _ = verify_password(secret, &user.password_hash);
+            return Ok(CredentialVerdict::WrongSecret);
+        }
+        // An account without a local password is refused BY the verification,
+        // against the dummy hash: the refusal and its cost are one statement.
+        let hash = if user.has_usable_password() {
+            user.password_hash.as_str()
+        } else {
+            DUMMY_HASH
+        };
+        Ok(if verify_password(secret, hash)? {
+            CredentialVerdict::Verified
+        } else {
+            CredentialVerdict::WrongSecret
+        })
+    }
+
+    /// `UserDatabase` has no transaction across its hash and the state store;
+    /// the hash goes first and the state second, and a failure of the second
+    /// is returned so the change is never reported as done while half of it
+    /// is. (A host with a real table does both in one statement.)
+    async fn set_password(
+        &self,
+        account: &str,
+        password_hash: &str,
+        state: &PasswordState,
+    ) -> Result<()> {
+        let user = self
+            .db
+            .find_by_username(account)
+            .await?
+            .ok_or_else(|| KirinoError::NotFound("user not found".to_string()))?;
+        self.db.update_password(&user.id, password_hash).await?;
+        self.states.put(account, *state).await
+    }
+}
+
+/// The pipeline-facing settings of an [`AuthService`]: every policy the
+/// service can switch on, with the historical behaviour as the default.
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+struct LoginSettings {
+    /// Default-keep: no expiry, no forced first-login change.
+    password_policy: PasswordPolicy,
+    /// Default: in-memory, so nothing is required of a consumer that never
+    /// configures a policy.
+    password_states: Arc<dyn PasswordStateStore>,
+    /// `None` means the service's own login limiter is the lockout store,
+    /// so `with_rate_limiter` keeps governing the login path.
+    lockout: Option<Arc<dyn LockoutStore>>,
+    mfa: Option<MfaSettings>,
+    pending_ttl: chrono::Duration,
+    audit: Arc<dyn LoginAuditSink>,
+}
+
+/// The second-factor setting of an [`AuthService`] and the ports it needs.
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+struct MfaSettings {
+    requirement: MfaRequirement,
+    factors: Arc<dyn pipeline::FactorSource>,
+    pending: Arc<dyn ConsumableStore<JourneyRecord>>,
+}
+
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+impl Default for LoginSettings {
+    fn default() -> Self {
+        Self {
+            password_policy: PasswordPolicy::disabled(),
+            password_states: Arc::new(crate::rbac::policy::InMemoryPasswordStateStore::new()),
+            lockout: None,
+            mfa: None,
+            // Five minutes: long enough for a user to reach their device,
+            // short enough that an abandoned login is not parked for long.
+            pending_ttl: chrono::Duration::seconds(300),
+            audit: Arc::new(pipeline::NoopLoginAuditSink),
+        }
+    }
+}
+
+/// What [`AuthService::login_step`] answers with: a finished sign-in, or a
+/// stop the client must act on.
+///
+/// Two stops are the client's to resolve — present a factor, change the
+/// password — and are answers, not errors. (An account that cannot meet a
+/// `Required` second-factor policy is a deployment condition rather than a
+/// client step, and is reported as [`LoginStepRequired::NeedsEnrollment`].)
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LoginStep {
+    /// The policy is satisfied and the token is issued.
+    Complete(LoginResult),
+    /// The password was right; a second factor is outstanding. Finish with
+    /// [`AuthService::continue_login`].
+    NeedsFactor {
+        /// The single-use token the login is parked under.
+        pending_token: String,
+        /// What the client must still present.
+        missing: Vec<pipeline::Factor>,
+    },
+    /// The password was right but may be used for nothing but a change: the
+    /// session the host mints for it must reach the change-password endpoint
+    /// and nothing else.
+    PasswordChangeRequired {
+        /// Why: still the bootstrap password, or past its maximum age.
+        reason: PasswordChangeReason,
+    },
+}
+
+/// What [`AuthService::login`] and [`AuthService::login_with_session`]
+/// raise when the password was right but the sign-in could not finish: the
+/// same stops [`LoginStep`] reports as answers, as a typed error for callers
+/// that want one finished result or none. `downcast_ref` to read the stop.
+#[cfg(all(
+    feature = "auth-password",
+    feature = "auth-jwt",
+    feature = "login-pipeline"
+))]
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoginStepRequired {
+    /// A second factor is outstanding.
+    #[error("a second factor is required before the sign-in can finish")]
+    NeedsFactor {
+        /// The single-use token the login is parked under.
+        pending_token: String,
+        /// What the client must still present.
+        missing: Vec<pipeline::Factor>,
+    },
+    /// The password must be changed before the sign-in can finish.
+    #[error("the password must be changed before the sign-in can finish")]
+    PasswordChangeRequired {
+        /// Why: still the bootstrap password, or past its maximum age.
+        reason: PasswordChangeReason,
+    },
+    /// The instance requires a second factor this account has not enrolled;
+    /// the host enrolls it through its own factor source.
+    #[error("the instance requires a second factor this account has not enrolled")]
+    NeedsEnrollment {
+        /// What the account must enroll in.
+        missing: Vec<pipeline::Factor>,
+    },
 }
 
 #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
@@ -569,6 +827,9 @@ where
             default_role: default_role.to_string(),
             auto_admin_first_user: false,
             has_first_user: std::sync::atomic::AtomicBool::new(false),
+            // Default-keep: the historical behaviour with every policy off.
+            #[cfg(feature = "login-pipeline")]
+            login: LoginSettings::default(),
         })
     }
 
@@ -617,6 +878,89 @@ where
     #[must_use]
     pub fn password_login_policy(&self) -> PasswordLoginPolicy {
         self.password_login_policy
+    }
+
+    /// Switch on the password policy: expiry and first-login rotation.
+    ///
+    /// With it on, a sign-in whose [`PasswordState`]
+    /// is stale stops at [`LoginStep::PasswordChangeRequired`] instead of
+    /// issuing a token. The state is read from the store passed to
+    /// [`with_password_state_store`](Self::with_password_state_store) (an
+    /// in-memory one by default). Default: [`PasswordPolicy::disabled`], the
+    /// historical behaviour.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_password_policy(mut self, policy: PasswordPolicy) -> Self {
+        self.login.password_policy = policy;
+        self
+    }
+
+    /// Where a password's state is read from and written to.
+    ///
+    /// A registration records [`PasswordState::rotated`] here, a change
+    /// through [`change_password`](Self::change_password) overwrites it, and
+    /// a sign-in reads it. Mirror it with a table in production: the in-memory
+    /// default forgets every state on restart.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_password_state_store(mut self, store: Arc<dyn PasswordStateStore>) -> Self {
+        self.login.password_states = store;
+        self
+    }
+
+    /// Count lockouts in a shared store instead of the service's own limiter.
+    ///
+    /// This is what lets a lockout outlive the process and count across
+    /// replicas. The fixed-window numbers stay the login limiter's (see
+    /// [`with_rate_limiter`](Self::with_rate_limiter), 5 / 300 / 900 by
+    /// default): the store says *where* the buckets live, the limiter's
+    /// numbers say *how many*. Default: the limiter's in-process store.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_lockout_store(mut self, store: Arc<dyn LockoutStore>) -> Self {
+        self.login.lockout = Some(store);
+        self
+    }
+
+    /// Demand a second factor: the requirement, where factors are read and
+    /// verified, and where pending logins are parked between requests.
+    ///
+    /// `factors` is the host's `mfa_factors` table and verifiers; `pending`
+    /// any [`ConsumableStore`] of [`JourneyRecord`] (kirino's in-memory one
+    /// for a single replica, a DB-backed one to finish a login on another
+    /// replica). A sign-in that needs a factor stops at
+    /// [`LoginStep::NeedsFactor`] and finishes through
+    /// [`continue_login`](Self::continue_login). Default: no second factor.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_mfa(
+        mut self,
+        requirement: MfaRequirement,
+        factors: Arc<dyn pipeline::FactorSource>,
+        pending: Arc<dyn ConsumableStore<JourneyRecord>>,
+    ) -> Self {
+        self.login.mfa = Some(MfaSettings {
+            requirement,
+            factors,
+            pending,
+        });
+        self
+    }
+
+    /// How long a parked sign-in stays claimable. Default: five minutes.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_mfa_pending_ttl(mut self, ttl: chrono::Duration) -> Self {
+        self.login.pending_ttl = ttl;
+        self
+    }
+
+    /// Where the pipeline's login events go. Default: nowhere.
+    #[cfg(feature = "login-pipeline")]
+    #[must_use]
+    pub fn with_login_audit(mut self, sink: Arc<dyn LoginAuditSink>) -> Self {
+        self.login.audit = sink;
+        self
     }
 
     /// Refuse password login before any credential work when the policy is
@@ -731,6 +1075,16 @@ where
 
         self.db.create_user(&user).await?;
 
+        // A user-chosen password at registration is a rotation: record its
+        // state now, so an expiry policy measures from this day rather than
+        // from the account's first tracked login. Fail-closed: a store that
+        // cannot record it is reported, not papered over by the adoption rule.
+        #[cfg(feature = "login-pipeline")]
+        self.login
+            .password_states
+            .put(&user.username, PasswordState::rotated(now))
+            .await?;
+
         let role_name = if is_first {
             &self.first_user_role
         } else {
@@ -746,18 +1100,13 @@ where
         Ok(user.to_public())
     }
 
-    // A well-formed Argon2id hash with an all-zero salt, verified against when the
-    // username does not exist so that path pays the same hashing cost as a real
-    // wrong-password check (see `authenticate_user`). Its m/t/p must match
-    // `static_password::ARGON2_*` or the unknown-user path becomes measurably
-    // cheaper than the known-user one, restoring the enumeration oracle. Removing
-    // the verification would do the same.
-    pub(crate) const DUMMY_HASH: &str =
-        "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
+    /// The legacy direct password path, for builds without the login
+    /// pipeline. With the feature on, the pipeline runs the same rule over
+    /// the [`UserDatabase`] through the adapter below.
+    #[cfg(not(feature = "login-pipeline"))]
     async fn authenticate_user(&self, username: &str, password: &str) -> Result<UserRecord> {
         let Some(user) = self.db.find_by_username(username).await? else {
-            if let Err(e) = verify_password(password, Self::DUMMY_HASH) {
+            if let Err(e) = verify_password(password, DUMMY_HASH) {
                 tracing::error!(target: "kirino::service::login",
                     error = %e,
                     "dummy hash verification failed"
@@ -789,7 +1138,7 @@ where
         let hash = if user.has_usable_password() {
             user.password_hash.as_str()
         } else {
-            Self::DUMMY_HASH
+            DUMMY_HASH
         };
         if !verify_password(password, hash)? {
             return Err(KirinoError::AuthenticationFailed.into());
@@ -797,6 +1146,279 @@ where
 
         self.rate_limiter.reset(username).await;
         Ok(user)
+    }
+
+    /// The service's user table as the pipeline's credential port.
+    #[cfg(feature = "login-pipeline")]
+    fn credential_verifier(&self) -> Arc<dyn CredentialVerifier> {
+        Arc::new(DbCredentialVerifier {
+            db: self.db.clone(),
+            states: Arc::clone(&self.login.password_states),
+        })
+    }
+
+    /// Assemble the pipeline from the current settings and the login limiter.
+    ///
+    /// Per call, not per builder step: `with_rate_limiter` and
+    /// `with_password_login_policy` change the limiter in place, and a
+    /// pipeline captured earlier would count in a stale store or by stale
+    /// numbers.
+    #[cfg(feature = "login-pipeline")]
+    fn pipeline(&self) -> LoginPipeline {
+        let lockout: Arc<dyn LockoutStore> = match &self.login.lockout {
+            Some(store) => Arc::clone(store),
+            None => self.rate_limiter.store(),
+        };
+        let mut builder = LoginPipeline::builder(self.credential_verifier())
+            .password_policy(self.login.password_policy)
+            .password_states(Arc::clone(&self.login.password_states))
+            .lockout(lockout, self.rate_limiter.lockout_policy())
+            .audit(Arc::clone(&self.login.audit));
+        if let Some(mfa) = &self.login.mfa {
+            builder = builder.mfa(
+                mfa.requirement.clone(),
+                Arc::clone(&mfa.factors),
+                Arc::clone(&mfa.pending),
+                self.login.pending_ttl,
+            );
+        }
+        builder.build()
+    }
+
+    /// The limiter's own lockout message, for a lock the pipeline reported.
+    #[cfg(feature = "login-pipeline")]
+    fn locked_error(until: chrono::DateTime<Utc>) -> anyhow::Error {
+        KirinoError::Validation(format!(
+            "too many login attempts, try again in {} seconds",
+            until
+                .signed_duration_since(Utc::now())
+                .to_std()
+                .unwrap_or_default()
+                .as_secs()
+        ))
+        .into()
+    }
+
+    /// The pipeline's refusals in the service's error vocabulary: a refused
+    /// credential is the historical `AuthenticationFailed`, a lock the
+    /// limiter's own message, a weak password the validation it always was.
+    #[cfg(feature = "login-pipeline")]
+    fn login_error(error: LoginError) -> anyhow::Error {
+        match error {
+            // A pending token is a credential too: unknown, spent or expired
+            // are one answer, same as a wrong password or proof.
+            LoginError::InvalidCredentials
+            | LoginError::InvalidFactor
+            | LoginError::InvalidPending => KirinoError::AuthenticationFailed.into(),
+            LoginError::Locked { until } => Self::locked_error(until),
+            LoginError::WeakPassword(message) => KirinoError::Validation(message).into(),
+            LoginError::Port(source) => source,
+        }
+    }
+
+    /// Resolve a username to an **active** account, or refuse.
+    ///
+    /// Used after the pipeline has proven a credential: the proof was the
+    /// adapter's word over the same table, so a miss here means the account
+    /// went away in between and is refused, not found.
+    #[cfg(feature = "login-pipeline")]
+    async fn load_active_user_by_name(&self, username: &str) -> Result<UserRecord> {
+        let user = self
+            .db
+            .find_by_username(username)
+            .await?
+            .ok_or(KirinoError::AuthenticationFailed)?;
+        if !user.is_active {
+            return Err(KirinoError::AuthenticationFailed.into());
+        }
+        Ok(user)
+    }
+
+    /// Issue the token every sign-in path yields for `user`: same roles, same
+    /// permissions, same `user_id` claim, with or without a session binding.
+    async fn issue_login(
+        &self,
+        user: &UserRecord,
+        roles: Vec<String>,
+        perm_names: Vec<String>,
+        session_id: Option<&str>,
+    ) -> Result<LoginResult> {
+        let user_id = user.id.to_string();
+        let token = self.jwt.issue_with_options(
+            &user_id,
+            &user.username,
+            roles.clone(),
+            perm_names,
+            session_id.map(str::to_owned),
+        )?;
+        Ok(LoginResult {
+            token,
+            user_id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            roles,
+            session_id: session_id.and_then(|id| id.parse().ok()),
+        })
+    }
+
+    /// The pipeline over this service's tables: lockout, password state, MFA.
+    #[cfg(feature = "login-pipeline")]
+    async fn sign_in(&self, username: &str, password: &str) -> Result<SignedIn> {
+        self.ensure_password_login_allowed()?;
+        let username = username.trim();
+        let outcome = self
+            .pipeline()
+            .password_login(username, password, None)
+            .await
+            .map_err(Self::login_error)?;
+        Ok(match outcome {
+            LoginOutcome::Granted { .. } => {
+                SignedIn::Done(self.load_active_user_by_name(username).await?)
+            }
+            LoginOutcome::NeedsFactor {
+                pending_token,
+                missing,
+            } => SignedIn::NeedsFactor {
+                pending_token,
+                missing,
+            },
+            LoginOutcome::PasswordChangeRequired { reason } => {
+                SignedIn::PasswordChangeRequired { reason }
+            }
+            LoginOutcome::NeedsEnrollment { missing } => {
+                return Err(LoginStepRequired::NeedsEnrollment { missing }.into());
+            }
+            LoginOutcome::Locked { until } => return Err(Self::locked_error(until)),
+        })
+    }
+
+    /// Sign in with a username and password and issue the token.
+    ///
+    /// A sign-in that needs a second factor or a password change is refused
+    /// with a typed [`LoginStepRequired`] error rather than issued a token;
+    /// [`login_step`](Self::login_step) reports those as answers. A refused
+    /// credential is [`KirinoError::AuthenticationFailed`] — one error for an
+    /// unknown account and a wrong password alike — and a locked account gets
+    /// the limiter's own message.
+    pub async fn login(&self, username: &str, password: &str) -> Result<LoginResult> {
+        // The pipeline path: the historical result for a finished sign-in, a
+        // typed error for a stop.
+        #[cfg(feature = "login-pipeline")]
+        {
+            match self.login_step(username, password).await? {
+                LoginStep::Complete(result) => Ok(result),
+                LoginStep::NeedsFactor {
+                    pending_token,
+                    missing,
+                } => Err(LoginStepRequired::NeedsFactor {
+                    pending_token,
+                    missing,
+                }
+                .into()),
+                LoginStep::PasswordChangeRequired { reason } => {
+                    Err(LoginStepRequired::PasswordChangeRequired { reason }.into())
+                }
+            }
+        }
+        // The legacy direct path for builds without the pipeline.
+        #[cfg(not(feature = "login-pipeline"))]
+        {
+            self.ensure_password_login_allowed()?;
+            let username = username.trim();
+            self.rate_limiter.check_and_record_failure(username).await?;
+
+            let user = self.authenticate_user(username, password).await?;
+            let user_id = user.id.to_string();
+            let (roles, perm_names) = self.fetch_user_roles_and_perms(&user_id).await?;
+            self.issue_login(&user, roles, perm_names, None).await
+        }
+    }
+
+    /// Run one password sign-in and report how far it got.
+    ///
+    /// [`LoginStep::Complete`] is what [`login`](Self::login) returns; the
+    /// other two are the stops [`login`](Self::login) raises as
+    /// [`LoginStepRequired`], here as answers a sign-in UI can act on: prompt
+    /// for a factor and call [`continue_login`](Self::continue_login), or
+    /// mint the change-only session the reason asks for.
+    ///
+    /// # Errors
+    ///
+    /// As [`login`](Self::login) — a refused credential, a lock, a store
+    /// that could not be reached — plus [`LoginStepRequired::NeedsEnrollment`]
+    /// for an account that cannot meet a `Required` factor policy.
+    #[cfg(feature = "login-pipeline")]
+    pub async fn login_step(&self, username: &str, password: &str) -> Result<LoginStep> {
+        match self.sign_in(username, password).await? {
+            SignedIn::Done(user) => {
+                let (roles, perm_names) = self
+                    .fetch_user_roles_and_perms(&user.id.to_string())
+                    .await?;
+                Ok(LoginStep::Complete(
+                    self.issue_login(&user, roles, perm_names, None).await?,
+                ))
+            }
+            SignedIn::NeedsFactor {
+                pending_token,
+                missing,
+            } => Ok(LoginStep::NeedsFactor {
+                pending_token,
+                missing,
+            }),
+            SignedIn::PasswordChangeRequired { reason } => {
+                Ok(LoginStep::PasswordChangeRequired { reason })
+            }
+        }
+    }
+
+    /// Finish a sign-in that stopped at [`LoginStep::NeedsFactor`].
+    ///
+    /// The pending token is single-use; a wrong proof is an authentication
+    /// failure that does **not** consume it, so the client retries with the
+    /// same token. When the policy needs more than one factor the answer is
+    /// [`LoginStep::NeedsFactor`] again, under a **new** token.
+    ///
+    /// The session is the plain one [`login`](Self::login) issues: a
+    /// server-side session is not created on this path.
+    ///
+    /// # Errors
+    ///
+    /// [`KirinoError::AuthenticationFailed`] for a wrong proof or an unknown,
+    /// spent or expired token; the lockout message while the account is
+    /// blocked.
+    #[cfg(feature = "login-pipeline")]
+    pub async fn continue_login(
+        &self,
+        pending_token: &str,
+        factor: &Presented,
+        proof: &str,
+        hop: Option<&str>,
+    ) -> Result<LoginStep> {
+        self.ensure_password_login_allowed()?;
+        match self
+            .pipeline()
+            .complete_login(pending_token, factor, proof, hop)
+            .await
+            .map_err(Self::login_error)?
+        {
+            FactorOutcome::Granted { account, .. } => {
+                let user = self.load_active_user_by_name(&account).await?;
+                let (roles, perm_names) = self
+                    .fetch_user_roles_and_perms(&user.id.to_string())
+                    .await?;
+                Ok(LoginStep::Complete(
+                    self.issue_login(&user, roles, perm_names, None).await?,
+                ))
+            }
+            FactorOutcome::NeedMore {
+                pending_token,
+                missing,
+                ..
+            } => Ok(LoginStep::NeedsFactor {
+                pending_token,
+                missing,
+            }),
+        }
     }
 
     async fn fetch_user_roles_and_perms(
@@ -829,33 +1451,6 @@ where
         Ok((roles, perm_names))
     }
 
-    pub async fn login(&self, username: &str, password: &str) -> Result<LoginResult> {
-        self.ensure_password_login_allowed()?;
-        let username = username.trim();
-        self.rate_limiter.check_and_record_failure(username).await?;
-
-        let user = self.authenticate_user(username, password).await?;
-        let user_id = user.id.to_string();
-        let (roles, perm_names) = self.fetch_user_roles_and_perms(&user_id).await?;
-
-        let token = self.jwt.issue_with_options(
-            &user_id,
-            &user.username,
-            roles.clone(),
-            perm_names,
-            None,
-        )?;
-
-        Ok(LoginResult {
-            token,
-            user_id,
-            username: user.username.clone(),
-            display_name: user.display_name.clone(),
-            roles,
-            session_id: None,
-        })
-    }
-
     /// Finish a sign-in whose identity was proven elsewhere.
     ///
     /// The single entry every externally-authenticated sign-in goes through
@@ -885,26 +1480,8 @@ where
         let (roles, perm_names) = self
             .fetch_user_roles_and_perms(&user.id.to_string())
             .await?;
-
-        let token = self.jwt.issue_with_options(
-            &user.id.to_string(),
-            &user.username,
-            roles.clone(),
-            perm_names,
-            None,
-        )?;
-
-        Ok(CompletedLogin {
-            login: LoginResult {
-                token,
-                user_id: user.id.to_string(),
-                username: user.username.clone(),
-                display_name: user.display_name.clone(),
-                roles,
-                session_id: None,
-            },
-            method,
-        })
+        let login = self.issue_login(&user, roles, perm_names, None).await?;
+        Ok(CompletedLogin { login, method })
     }
 
     /// [`complete_login`](Self::complete_login) with a server-side session.
@@ -928,38 +1505,10 @@ where
         SM: crate::rbac::session::SessionManager<StringSubject>,
     {
         let user = self.load_active_user(user_id).await?;
-        let (roles, perm_names) = self
-            .fetch_user_roles_and_perms(&user.id.to_string())
+        let (login, session) = self
+            .finish_with_session(&user, session_mgr, session_ttl)
             .await?;
-
-        let active_roles: HashSet<String> = roles.iter().cloned().collect();
-        let subject = StringSubject::new(user.id.to_string());
-        let session = session_mgr
-            .create_session(&subject, active_roles, session_ttl)
-            .await?;
-
-        let token = self.jwt.issue_with_options(
-            &user.id.to_string(),
-            &user.username,
-            roles.clone(),
-            perm_names,
-            Some(session.id.to_string()),
-        )?;
-
-        Ok((
-            CompletedLogin {
-                login: LoginResult {
-                    token,
-                    user_id: user.id.to_string(),
-                    username: user.username.clone(),
-                    display_name: user.display_name.clone(),
-                    roles,
-                    session_id: Some(session.id),
-                },
-                method,
-            },
-            session,
-        ))
+        Ok((CompletedLogin { login, method }, session))
     }
 
     /// Resolve a user id to an **active** account, or refuse.
@@ -1012,6 +1561,22 @@ where
         true
     }
 
+    /// Change a password: verify the current one, store the new one.
+    ///
+    /// With the login pipeline (a default feature) the change runs through it:
+    /// a locked account is refused, a wrong current password counts against
+    /// the lockout (this path verifies a password, so it is a guessing oracle
+    /// like login and is counted the same way), the new one must pass the
+    /// kernel's strength rules, and the fresh hash is stored together with a
+    /// [`PasswordState::rotated`](crate::rbac::policy::PasswordState::rotated)
+    /// state, which is what an expiry policy measures from. Every session of
+    /// the account is revoked afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`KirinoError::Validation`] for a malformed id or a weak new password,
+    /// [`KirinoError::NotFound`] for no such account,
+    /// [`KirinoError::AuthenticationFailed`] for a wrong current password.
     pub async fn change_password(
         &self,
         user_id: &str,
@@ -1027,26 +1592,38 @@ where
             .await?
             .ok_or_else(|| KirinoError::NotFound("user not found".to_string()))?;
 
-        // An account with no local password is refused BY the verification,
-        // against the dummy hash — the same failed-verification answer and
-        // the same cost as a wrong old password, never an internal
-        // hash-format error from parsing the sentinel.
-        let current = if user.has_usable_password() {
-            user.password_hash.as_str()
-        } else {
-            Self::DUMMY_HASH
-        };
-        if !verify_password(old_password, current)? {
-            return Err(KirinoError::AuthenticationFailed.into());
+        #[cfg(feature = "login-pipeline")]
+        {
+            self.pipeline()
+                .change_password(&user.username, old_password, new_password, None)
+                .await
+                .map_err(Self::login_error)?;
+            self.jwt.revoke_all_for_user(user_id).await;
+            Ok(())
         }
 
-        validate_password(new_password)?;
+        #[cfg(not(feature = "login-pipeline"))]
+        {
+            // An account with no local password is refused BY the verification,
+            // against the dummy hash — the same failed-verification answer and
+            // the same cost as a wrong old password, never an internal
+            // hash-format error from parsing the sentinel.
+            let current = if user.has_usable_password() {
+                user.password_hash.as_str()
+            } else {
+                DUMMY_HASH
+            };
+            if !verify_password(old_password, current)? {
+                return Err(KirinoError::AuthenticationFailed.into());
+            }
 
-        let new_hash = hash_password(new_password)?;
-        self.jwt.revoke_all_for_user(user_id).await;
-        self.db.update_password(&uid, &new_hash).await
+            validate_password(new_password)?;
+
+            let new_hash = hash_password(new_password)?;
+            self.jwt.revoke_all_for_user(user_id).await;
+            self.db.update_password(&uid, &new_hash).await
+        }
     }
-
     pub async fn list_users(&self) -> Result<Vec<UserInfo>> {
         let users = self.db.list_users().await?;
         Ok(users.iter().map(UserRecord::to_public).collect())
@@ -1059,6 +1636,19 @@ where
         self.db.delete_user(&uid).await
     }
 
+    /// [`login`](Self::login) with a server-side session: the session is
+    /// created with the account's effective roles and bound into the token's
+    /// session claim.
+    ///
+    /// Runs the same login pipeline; a sign-in that needs a second factor or
+    /// a password change is refused with [`LoginStepRequired`] exactly as
+    /// [`login`](Self::login) refuses it. (A parked sign-in is finished
+    /// through [`continue_login`](Self::continue_login), which issues the
+    /// plain session; there is no session-bound variant of that step.)
+    ///
+    /// # Errors
+    ///
+    /// As [`login`](Self::login), plus whatever the session manager reports.
     pub async fn login_with_session<SM>(
         &self,
         username: &str,
@@ -1069,42 +1659,65 @@ where
     where
         SM: crate::rbac::session::SessionManager<StringSubject>,
     {
-        self.ensure_password_login_allowed()?;
-        let username_trimmed = username.trim();
-        self.rate_limiter
-            .check_and_record_failure(username_trimmed)
+        // The pipeline path.
+        #[cfg(feature = "login-pipeline")]
+        let user = match self.sign_in(username, password).await? {
+            SignedIn::Done(user) => user,
+            SignedIn::NeedsFactor {
+                pending_token,
+                missing,
+            } => {
+                return Err(LoginStepRequired::NeedsFactor {
+                    pending_token,
+                    missing,
+                }
+                .into())
+            }
+            SignedIn::PasswordChangeRequired { reason } => {
+                return Err(LoginStepRequired::PasswordChangeRequired { reason }.into())
+            }
+        };
+        // The legacy direct path for builds without the pipeline.
+        #[cfg(not(feature = "login-pipeline"))]
+        let user = {
+            self.ensure_password_login_allowed()?;
+            let username_trimmed = username.trim();
+            self.rate_limiter
+                .check_and_record_failure(username_trimmed)
+                .await?;
+            self.authenticate_user(username_trimmed, password).await?
+        };
+
+        self.finish_with_session(&user, session_mgr, session_ttl)
+            .await
+    }
+
+    /// Bind a server-side session for a proven account and issue the token
+    /// that carries it: the shared tail of every session-bound sign-in.
+    async fn finish_with_session<SM>(
+        &self,
+        user: &UserRecord,
+        session_mgr: &SM,
+        session_ttl: chrono::Duration,
+    ) -> Result<(LoginResult, crate::rbac::session::Session<StringSubject>)>
+    where
+        SM: crate::rbac::session::SessionManager<StringSubject>,
+    {
+        let (roles, perm_names) = self
+            .fetch_user_roles_and_perms(&user.id.to_string())
             .await?;
 
-        let user = self.authenticate_user(username_trimmed, password).await?;
-
-        let user_id = user.id.to_string();
-        let (roles, perm_names) = self.fetch_user_roles_and_perms(&user_id).await?;
-
         let active_roles: HashSet<String> = roles.iter().cloned().collect();
-        let subject = StringSubject::new(&user_id);
+        let subject = StringSubject::new(user.id.to_string());
         let session = session_mgr
             .create_session(&subject, active_roles, session_ttl)
             .await?;
 
-        let token = self.jwt.issue_with_options(
-            &user_id,
-            &user.username,
-            roles.clone(),
-            perm_names,
-            Some(session.id.to_string()),
-        )?;
-
-        Ok((
-            LoginResult {
-                token,
-                user_id,
-                username: user.username.clone(),
-                display_name: user.display_name.clone(),
-                roles,
-                session_id: Some(session.id),
-            },
-            session,
-        ))
+        let session_id = session.id.to_string();
+        let login = self
+            .issue_login(user, roles, perm_names, Some(&session_id))
+            .await?;
+        Ok((login, session))
     }
 
     pub async fn logout<SM>(&self, _user_id: &str, session_id: Uuid, session_mgr: &SM) -> Result<()>
@@ -1439,7 +2052,38 @@ mod tests {
         limiter.reset("user").await;
 
         // No bucket was ever created: Disabled means no bookkeeping at all.
-        assert!(limiter.entries.read().await.is_empty());
+        assert!(limiter.store.is_empty().await);
+    }
+
+    /// The limiter is a thin wrapper over its store: the call that reaches the
+    /// limit is counted (`Ok`), the store then reports the block, and the next
+    /// call surfaces the limiter's own message with the remaining time.
+    #[tokio::test]
+    async fn test_rate_limiter_is_its_store_under_the_limitters_message() {
+        let limiter = LoginRateLimiter::new(2, 300, 900);
+        let key = LockKey::account("alice");
+        limiter.check_and_record_failure("alice").await.unwrap();
+        limiter.check_and_record_failure("alice").await.unwrap();
+        assert!(matches!(
+            limiter.store.status(&key).await.unwrap(),
+            LockStatus::LockedUntil(_)
+        ));
+        let err = limiter
+            .check_and_record_failure("alice")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("too many login attempts, try again in"),
+            "{err}"
+        );
+        assert!(
+            err.contains("1200 seconds") || err.contains("1199 seconds"),
+            "the whole window plus lockout is what remains: {err}"
+        );
+        limiter.reset("ALICE").await;
+        assert_eq!(limiter.store.status(&key).await.unwrap(), LockStatus::Clear);
+        assert!(limiter.check_and_record_failure("alice").await.is_ok());
     }
 
     #[cfg(all(feature = "auth-password", feature = "auth-jwt"))]
@@ -1778,7 +2422,7 @@ mod tests {
             // cheaper hash each break one of the two halves.
             assert_eq!(
                 verify_probe::take(),
-                vec![Service::DUMMY_HASH.to_owned()],
+                vec![DUMMY_HASH.to_owned()],
                 "exactly one verification, against the dummy hash"
             );
         }
@@ -1808,7 +2452,7 @@ mod tests {
                 "a real Argon2id hash: {}",
                 checked[0]
             );
-            assert_ne!(checked[0], Service::DUMMY_HASH);
+            assert_ne!(checked[0], DUMMY_HASH);
         }
 
         #[tokio::test]
@@ -1834,7 +2478,7 @@ mod tests {
                 ),
                 "expected AuthenticationFailed, got {refused}"
             );
-            assert_eq!(verify_probe::take(), vec![Service::DUMMY_HASH.to_owned()]);
+            assert_eq!(verify_probe::take(), vec![DUMMY_HASH.to_owned()]);
         }
 
         #[tokio::test]
@@ -1930,6 +2574,323 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.login.user_id, user.id.to_string());
+        }
+    }
+
+    /// The service's own login path runs through the pipeline: the three
+    /// answers of `login_step`, the typed errors `login` raises for them, the
+    /// parked sign-in finished, and the password state written by a change.
+    #[cfg(all(
+        feature = "login-pipeline",
+        feature = "auth-password",
+        feature = "auth-jwt"
+    ))]
+    mod login_pipeline {
+        use crate::{
+            database::memory::InMemoryUserDatabase,
+            rbac::{
+                permission::Permission,
+                policy::{
+                    InMemoryPasswordStateStore, PasswordChangeReason, PasswordPolicy,
+                    PasswordState, PasswordStateStore,
+                },
+                session::InMemorySessionManager,
+                store::memory::InMemoryAssignmentStore,
+                subject::StringSubject,
+            },
+            service::login::pipeline::{Factor, MfaRequirement, Policy, Presented},
+        };
+
+        use super::*;
+
+        const PASSWORD: &str = "Password123!";
+        const TOTP: &str = "123456";
+
+        type Service = AuthService<
+            InMemoryUserDatabase,
+            Permission,
+            InMemoryAssignmentStore<StringSubject, Permission>,
+        >;
+
+        fn make_auth() -> Service {
+            AuthService::new(
+                InMemoryUserDatabase::new(),
+                "test-secret-that-is-at-least-32-bytes-long",
+                24,
+                build_default_engine(),
+                "admin",
+                "viewer",
+            )
+            .unwrap()
+        }
+
+        /// The host's `mfa_factors` table and TOTP verifier: one account, one code.
+        struct Totp;
+
+        #[async_trait::async_trait]
+        impl pipeline::FactorSource for Totp {
+            async fn enabled_factors(&self, account: &str) -> Result<Vec<Factor>> {
+                Ok(match account {
+                    "alice" => vec![Factor::Otp],
+                    _ => Vec::new(),
+                })
+            }
+            async fn verify_factor(
+                &self,
+                _account: &str,
+                factor: &Presented,
+                proof: &str,
+            ) -> Result<bool> {
+                Ok(matches!(factor, Presented::Otp) && proof == TOTP)
+            }
+        }
+
+        fn two_factor() -> (MfaRequirement, Arc<dyn pipeline::FactorSource>) {
+            (
+                MfaRequirement::Required(Policy::all([Factor::Password, Factor::Otp]).unwrap()),
+                Arc::new(Totp),
+            )
+        }
+
+        fn pending() -> Arc<dyn ConsumableStore<JourneyRecord>> {
+            Arc::new(crate::auth::store::MemoryConsumableStore::new())
+        }
+
+        /// The three answers of `login_step`, one per branch: a plain account
+        /// completes; an account under a second-factor policy parks; an
+        /// account with a stale or bootstrap password is told to change it.
+        #[tokio::test]
+        async fn login_step_reports_the_three_branches() {
+            // Complete.
+            let auth = make_auth();
+            let user = auth.register("alice", PASSWORD, None).await.unwrap();
+            let LoginStep::Complete(result) = auth.login_step("alice", PASSWORD).await.unwrap()
+            else {
+                panic!("a plain account completes");
+            };
+            assert_eq!(result.user_id, user.id.to_string());
+
+            // NeedsFactor.
+            let (requirement, factors) = two_factor();
+            let auth = make_auth().with_mfa(requirement, factors, pending());
+            auth.register("alice", PASSWORD, None).await.unwrap();
+            let step = auth.login_step("alice", PASSWORD).await.unwrap();
+            let LoginStep::NeedsFactor { missing, .. } = &step else {
+                panic!("an account with an enabled factor parks: {step:?}");
+            };
+            assert_eq!(*missing, vec![Factor::Otp]);
+
+            // PasswordChangeRequired.
+            let states = Arc::new(InMemoryPasswordStateStore::new());
+            let auth = make_auth()
+                .with_password_policy(PasswordPolicy::default())
+                .with_password_state_store(states.clone());
+            let user = auth.register("alice", PASSWORD, None).await.unwrap();
+            states
+                .put(&user.username, PasswordState::initial(Utc::now()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                auth.login_step("alice", PASSWORD).await.unwrap(),
+                LoginStep::PasswordChangeRequired {
+                    reason: PasswordChangeReason::InitialPassword,
+                }
+            ));
+        }
+
+        /// `login` keeps its contract — one finished result or an error — and
+        /// the error is typed, so a caller can tell a stop from a refusal.
+        #[tokio::test]
+        async fn login_refuses_with_a_typed_error_when_a_step_is_required() {
+            let (requirement, factors) = two_factor();
+            let auth = make_auth().with_mfa(requirement, factors, pending());
+            auth.register("alice", PASSWORD, None).await.unwrap();
+
+            let err = auth.login("alice", PASSWORD).await.unwrap_err();
+            let Some(LoginStepRequired::NeedsFactor { missing, .. }) =
+                err.downcast_ref::<LoginStepRequired>()
+            else {
+                panic!("expected a typed NeedsFactor, got {err}");
+            };
+            assert_eq!(missing.clone(), vec![Factor::Otp]);
+            assert!(
+                !err.to_string().contains("pending"),
+                "the token is not in the error's Display: {err}"
+            );
+
+            let states = Arc::new(InMemoryPasswordStateStore::new());
+            let auth = make_auth()
+                .with_password_policy(PasswordPolicy::new(false, Some(30)))
+                .with_password_state_store(states.clone());
+            let user = auth.register("bob", PASSWORD, None).await.unwrap();
+            states
+                .put(
+                    &user.username,
+                    PasswordState::rotated(Utc::now() - chrono::Duration::days(31)),
+                )
+                .await
+                .unwrap();
+            let err = auth.login("bob", PASSWORD).await.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<LoginStepRequired>(),
+                Some(LoginStepRequired::PasswordChangeRequired {
+                    reason: PasswordChangeReason::Expired {
+                        age_days: 31,
+                        max_age_days: 30
+                    }
+                })
+            ));
+            // And a wrong password is still the historical refusal, not a stop.
+            let err = auth.login("bob", "wrong").await.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<KirinoError>(),
+                Some(KirinoError::AuthenticationFailed)
+            ));
+        }
+
+        /// A parked sign-in is finished through `continue_login`, with the
+        /// token single-use, and a wrong proof leaves it parked.
+        #[tokio::test]
+        async fn continue_login_finishes_a_parked_sign_in() {
+            let (requirement, factors) = two_factor();
+            let auth = make_auth().with_mfa(requirement, factors, pending());
+            let user = auth.register("alice", PASSWORD, None).await.unwrap();
+
+            let LoginStep::NeedsFactor { pending_token, .. } =
+                auth.login_step("alice", PASSWORD).await.unwrap()
+            else {
+                panic!("alice has an enabled factor");
+            };
+            let wrong = auth
+                .continue_login(&pending_token, &Presented::Otp, "000000", None)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                wrong.downcast_ref::<KirinoError>(),
+                Some(KirinoError::AuthenticationFailed)
+            ));
+            let LoginStep::Complete(result) = auth
+                .continue_login(&pending_token, &Presented::Otp, TOTP, None)
+                .await
+                .unwrap()
+            else {
+                panic!("the right code completes the journey");
+            };
+            assert_eq!(result.user_id, user.id.to_string());
+            assert!(!result.token.is_empty());
+            let claims = auth.verify_token(&result.token).await.unwrap();
+            assert_eq!(claims.user_id, user.id.to_string());
+
+            // The token is spent.
+            let replay = auth
+                .continue_login(&pending_token, &Presented::Otp, TOTP, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                replay.downcast_ref::<KirinoError>(),
+                Some(KirinoError::AuthenticationFailed)
+            ));
+        }
+
+        /// An account that cannot meet a `Required` policy is an error for the
+        /// host to resolve, not a step for the client.
+        #[tokio::test]
+        async fn an_uncharted_account_under_a_required_policy_is_a_typed_error() {
+            let (requirement, factors) = two_factor();
+            let auth = make_auth().with_mfa(requirement, factors, pending());
+            auth.register("bob", PASSWORD, None).await.unwrap(); // no factor for bob
+            let err = auth.login_step("bob", PASSWORD).await.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<LoginStepRequired>(),
+                Some(LoginStepRequired::NeedsEnrollment { missing }) if *missing == vec![Factor::Otp]
+            ));
+        }
+
+        /// `change_password` goes through the pipeline too: it records the
+        /// rotated state (what an expiry policy measures from), retires the
+        /// old password at once, and is gated by the lockout.
+        #[tokio::test]
+        async fn change_password_records_a_rotated_state_and_is_gated_by_the_lockout() {
+            let states = Arc::new(InMemoryPasswordStateStore::new());
+            let auth = make_auth().with_password_state_store(states.clone());
+            let user = auth.register("alice", PASSWORD, None).await.unwrap();
+            states
+                .put(&user.username, PasswordState::initial(Utc::now()))
+                .await
+                .unwrap();
+
+            auth.change_password(&user.id.to_string(), PASSWORD, "NewPassword456!")
+                .await
+                .unwrap();
+            let after = states.get(&user.username).await.unwrap().unwrap();
+            assert!(!after.is_initial(), "{after:?}");
+            assert!(auth.login("alice", PASSWORD).await.is_err());
+            assert!(auth.login("alice", "NewPassword456!").await.is_ok());
+
+            // Lockout: a wrong current password counts, and once the budget is
+            // spent even the right one is refused by the lock.
+            let auth = make_auth()
+                .with_password_state_store(states.clone())
+                .with_rate_limiter(LoginRateLimiter::new(2, 300, 900));
+            let user = auth.register("carol", PASSWORD, None).await.unwrap();
+            for _ in 0..2 {
+                let _ = auth
+                    .change_password(&user.id.to_string(), "wrong", "NewPassword456!")
+                    .await;
+            }
+            let err = auth
+                .change_password(&user.id.to_string(), PASSWORD, "NewPassword456!")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("too many login attempts"), "{err}");
+        }
+
+        /// Two services over one lockout store are two replicas: a lock earned
+        /// through one is seen by the other.
+        #[tokio::test]
+        async fn a_lockout_travels_between_services_sharing_a_store() {
+            let shared: Arc<dyn pipeline::LockoutStore> =
+                Arc::new(pipeline::InMemoryLockoutStore::new());
+            let a = make_auth().with_lockout_store(Arc::clone(&shared));
+            let b = make_auth().with_lockout_store(Arc::clone(&shared));
+            a.register("alice", PASSWORD, None).await.unwrap();
+            for _ in 0..5 {
+                assert!(a.login("alice", "wrong").await.is_err());
+            }
+            let err = b.login("alice", PASSWORD).await.unwrap_err().to_string();
+            assert!(err.contains("too many login attempts"), "{err}");
+        }
+
+        /// A registration records the rotated state, so an expiry policy
+        /// measures from the day the password was chosen.
+        #[tokio::test]
+        async fn registration_records_a_rotated_password_state() {
+            let states = Arc::new(InMemoryPasswordStateStore::new());
+            let auth = make_auth().with_password_state_store(states.clone());
+            let user = auth.register("alice", PASSWORD, None).await.unwrap();
+            let state = states.get(&user.username).await.unwrap().expect("recorded");
+            assert!(!state.is_initial());
+            assert_eq!(state.age_days(Utc::now()), 0);
+        }
+
+        /// `login_with_session` runs the same pipeline: a second-factor
+        /// account is refused with the typed error, never handed a session.
+        #[tokio::test]
+        async fn login_with_session_refuses_a_parked_sign_in() {
+            let (requirement, factors) = two_factor();
+            let auth = make_auth().with_mfa(requirement, factors, pending());
+            auth.register("alice", PASSWORD, None).await.unwrap();
+            let mgr: InMemorySessionManager<StringSubject, Permission> =
+                InMemorySessionManager::new(InMemoryAssignmentStore::new());
+            let err = auth
+                .login_with_session("alice", PASSWORD, &mgr, chrono::Duration::minutes(1))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<LoginStepRequired>(),
+                Some(LoginStepRequired::NeedsFactor { .. })
+            ));
         }
     }
 
