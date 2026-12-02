@@ -115,9 +115,15 @@
 //! moves to `jiff` with that wave; changing the type here alone would split the
 //! crate's notion of an instant in two.
 
+// The canonical encoder and its helpers live in [`super::seal`] because the
+// seal is what the default build needs; they are re-exported here so the
+// `audit::chain::*` paths that predate the split keep resolving.
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
 
+pub use super::seal::{
+    canonical_bytes, chain_hash, hash_hex, seal_from_bytes, truncate_to_stored_precision,
+};
 use super::{seal::CHAIN_HASH_LEN, AuditEntry};
 
 /// The outcome of verifying a record range against the chain.
