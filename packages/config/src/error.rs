@@ -13,6 +13,11 @@ pub enum Source {
     Env,
     /// The schema's declared default.
     Default,
+    /// Nothing supplies the key: no file entry, no environment variable, and
+    /// no declared default. The caller's own `unwrap_or` fallback serves it.
+    /// This is the shape worth seeing in a provenance table — a knob nobody
+    /// configured and nothing defaults — so it is listed, not skipped.
+    Absent,
 }
 
 impl Source {
@@ -23,6 +28,7 @@ impl Source {
             Self::File => "file",
             Self::Env => "env",
             Self::Default => "default",
+            Self::Absent => "absent",
         }
     }
 }

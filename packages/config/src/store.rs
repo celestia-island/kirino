@@ -626,18 +626,24 @@ impl ConfigStore {
     }
 
     /// The provenance table a `/api/health` endpoint can publish: key, kind,
-    /// source — never a value.
+    /// source — never a value. Every declared key appears exactly once. A key
+    /// the file, the environment and the schema's default all leave unset is
+    /// reported as [`Source::Absent`] rather than skipped: that is the knob
+    /// nobody configured, which is precisely what an operator reading the
+    /// table after a rollout needs to see.
     #[must_use]
     pub fn provenance(&self) -> Vec<(&'static str, Kind, Source)> {
         let guard = self.snapshot();
         self.schema
             .keys()
             .iter()
-            .filter_map(|spec| {
-                guard
+            .map(|spec| {
+                let source = guard
                     .sources
                     .get(spec.path())
-                    .map(|source| (spec.path(), spec.kind(), *source))
+                    .copied()
+                    .unwrap_or(Source::Absent);
+                (spec.path(), spec.kind(), source)
             })
             .collect()
     }
@@ -776,4 +782,47 @@ mod startup_notice_tests {
     // asserting "no subscriber" in this process would be flaky by
     // construction — and a recording subscriber here would prove nothing
     // about `load()`, which it would not drive.
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::{ConfigStore, Kind, Source};
+
+    fn schema() -> crate::Schema {
+        crate::Schema::new(vec![
+            crate::KeySpec::plain("a.from_file"),
+            crate::KeySpec::plain("a.with_default").default_value("d"),
+            crate::KeySpec::plain("a.absent"),
+            crate::KeySpec::secret("s.absent_secret"),
+        ])
+    }
+
+    /// Every declared key appears exactly once, in schema order, and a key
+    /// nothing supplies is reported as Absent rather than skipped — the
+    /// unconfigured knob is the one an operator needs to see.
+    #[test]
+    fn every_declared_key_is_listed_and_unsupplied_ones_read_absent() {
+        let dir = std::env::temp_dir().join(format!("kirino-provenance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let file = dir.join("p.toml");
+        std::fs::write(&file, "[a]\nfrom_file = \"x\"\n").expect("write");
+        let store = ConfigStore::builder()
+            .schema(schema())
+            .file(&file)
+            .load()
+            .expect("load");
+        let by_key = store.provenance();
+        assert_eq!(by_key.len(), 4, "one row per declared key: {by_key:?}");
+        assert_eq!(by_key[0], ("a.from_file", Kind::Plain, Source::File));
+        assert_eq!(by_key[1], ("a.with_default", Kind::Plain, Source::Default));
+        assert_eq!(by_key[2], ("a.absent", Kind::Plain, Source::Absent));
+        assert_eq!(by_key[3], ("s.absent_secret", Kind::Secret, Source::Absent));
+    }
+
+    /// The stable spelling `/api/health` publishes.
+    #[test]
+    fn absent_reads_absent() {
+        assert_eq!(Source::Absent.as_str(), "absent");
+    }
 }
