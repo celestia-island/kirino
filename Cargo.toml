@@ -143,6 +143,11 @@ required-features = ["auth-password"]
 name = "login_pipeline_pg"
 required-features = ["login-lockout-db"]
 
+# The dynamic layer is off by default, so this one names it explicitly.
+[[example]]
+name = "dynamic_throttle"
+required-features = ["rbac-dynamic"]
+
 [workspace.dependencies]
 kirino-envelope = { path = "packages/envelope", version = "0.9" }
 

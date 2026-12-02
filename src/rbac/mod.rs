@@ -33,6 +33,10 @@ pub mod prelude {
         domain::{DomainMatch, DomainScope, TaskDomain},
         metrics::{ActionCategory, ActionRequest, ActionSensitivity},
         policy::{default_dynamic_policy, DynamicPolicy},
+        throttle::{
+            InMemoryRateLimitStore, KeyMode, RateDecision, RateKey, RateLimitStore, RatePolicy,
+            ThrottleEnforcer, ThrottleOutcome,
+        },
         trust::{
             InMemoryTrustScoreStore, TrustDecayHandle, TrustDecayWorker, TrustScore,
             TrustScoreStore,

@@ -87,7 +87,9 @@ pub enum Strategy {
     /// rate-limit, so an unenforced value means unthrottled access. The value
     /// comes from policy data and is neither validated nor bounded here; the
     /// default L3 value of 30/min has no derivation recorded in the repository
-    /// (basis to be confirmed with security review).
+    /// (basis to be confirmed with security review). The enforcing side is
+    /// [`ThrottleEnforcer`](super::throttle::ThrottleEnforcer), which folds this
+    /// number into a 60-second budget and changes neither it nor its provenance.
     Throttle { max_rate_per_min: u32 },
     /// Deny unless a human confirms out of band. The verdict stays
     /// `allowed: false`; this crate provides no confirmation channel, so the
