@@ -724,6 +724,9 @@ impl ThrottleEnforcer {
             // `RapidDenials` and every operator query key on this field.
             granted: false,
             created_at: verdict.timestamp,
+            // The seal is assigned by the sink that appends it (the in-memory
+            // one leaves it `None`); a producer never invents a chain link.
+            seal: None,
             verdict: Some(AuditVerdict {
                 autonomy_level: format!("{}", verdict.autonomy_level),
                 risk_score: verdict.risk_score,
