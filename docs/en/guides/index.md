@@ -9,6 +9,7 @@
 - [Installation](./installation.md)
 - [RBAC Core Concepts](./concepts.md)
 - [Glossary](./glossary.md)
+- [Durable Login State](./durable-login-state.md)
 
 ### System
 - [System Overview](../system/overview.md)

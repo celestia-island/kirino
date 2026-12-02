@@ -67,6 +67,15 @@ auth-mfa = ["auth-password"]
 # downstream that upgrades inherits the capability; needs the password hasher
 # and the MFA policy machinery.
 login-pipeline = ["auth-password", "auth-mfa"]
+# PostgreSQL backends for the login pipeline's two stateful ports: the
+# lockout counter (`DbLockoutStore`) and the password state
+# (`DbPasswordStateStore`). This is what makes "reject after N failures" and
+# "rotate the password every M days" hold across replicas and restarts; the
+# in-memory implementations behind `login-pipeline` alone are per process.
+# Kept out of `store-db` on purpose: that feature is the single-use
+# credential store, and a deployment that needs one does not necessarily
+# need the other (and vice versa).
+login-lockout-db = ["login-pipeline", "dep:lacrymira", "dep:lacrymira-pg"]
 auth-dpop = ["auth-jwt", "dep:base64"]
 auth-mtls = ["dep:base64"]
 
@@ -128,6 +137,10 @@ required-features = ["auth-password", "auth-jwt"]
 [[example]]
 name = "password_policy"
 required-features = ["auth-password"]
+
+[[example]]
+name = "login_pipeline_pg"
+required-features = ["login-lockout-db"]
 
 [workspace.dependencies]
 kirino-envelope = { path = "packages/envelope", version = "0.9" }
