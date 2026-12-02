@@ -17,6 +17,11 @@ pub enum Source {
     /// no declared default. The caller's own `unwrap_or` fallback serves it.
     /// This is the shape worth seeing in a provenance table — a knob nobody
     /// configured and nothing defaults — so it is listed, not skipped.
+    ///
+    /// A required key reaches here only when the schema also declares no
+    /// default for it; a `required()` key WITH a default resolves to
+    /// [`Source::Default`] first (the default step runs before the required
+    /// check), and a required key with neither fails the load outright.
     Absent,
 }
 
