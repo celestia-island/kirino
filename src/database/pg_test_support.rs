@@ -22,6 +22,44 @@ use lacrymira_pg::PgExecutor;
 
 use crate::database::raw;
 
+/// A one-shot latch a test arms to make the store fail at a chosen point.
+///
+/// Only compiled for tests: the production path never consults it, so the
+/// rollback it lets a test observe is the rollback the real method performs.
+#[derive(Default)]
+pub(crate) struct AnchorFault {
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl AnchorFault {
+    /// Arms the fault for the next attempt.
+    pub(crate) fn trigger(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the fault is armed (it is not consumed: a test wants a
+    /// deterministic failure for as long as it is set).
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Clone for AnchorFault {
+    fn clone(&self) -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(self.is_armed()),
+        }
+    }
+}
+
+impl std::fmt::Debug for AnchorFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnchorFault")
+            .field("armed", &self.is_armed())
+            .finish()
+    }
+}
+
 /// One process-wide lock every database test in the crate takes first.
 ///
 /// Tests run in parallel threads and share one database, and `setup_schema`
@@ -66,27 +104,118 @@ pub(crate) fn database_url() -> String {
     url
 }
 
-/// Fails unless `url` names a loopback host.
+/// Fails unless **every** host `url` names is a loopback address.
+///
+/// A PostgreSQL URL can name hosts in two ways, and both are checked:
+///
+/// - the authority, which may be a comma-separated list of
+///   `host[:port]` entries (`postgres://u@h1:5432,h2:5432/db`) - every entry
+///   must be loopback, not just the first;
+/// - query parameters `host` / `hostaddr`, which can add or override hosts
+///   (`postgres://u@127.0.0.1/db?host=db.internal`) - a non-loopback value is
+///   refused even when the authority looks local.
+///
+/// Anything this cannot parse is refused too: the guard exists to stop the
+/// suite from truncating the wrong database, so "not understood" must fail
+/// closed rather than be allowed through.
 fn assert_loopback_url(url: &str) {
-    let Some((_, rest)) = url.split_once("://") else {
-        panic!("DATABASE_URL {url:?} is not a URL with a scheme");
-    };
-    // Strip any userinfo before the host, then the port and path after it.
-    let host_port = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        // Bracketed IPv6 literal, e.g. `[::1]:5432`.
-        rest.split_once(']')
-            .unwrap_or_else(|| panic!("DATABASE_URL {url:?} has an unterminated IPv6 literal"))
-            .0
-    } else {
-        host_port.split([':', '/', '?']).next().unwrap_or_default()
+    let hosts = hosts_of(url);
+    assert!(
+        !hosts.is_empty(),
+        "DATABASE_URL {url:?} names no host that could be checked; refusing to run"
+    );
+    for host in &hosts {
+        assert!(
+            is_loopback_host(host),
+            "DATABASE_URL {url:?} names host {host:?}; these tests truncate tables and only run \
+             against a loopback instance (127.0.0.1, localhost or ::1). Refusing to touch a \
+             remote database."
+        );
+    }
+}
+
+/// Whether `host` is a loopback address or name.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Every host named by `url`, from the authority list and from the `host` /
+/// `hostaddr` query parameters.
+///
+/// # Panics
+///
+/// When the URL has no scheme, no authority, or an unterminated IPv6 literal -
+/// the cases where a host exists but cannot be read out, which must not be
+/// mistaken for "no remote host".
+fn hosts_of(url: &str) -> Vec<String> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        panic!("DATABASE_URL {url:?} is not a URL with a scheme; refusing to run");
     };
     assert!(
-        matches!(host, "127.0.0.1" | "localhost" | "::1"),
-        "DATABASE_URL {url:?} points at host {host:?}; these tests truncate tables and only run \
-         against a loopback instance (127.0.0.1, localhost or ::1). Refusing to touch a remote \
-         database."
+        scheme.starts_with("postgres"),
+        "DATABASE_URL {url:?} is not a PostgreSQL URL; refusing to run"
     );
+
+    // Split off the query string first: `?host=` can name a host of its own and
+    // must not be mistaken for part of the path.
+    let (authority_and_path, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    // Drop any userinfo, then the path.
+    let authority = authority_and_path
+        .rsplit_once('@')
+        .map_or(authority_and_path, |(_, authority)| authority);
+    let authority = authority.split('/').next().unwrap_or_default();
+    assert!(
+        !authority.is_empty(),
+        "DATABASE_URL {url:?} has no authority to read a host from; refusing to run"
+    );
+
+    let mut hosts = Vec::new();
+    for entry in authority.split(',') {
+        let entry = entry.trim();
+        assert!(
+            !entry.is_empty(),
+            "DATABASE_URL {url:?} has an empty host entry; refusing to run"
+        );
+        let host = if let Some(rest) = entry.strip_prefix('[') {
+            // Bracketed IPv6 literal, e.g. `[::1]:5432`.
+            rest.split_once(']')
+                .unwrap_or_else(|| {
+                    panic!("DATABASE_URL {url:?} has an unterminated IPv6 literal; refusing to run")
+                })
+                .0
+        } else {
+            // `host[:port]`; a bare `:5432` means "default host", which is not
+            // loopback unless EXPLICITLY said so elsewhere - refuse it.
+            match entry.split_once(':') {
+                Some((host, _port)) if !host.is_empty() => host,
+                Some(_) => panic!(
+                    "DATABASE_URL {url:?} names an empty host (default host); name it explicitly \
+                     so the loopback check can see it"
+                ),
+                None => entry,
+            }
+        };
+        hosts.push(host.to_string());
+    }
+
+    for pair in query.unwrap_or_default().split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "host" || key == "hostaddr" {
+            for host in value.split(',') {
+                assert!(
+                    !host.trim().is_empty(),
+                    "DATABASE_URL {url:?} has an empty {key} parameter; refusing to run"
+                );
+                hosts.push(host.trim().to_string());
+            }
+        }
+    }
+    hosts
 }
 
 /// Connects using [`database_url`], panicking with the URL on failure - a test
@@ -173,19 +302,40 @@ mod tests {
             "postgres://kirino:secret@localhost:5432/kirino_test",
             "postgres://kirino@[::1]:5432/kirino_test",
             "postgresql://127.0.0.1/kirino_test",
+            // Every host in a multi-host DSN is loopback.
+            "postgres://kirino@127.0.0.1:5432,localhost:5433/kirino_test",
+            // A loopback override cannot make a non-loopback authority safe,
+            // and a loopback one is fine either way.
+            "postgres://kirino@127.0.0.1/kirino_test?host=localhost",
         ] {
             super::assert_loopback_url(good);
         }
+    }
+
+    #[test]
+    fn database_url_rejects_non_loopback() {
         for bad in [
             "postgres://kirino@db.internal:5432/kirino_test",
             "postgres://kirino@10.1.2.3:5432/kirino_test",
             "postgres://kirino@0.0.0.0:5432/kirino_test",
             "postgres://kirino@[2001:db8::1]:5432/kirino_test",
+            // A later host in a multi-host DSN is still a host.
+            "postgres://kirino@127.0.0.1:5432,db.internal:5432/kirino_test",
+            // A query parameter can point the connection elsewhere entirely.
+            "postgres://kirino@127.0.0.1:5432/kirino_test?host=192.0.2.50",
+            "postgres://kirino@127.0.0.1:5432/kirino_test?hostaddr=192.0.2.50",
+            "postgres://kirino@127.0.0.1:5432/kirino_test?sslmode=disable&host=db.internal",
+            // Unparsable: refuse rather than guess.
+            "not-a-url",
+            "mysql://kirino@127.0.0.1/kirino_test",
+            "postgres:///kirino_test",
+            "postgres://kirino@:5432/kirino_test",
+            "postgres://kirino@[::1/kirino_test",
         ] {
             let panicked = std::panic::catch_unwind(|| super::assert_loopback_url(bad)).is_err();
             assert!(
                 panicked,
-                "{bad} names a non-loopback host and must be refused"
+                "{bad} must be refused by the loopback guard (it is either remote or unparsable)"
             );
         }
     }
