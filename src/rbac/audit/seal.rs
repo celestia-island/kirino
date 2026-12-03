@@ -8,11 +8,12 @@
 //! `cargo check` would not build. Nothing here is expensive: two 32-byte arrays
 //! and a `sha2` digest over bytes the caller already has.
 //!
-//! The *verifier* — [`verify_chain`](super::chain::verify_chain),
-//! [`ChainStatus`](super::chain::ChainStatus) and the walk that produces them —
-//! stays behind `audit-chain`, so a host that only records decisions and never
-//! audits them does not compile it. It is also the only part large enough to be
-//! worth gating.
+//! The *verifier* — [`verify_chain`](super::chain::verify_chain) and the walk
+//! that produces a verdict — stays behind `audit-chain`, so a host that only
+//! records decisions and never audits them does not compile it. The verdict
+//! types it returns ([`ChainStatus`] and [`ChainBreak`]) live here, because the
+//! `PersistentAuditStore` SPI names the status and that SPI must build without
+//! the feature that gates the walk.
 //!
 //! Read [`super::chain`] for the canonical byte form the digest covers and for
 //! **the boundary of what the chain proves**.
