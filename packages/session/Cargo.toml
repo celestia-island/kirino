@@ -40,7 +40,7 @@ hex = "^0.4"
 kirino = { path = "../..", version = "0.12", features = ["auth-oauth"], optional = true }
 # Session lifetimes read from one explicit configuration file. Optional so a
 # host that configures the session from the environment keeps its tree.
-kirino-config = { path = "../config", version = "0.9", optional = true }
+kirino-config = { path = "../config", version = "0.10", optional = true }
 rand = { version = "^0.10", optional = true }
 url = { version = "^2", optional = true }
 # Raw-SQL data access goes through the family data layer (lacrymira);
