@@ -34,6 +34,6 @@ npm = "0.12.0"
 
 [exempt.cargo]
 "packages/session" = "independent 0.8.x line by design since the 2026-11-03 PQ release (previously the 0.7.0 park; rationale in packages/session/Cargo.toml) — hardcoded version intentionally not tied to the root track"
-"packages/config" = "independent 0.9.x line: 0.9.1 replaces the age dependency with kirino-envelope (the already-published 0.9.0 manifest still names age) — hardcoded version intentionally not tied to the root track"
+"packages/config" = "independent 0.9.x line: 0.9.2 ships Absent provenance (kirino #246 — every declared key listed, unsupplied ones as absent) and the truthful startup notice (#245/#247); 0.9.1 had replaced the age dependency with kirino-envelope — hardcoded version intentionally not tied to the root track"
 "packages/envelope" = "independent 0.9.x line, first release: the family's own sealed-value envelope (X25519 + ChaCha20-Poly1305) replacing age — hardcoded version intentionally not tied to the root track"
 "packages/crypto" = "independent 0.1.x line, first release: the family's one crypto facade (classical, ShangMi behind a default-off feature, post-quantum slots) — hardcoded version intentionally not tied to the root track"
