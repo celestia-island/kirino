@@ -918,9 +918,25 @@ pub async fn finish(
         }
     }
 
-    // Identity: UserInfo when the provider has one, else a verified ID
-    // token. With neither there is nothing to key an account on.
-    let claims = if let Some(userinfo_url) = &meta.userinfo_url {
+    // Identity: a VERIFIED ID TOKEN when the host supplied keys and the
+    // provider minted one — local EdDSA verification, no extra round trip
+    // (2026-12-03 ayane: the family IdP sits behind a tunnel whose token
+    // and userinfo legs each cost seconds; the id_token lands in the SAME
+    // token response, so reading it here halves the callback). Otherwise
+    // UserInfo when the provider has one; with neither there is nothing to
+    // key an account on. Hosts that supply no keys keep the exact legacy
+    // shape.
+    let claims = if !id_token_keys.is_empty() && token.id_token.is_some() {
+        let (Some(issuer), true) = (&meta.issuer, !client.client_id().is_empty()) else {
+            return Err(CallbackProblem::TokenInvalid(
+                "ID token present but the provider metadata lacks an issuer".to_owned(),
+            ));
+        };
+        IdTokenVerifier::new(id_token_keys.to_vec(), issuer.clone(), client.client_id()).verify(
+            token.id_token.as_deref().expect("checked above"),
+            attempt.nonce.as_deref(),
+        )?
+    } else if let Some(userinfo_url) = &meta.userinfo_url {
         http.get_bearer(userinfo_url, &token.access_token)
             .await
             .map_err(|error| CallbackProblem::Transport(error.to_string()))?
@@ -1171,6 +1187,9 @@ mod tests {
         form_calls: Mutex<Vec<FormCall>>,
         json_calls: Mutex<Vec<(String, serde_json::Value)>>,
         bearer_calls: Mutex<Vec<(String, String)>>,
+        /// When set, the token response carries this `id_token` (the
+        /// verified-id-token path needs a minted one to read).
+        minted_id_token: Mutex<Option<String>>,
     }
 
     impl Scripted {
@@ -1179,6 +1198,7 @@ mod tests {
                 form_calls: Mutex::new(Vec::new()),
                 json_calls: Mutex::new(Vec::new()),
                 bearer_calls: Mutex::new(Vec::new()),
+                minted_id_token: Mutex::new(None),
             }
         }
     }
@@ -1193,7 +1213,11 @@ mod tests {
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
             ));
-            Ok(serde_json::json!({ "access_token": "at-1", "token_type": "Bearer" }))
+            let mut body = serde_json::json!({ "access_token": "at-1", "token_type": "Bearer" });
+            if let Some(id_token) = self.minted_id_token.lock().expect("lock").clone() {
+                body["id_token"] = serde_json::Value::String(id_token);
+            }
+            Ok(body)
         }
 
         async fn post_json(
@@ -2003,5 +2027,96 @@ mod tests {
         assert!(verifier
             .verify(&mint(&key, id_claims(exp, "other", "n-1")), Some("n-1"))
             .is_err());
+    }
+    #[tokio::test]
+    async fn a_verified_id_token_beats_the_userinfo_round_trip() {
+        // MUT:id-token-first — with keys supplied and an id_token minted, the
+        // identity is verified LOCALLY and the userinfo endpoint is never
+        // called (2026-12-03 ayane: each IdP leg crosses a tunnel that costs
+        // seconds; the id_token lands in the SAME token response, so reading
+        // it here halves the callback). The identity must be the JWT's own
+        // sub, not userinfo's.
+        let store = InMemoryLoginAttemptStore::new();
+        let http = Scripted::new();
+        let client = ClientAuth::Public {
+            client_id: "cid".to_owned(),
+        };
+        let attempt = begin(
+            &store,
+            "example-idp",
+            Some("/inbox".to_owned()),
+            Duration::minutes(5),
+        )
+        .await
+        .expect("begin");
+        let nonce = attempt.nonce.as_deref().expect("begin carries a nonce");
+        let key_seed = [7u8; 32];
+        let id_token = mint(
+            &key_seed,
+            id_claims(
+                (chrono::Utc::now() + chrono::Duration::minutes(5)).timestamp(),
+                "cid",
+                nonce,
+            ),
+        );
+        http.minted_id_token.lock().expect("lock").replace(id_token);
+
+        let login = finish(
+            &http,
+            &store,
+            &meta(),
+            &client,
+            &redirect(),
+            Callback::new(&query(&attempt.state), None, &[public_of(&key_seed)]),
+        )
+        .await
+        .expect("finish");
+        assert_eq!(login.identity.subject, "sub-9", "the JWT's own sub");
+        assert!(
+            http.bearer_calls.lock().expect("lock").is_empty(),
+            "userinfo must not be called when the id_token verified locally"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_keys_the_userinfo_path_still_answers() {
+        // Compat: a host that supplies NO keys keeps the exact legacy shape —
+        // the same minted id_token is ignored and userinfo answers.
+        let store = InMemoryLoginAttemptStore::new();
+        let http = Scripted::new();
+        let client = ClientAuth::Public {
+            client_id: "cid".to_owned(),
+        };
+        let attempt = begin(
+            &store,
+            "example-idp",
+            Some("/inbox".to_owned()),
+            Duration::minutes(5),
+        )
+        .await
+        .expect("begin");
+        let nonce = attempt.nonce.as_deref().expect("begin carries a nonce");
+        let key_seed = [7u8; 32];
+        http.minted_id_token.lock().expect("lock").replace(mint(
+            &key_seed,
+            id_claims(
+                (chrono::Utc::now() + chrono::Duration::minutes(5)).timestamp(),
+                "cid",
+                nonce,
+            ),
+        ));
+
+        let login = finish(
+            &http,
+            &store,
+            &meta(),
+            &client,
+            &redirect(),
+            Callback::new(&query(&attempt.state), None, &[]),
+        )
+        .await
+        .expect("finish");
+        assert_eq!(login.identity.subject, "sub-1", "userinfo's sub");
+        assert_eq!(http.bearer_calls.lock().expect("lock").len(), 1);
     }
 }
