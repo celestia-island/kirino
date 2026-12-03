@@ -20,10 +20,11 @@ pub mod seal;
 #[cfg(feature = "audit-chain")]
 pub mod chain;
 
-pub use seal::{AuditSeal, CHAIN_HASH_LEN, GENESIS_PREV_HASH};
-
-#[cfg(feature = "audit-chain")]
-pub use chain::{ChainBreak, ChainStatus};
+// `ChainStatus` / `ChainBreak` are re-exported from here unconditionally: the
+// `PersistentAuditStore` SPI (pulled in by `rbac-db-session` / `rbac-dynamic`)
+// names the status, and that SPI must compile without `audit-chain`. The
+// verifier in `chain` re-exports them too so its own paths keep resolving.
+pub use seal::{AuditSeal, ChainBreak, ChainStatus, CHAIN_HASH_LEN, GENESIS_PREV_HASH};
 
 type AlertHook = Box<dyn Fn(AuditAlert) + Send + Sync>;
 

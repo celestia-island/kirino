@@ -124,101 +124,14 @@ use chrono::{DateTime, TimeZone, Utc};
 pub use super::seal::{
     canonical_bytes, chain_hash, hash_hex, seal_from_bytes, truncate_to_stored_precision,
 };
-use super::{seal::CHAIN_HASH_LEN, AuditEntry};
+use super::AuditEntry;
 
-/// The outcome of verifying a record range against the chain.
+/// The chain's verdict and the reason it broke.
 ///
-/// Verdicts are local to the records that were checked. `Intact` over a filtered
-/// subset says every record *in that subset* matches its own digest and its
-/// neighbours; it does not say the log has no gaps outside the subset, and it
-/// cannot say the tail was not truncated. `Broken` names the first record where
-/// the chain stops adding up, which is what an investigator needs in order to
-/// bound the affected range.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChainStatus {
-    /// Every record checked matched its own digest and its predecessor's.
-    ///
-    /// The field carries its own scope, because each part of it limits what the
-    /// verdict covers.
-    Intact {
-        /// Sealed records verified, links included.
-        checked: u64,
-        /// Records in the range that carry no seal, older than the first sealed
-        /// record (unchained history from before chaining was enabled).
-        unsealed_before: u64,
-        /// Records in the range that carry no seal, newer than the last sealed
-        /// one.
-        unsealed_after: u64,
-        /// Whether the oldest sealed record is the first *chained* record of the
-        /// range (its `prev_hash` is the genesis digest).
-        ///
-        /// `false` is normal for a `since`-filtered verification: the range
-        /// starts mid-chain, and nothing about the records before it was checked.
-        scope_start_is_genesis: bool,
-        /// Whether the newest sealed record is the newest sealed record in the
-        /// whole log — i.e. the range was not truncated at its end.
-        ///
-        /// Always `true` for a verifier that cannot see what lies beyond the
-        /// range it was handed; store implementations and
-        /// [`crate::rbac::audit::AuditChainSink`] are responsible for answering
-        /// it honestly, and an empty result is `true` with `checked == 0`.
-        scope_end_is_head: bool,
-    },
-    /// The chain stops adding up at record `at_id`.
-    Broken {
-        /// Id of the record where the break was detected. When a record is
-        /// missing, this is the successor that should have pointed at it.
-        at_id: u64,
-        /// What was found instead of a consistent link.
-        reason: ChainBreak,
-    },
-}
-
-/// Why [`ChainStatus::Broken`] was reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChainBreak {
-    /// A record's content no longer hashes to the digest stored with it: fields
-    /// were edited after the record was sealed.
-    DigestMismatch,
-    /// A record does not point at its predecessor's digest: the predecessor was
-    /// deleted (the successor's back-pointer now dangles), a record was inserted
-    /// in front of it, or the back-pointer itself was rewritten.
-    MissingLink {
-        /// The `prev_hash` the record claims.
-        expected: [u8; CHAIN_HASH_LEN],
-        /// The predecessor's actual `entry_hash`.
-        found: [u8; CHAIN_HASH_LEN],
-    },
-    /// A record that is not first carries the genesis back-pointer, i.e. it
-    /// claims to start a chain although records precede it.
-    ///
-    /// The footprint of a chain restarted — or of history deleted in front of
-    /// it.
-    UnexpectedGenesis,
-    /// The range's first sealed record does not carry the genesis back-pointer,
-    /// so the run it starts has a predecessor outside the range.
-    ///
-    /// Either the caller filtered the range (`since`, `subject_id`) — in which
-    /// case the run is whole but its beginning was not verified — or the records
-    /// in front of it are gone. The two are indistinguishable from the range
-    /// alone, and the second is how a deletion looks, so the verdict is the
-    /// cautious one. An operator whose `since` filter produced this can say so;
-    /// the verifier will not say it for them.
-    UnanchoredRun,
-    /// A record inside or after the sealed part of the range carries no seal at
-    /// all.
-    ///
-    /// Either the seal columns were cleared, or records were appended by a path
-    /// that does not chain. Both mean the trail stops at this record, and an
-    /// `Intact` verdict over a range that ends this way would be false comfort:
-    /// whoever can delete rows can also blank two columns instead.
-    MissingSeal,
-    /// `since` is later than `until`, so there is no coherent range to verify.
-    ///
-    /// Reported as a break rather than as an empty `Intact` so an inverted query
-    /// cannot be quoted as a clean bill of health.
-    InvertedRange,
-}
+/// These two live in [`super::seal`] because `PersistentAuditStore`'s SPI
+/// names the status without the `audit-chain` feature being on; they are
+/// re-exported here so `audit::chain::*` paths keep resolving.
+pub use super::seal::{ChainBreak, ChainStatus};
 
 /// Verifies the chain over `entries`, oldest first.
 ///
@@ -369,7 +282,7 @@ mod tests {
     use super::*;
     use crate::rbac::audit::seal::{
         canonical_bytes, chain_hash, hash_hex, seal_from_bytes, truncate_to_stored_precision,
-        AuditSeal, GENESIS_PREV_HASH,
+        AuditSeal, CHAIN_HASH_LEN, GENESIS_PREV_HASH,
     };
     use crate::rbac::audit::{AuditSubScores, AuditVerdict};
 
