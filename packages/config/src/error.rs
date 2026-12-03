@@ -5,7 +5,13 @@ use std::path::PathBuf;
 
 /// Where a resolved value came from. Reported per key so an operator can see
 /// that a file edit actually took effect instead of guessing.
+///
+/// `#[non_exhaustive]` so that adding a source later (as 0.10.0 did with
+/// [`Source::Absent`]) stays a patch release: consumers branch on `as_str()`
+/// or carry a wildcard arm, and no exhaustive match downstream breaks. Read
+/// the spelling with [`Source::as_str`]; do not match the variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Source {
     /// The explicit configuration file.
     File,
