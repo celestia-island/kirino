@@ -79,7 +79,7 @@ Add kirino to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kirino = "0.11"
+kirino = "0.12"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```

@@ -33,7 +33,7 @@ says "never chained", not "verified".
 
 ```toml
 [dependencies]
-kirino = { version = "0.11", features = ["audit-db"] }
+kirino = { version = "0.12", features = ["audit-db"] }
 ```
 
 `audit-db` turns on `audit-chain` (the chain itself, pure logic over `sha2`) and

@@ -25,7 +25,7 @@ The `login-lockout-db` feature adds two PostgreSQL backends that close both:
 
 ```toml
 [dependencies]
-kirino = { version = "0.11", features = ["login-lockout-db"] }
+kirino = { version = "0.12", features = ["login-lockout-db"] }
 ```
 
 `login-lockout-db` turns on `login-pipeline` and brings `lacrymira` /
