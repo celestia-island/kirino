@@ -724,6 +724,22 @@ async fn an_empty_factor_is_refused() {
     let fixture = Fixture::with(&users);
 
     let pending = fixture.park(HERE, BOB).await;
+    // The POSITIVE control first: the same journey with a well-formed
+    // factor GRANTS — proving the pipeline and the verifier are live, so
+    // the empty-factor 401 below is discriminating (R10: the fixture's
+    // own whitelist answered the old assertion upstream of every guard).
+    let (status, granted_headers, _body) = post_json(
+        &fixture.app,
+        HERE,
+        routes::CONTINUE_LOGIN,
+        &format!(r#"{{"pending_token":"{pending}","factor":"otp","proof":"{TOTP}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        granted_headers.contains_key("authorization"),
+        "granted mints"
+    );
     let (status, headers, _body) = post_json(
         &fixture.app,
         HERE,
