@@ -103,9 +103,13 @@ mod tests {
                 AuthErrorCode::SessionInvalid,
                 401,
             ),
-            // The `Jwt` arm is covered by the compile-time exhaustiveness
-            // (jsonwebtoken's error type has no cheap public constructor
-            // to fixture; InvalidToken exercises the same member).
+            (
+                SessionError::Jwt(jsonwebtoken::errors::Error::from(
+                    jsonwebtoken::errors::ErrorKind::InvalidToken,
+                )),
+                AuthErrorCode::SessionInvalid,
+                401,
+            ),
             (
                 SessionError::Expired(chrono::Utc::now()),
                 AuthErrorCode::SessionExpired,
@@ -129,6 +133,12 @@ mod tests {
             ),
             (
                 SessionError::Other("odd".into()),
+                AuthErrorCode::SessionStoreUnavailable,
+                500,
+            ),
+            #[cfg(feature = "postgres")]
+            (
+                SessionError::Db(lacrymira::Error::NotFound),
                 AuthErrorCode::SessionStoreUnavailable,
                 500,
             ),
@@ -184,11 +194,17 @@ mod tests {
     #[test]
     fn the_re_exports_construct() {
         let store = InMemoryServerSessionStore::new();
-        drop(store);
+        let _as_trait: &dyn ServerSessionStore = &store;
         let manager = TokenManager::new(kirino_session::SessionConfig::new(
             "a-test-signing-secret-of sufficient length for the HS256 profile",
         ));
         drop(manager);
         let _policy = CookiePolicy::strict();
+        let _cookie: Option<SessionCookie> = None;
+        let _tokens: Option<SessionTokens> = None;
+        // CookieRefusal is a pass-through re-export (its mapping lands
+        // with A6) — referenced so its deletion reddens this test.
+        let _refused: Option<CookieRefusal> = None;
+        drop(store);
     }
 }
