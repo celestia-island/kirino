@@ -231,9 +231,10 @@ fn two_factor() -> MfaRequirement {
     MfaRequirement::Required(Policy::all([Factor::Password, Factor::Otp]).unwrap())
 }
 
-/// The change-password path charges the same bucket as the sign-in path,
-/// BEFORE it reads the credential: a flood of wrong current passwords locks
-/// the account, and the next attempt never reaches the verifier.
+/// The change-password path charges its OWN budget (the `pwdchange`
+/// namespace), BEFORE it reads the credential: a flood of wrong current
+/// passwords locks the change for the account, the next attempt never reaches
+/// the verifier, and the sign-in budget is untouched throughout.
 ///
 /// Negative control (applied and seen red): read the block, verify, then
 /// count - the sixth attempt still pays for a full verification.
@@ -349,6 +350,88 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         table.verify_calls(),
         verified_before,
         "a locked change-password attempt must not reach the verifier"
+    );
+}
+
+/// A parked change that completes clears the CHANGE budget, not the sign-in one.
+///
+/// An MFA account's change spends a change slot, parks for the factor, and
+/// completes in `complete_login` - a different method from the direct change.
+/// That fold used to release the SIGN-IN keys: it cleared a budget the journey
+/// never spent and left the change budget it did spend to expire on its own,
+/// so an account whose change budget had filled while parked could not change
+/// its password until the TTL passed, even holding the right old password and
+/// the factor. Completing the change must clear the change bucket and must not
+/// touch the sign-in one.
+///
+/// Negative control (applied and seen red): release the sign-in keys at the
+/// fold - `a parked change must NOT clear the sign-in budget` and the change
+/// bucket stays at its spent count.
+#[tokio::test]
+async fn a_completed_parked_change_clears_the_change_budget_not_the_sign_in_one() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // The change parks on the right password (which releases its own slot),
+    // and WHILE IT IS PARKED someone keeps guessing the old password: each
+    // wrong attempt spends a change slot, exactly as it would for a session
+    // holder trying to burn the budget.
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let token = change_token(parked).await;
+    for _ in 0..2 {
+        let _ = pipeline
+            .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+            .await;
+    }
+    let change_key = LockKey::scoped("pwdchange", "alice");
+    assert_eq!(
+        store.peek_failures(&change_key),
+        Some(2),
+        "two wrong current passwords spent two change slots while parked"
+    );
+
+    // Complete the change with the right factor: the fold must clear the
+    // change budget those guesses spent.
+    let done = pipeline
+        .complete_login(&token, &Presented::Otp, TOTP, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(done, FactorOutcome::PasswordChanged { .. }),
+        "the right proof writes the change: {done:?}"
+    );
+    assert_eq!(
+        store.peek_failures(&change_key),
+        None,
+        "a completed change must clear the change budget"
+    );
+    // No sign-in was attempted in this scenario, so the sign-in bucket is
+    // clear - and the fold must leave it that way rather than "releasing" it.
+    assert!(matches!(
+        store.status(&LockKey::account("alice"), Utc::now()).await,
+        Ok(LockStatus::Clear)
+    ));
+    // …and the change budget is usable again at once.
+    let again = pipeline
+        .change_password("alice", OTHER_PASSWORD, PASSWORD, None)
+        .await;
+    assert!(
+        matches!(again, Ok(PasswordChangeOutcome::NeedsFactor { .. })),
+        "the change budget is free again right after the fold, got {again:?}"
     );
 }
 

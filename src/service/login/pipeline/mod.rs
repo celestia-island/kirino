@@ -446,8 +446,12 @@ impl LoginPipeline {
     /// few wrong current passwords and lock the real owner out of signing in
     /// with the right one, and only a successful sign-in clears the sign-in
     /// bucket, so the owner could not recover by waiting either. Both buckets
-    /// live under the `pwdchange` namespace, so no change can ever touch a
-    /// sign-in slot.
+    /// live under the `pwdchange` namespace, so a change attempt can never
+    /// spend a sign-in slot. Recovery is kept apart too: a completed change
+    /// (directly, or in the fold of a parked one) clears the change budget and
+    /// never the sign-in one, and a successful sign-in clears the sign-in
+    /// budget and never the change one - so each budget is only ever cleared
+    /// by the kind of attempt that spent it, or by its own window passing.
     fn change_lock_keys(&self, account: &str, hop: Option<&str>) -> LockKeys {
         const NAMESPACE: &str = "pwdchange";
         let by_hop = match (self.lockout_scope, hop) {
@@ -804,13 +808,22 @@ impl LoginPipeline {
         let mut journey = record.rebuild(&self.acr_scale)?;
         match journey.verify(factor.clone(), &self.acr_scale) {
             Ok(JourneyOutcome::Done { amr, acr }) => {
-                self.release_attempt(&keys).await?;
                 match record.purpose() {
                     JourneyPurpose::Login => {
+                        self.release_attempt(&keys).await?;
                         self.record_grant(&account, &amr, &acr).await?;
                         Ok(FactorOutcome::Granted { account, amr, acr })
                     }
                     JourneyPurpose::PasswordChange { new_password_hash } => {
+                        // A completed change clears the CHANGE budget, not the
+                        // sign-in one: the two answer different questions
+                        // (see `change_lock_keys`), and a change that parked
+                        // for a factor may have spent several change slots
+                        // before this fold. Releasing the sign-in keys here
+                        // would clear a budget this journey never spent and
+                        // leave the one it did spend to expire on its own.
+                        self.release_attempt(&self.change_lock_keys(&account, hop))
+                            .await?;
                         self.credentials
                             .set_password(&account, new_password_hash, &PasswordState::rotated(now))
                             .await?;
