@@ -118,7 +118,7 @@ pub fn login_response(outcome: &LoginOutcome) -> LoginResponse {
             missing: missing.iter().map(|f| f.amr().to_owned()).collect(),
         },
         LoginOutcome::PasswordChangeRequired { reason } => LoginResponse::PasswordChangeRequired {
-            reason: format!("{reason:?}"),
+            reason: reason.to_string(),
         },
         LoginOutcome::Locked { until } => LoginResponse::Locked {
             until: until.to_rfc3339(),
@@ -203,6 +203,19 @@ mod tests {
         assert_eq!(refused.prose, "authentication failed");
     }
 
+    /// MUT:login-routes-pinned — the six routes verbatim (R1-a3-c: the
+    /// constants answer the family's /api/auth wire; a drifted path mounts
+    /// nothing).
+    #[test]
+    fn the_routes_are_pinned_verbatim() {
+        assert_eq!(routes::LOGIN, "/api/auth/login");
+        assert_eq!(routes::LOGIN_STEP, "/api/auth/login/begin");
+        assert_eq!(routes::CONTINUE_LOGIN, "/api/auth/login/continue");
+        assert_eq!(routes::LOGOUT, "/api/auth/logout");
+        assert_eq!(routes::WHOAMI, "/api/auth/whoami");
+        assert_eq!(routes::UNLOCK, "/api/auth/unlock");
+    }
+
     /// MUT:login-outcome-shaped — every outcome maps to the matching
     /// response variant, and the serde tag is the snake_case name.
     #[test]
@@ -232,6 +245,25 @@ mod tests {
                 // Rust Debug identifier (R1-a3-a S1: "Otp" was unparseable
                 // by any client).
                 assert_eq!(missing, &["otp".to_owned()]);
+            }
+            other => panic!("wrong shape: {other:?}"),
+        }
+        let until = login_response(&LoginOutcome::Locked {
+            until: chrono::Utc::now(),
+        });
+        match &until {
+            LoginResponse::Locked { until } => {
+                assert!(!until.is_empty(), "the RFC 3339 instant is carried");
+            }
+            other => panic!("wrong shape: {other:?}"),
+        }
+        let pc = login_response(&LoginOutcome::PasswordChangeRequired {
+            reason: kirino::service::login::pipeline::PasswordChangeReason::InitialPassword,
+        });
+        match &pc {
+            LoginResponse::PasswordChangeRequired { reason } => {
+                // The Display form (the wire), not the Debug identifier.
+                assert_eq!(reason, "initial_password");
             }
             other => panic!("wrong shape: {other:?}"),
         }

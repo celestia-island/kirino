@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import authErrorCodeSource from "./generated/AuthErrorCode.ts?raw";
+import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
@@ -54,8 +55,25 @@ describe("the auth-server vocabulary spelling", () => {
     expect(members).toEqual(expected);
   });
 
-  it("both auth-server bindings are re-exported from the package entry", () => {
+  it("all three auth-server bindings are re-exported from the package entry", () => {
     expect(indexSource).toContain('export type { AuthError } from "./generated/AuthError"');
     expect(indexSource).toContain('export type { AuthErrorCode } from "./generated/AuthErrorCode"');
+    expect(indexSource).toContain('export type { LoginResponse } from "./generated/LoginResponse"');
+  });
+
+  it("LoginResponse.ts keeps the outcome tag and the snake_case fields", () => {
+    // R1-a3-r1-b M8j: a fully mangled binding passed every suite — the
+    // outcome tag and the field names are the wire contract.
+    const src = loginResponseSource;
+    expect(src).toContain('"granted"');
+    expect(src).toContain('"needs_factor"');
+    expect(src).toContain("pending_token");
+    // The Refused variant NESTS the shared AuthError (one wire form per
+    // refusal concept) — the binding imports it rather than repeating
+    // code_path/http_status inline.
+    expect(src).toContain('import type { AuthError } from "./AuthError"');
+    expect(src).toContain("error: AuthError");
+    expect(src).not.toContain("pendingToken");
+    expect(src).not.toContain("codePath");
   });
 });
