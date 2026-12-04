@@ -35,6 +35,9 @@ pub mod routes {
 /// Map a pipeline refusal to the shared vocabulary.
 ///
 /// Every variant has a member; exhaustiveness is compiler checked. The
+/// mapping decides what the visitor sees: a wrong password answers 401
+/// opaque prose, a locked account answers 429, and infra faults answer
+/// 500 without blaming the visitor. The
 /// `Locked`/`InvalidPending` pair keeps the family's opacity law: how
 /// many attempts, or why a parked journey died, is nobody's business but
 /// the audit sink's (MUT:login-error-mapped).
@@ -53,7 +56,9 @@ pub fn login_error_code(err: &LoginError) -> AuthErrorCode {
     }
 }
 
-/// The outcome → response shape the wire answers with.
+/// The outcome → response shape the wire answers with: the shape the
+/// client switches on, where a granted login carries the proven methods
+/// and a parked login carries the pending token.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(
