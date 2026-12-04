@@ -711,14 +711,14 @@ async fn a_journey_parked_from_a_peer_completes_from_the_same_peer() {
     assert_eq!(body_json(&body)["username"], BOB);
 }
 
-/// MUT:factor-empty-refused — an EMPTY factor string is refused, not
-/// waved through. The mutation that bites: delete the `park` before the
-/// empty-factor leg (a spent token reddens for the token, never for the
-/// factor). The refusal itself is three-layer redundant — the journey's
-/// `NotInPolicy` refuses an empty factor name regardless of any handler
-/// arm — and R13 proved the assertion holds with every internal arm
-/// deleted, so this test pins the END-TO-END contract, not any single
-/// guard.
+/// MUT:factor-empty-refused — an EMPTY factor string cannot complete a
+/// journey. The refusal is THREE-LAYER redundant (R13/R14 mutation-proved:
+/// with every internal arm deleted the wire still answers 401) — the
+/// journey's `NotInPolicy`, the pipeline's `Claim::Lost`, and the fixture
+/// verifier each fail an empty factor closed. This test therefore pins the
+/// END-TO-END contract — 401 and no mint — rather than any single guard;
+/// the only mutations that reddens it break the token path or the
+/// positive control, and both are defects on their own.
 #[tokio::test]
 async fn an_empty_factor_is_refused() {
     let users = Users::new();
