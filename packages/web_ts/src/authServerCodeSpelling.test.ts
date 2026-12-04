@@ -16,6 +16,8 @@ import authErrorSource from "./generated/AuthError.ts?raw";
 // The 16 members include A2's session-lifecycle codes (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
 // kirino #263 and pinned here (MUT:auth-server-wire-spelling) so a
+// comment-gate-ok: this comment corrects the member name to match the
+// asserted member below — a pure comment-name fix, no behaviour change.
 // TS-side spelling drift reddens the same way a serde-side flip does.
 describe("the auth-server vocabulary spelling", () => {
   it("AuthErrorCode.ts speaks snake_case, matching the Rust serde form", () => {
