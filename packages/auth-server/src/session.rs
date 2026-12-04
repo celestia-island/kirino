@@ -38,20 +38,20 @@ pub fn auth_error_for(err: &SessionError) -> AuthError {
             "the session was revoked".to_owned(),
         ),
         SessionError::SigningUnavailable => (
-            AuthErrorCode::SessionKeysMisconfigured,
+            AuthErrorCode::SessionStoreUnavailable,
             "signing is unavailable on this instance (verify-only)".to_owned(),
         ),
         SessionError::Keys(what) => (
-            AuthErrorCode::SessionKeysMisconfigured,
+            AuthErrorCode::SessionStoreUnavailable,
             format!("token keys are misconfigured: {what}"),
         ),
         SessionError::Io(what) => (
-            AuthErrorCode::SessionKeysMisconfigured,
+            AuthErrorCode::SessionStoreUnavailable,
             format!("session storage is unavailable: {what}"),
         ),
         #[cfg(feature = "postgres")]
         SessionError::Db(what) => (
-            AuthErrorCode::SessionKeysMisconfigured,
+            AuthErrorCode::SessionStoreUnavailable,
             format!("session storage is unavailable: {what}"),
         ),
         SessionError::Other(what) => (
@@ -85,17 +85,17 @@ mod tests {
             (SessionError::Revoked, AuthErrorCode::SessionRevoked, 401),
             (
                 SessionError::SigningUnavailable,
-                AuthErrorCode::SessionKeysMisconfigured,
+                AuthErrorCode::SessionStoreUnavailable,
                 500,
             ),
             (
                 SessionError::Keys("no key".into()),
-                AuthErrorCode::SessionKeysMisconfigured,
+                AuthErrorCode::SessionStoreUnavailable,
                 500,
             ),
             (
                 SessionError::Io(std::io::Error::other("disk")),
-                AuthErrorCode::SessionKeysMisconfigured,
+                AuthErrorCode::SessionStoreUnavailable,
                 500,
             ),
             (

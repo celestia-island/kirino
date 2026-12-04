@@ -63,9 +63,13 @@ pub enum AuthErrorCode {
     SessionRevoked,
     /// A2: the session token is malformed or otherwise unverifiable.
     SessionInvalid,
-    /// A2: the deployment's token keys are misconfigured — a server-side
+    /// A2: the session store or its keys are broken — a server-side
     /// fault, not a visitor error.
-    SessionKeysMisconfigured,
+    SessionStoreUnavailable,
+    /// A2: an auth facility this instance legitimately lacks (a
+    /// verify-only token manager, an unconfigured ceremony) — 503, the
+    /// visitor should retry elsewhere, not retry here.
+    AuthFacilityUnavailable,
 }
 
 impl AuthErrorCode {
@@ -87,7 +91,8 @@ impl AuthErrorCode {
             Self::SessionExpired => "Auth.SessionExpired",
             Self::SessionRevoked => "Auth.SessionRevoked",
             Self::SessionInvalid => "Auth.SessionInvalid",
-            Self::SessionKeysMisconfigured => "Auth.SessionKeysMisconfigured",
+            Self::SessionStoreUnavailable => "Auth.SessionStoreUnavailable",
+            Self::AuthFacilityUnavailable => "Auth.AuthFacilityUnavailable",
         }
     }
 
@@ -104,7 +109,8 @@ impl AuthErrorCode {
             Self::PasskeyInvalid | Self::PasskeyAlreadyRegistered => 409,
             Self::TooManyAttempts => 429,
             Self::SessionExpired | Self::SessionRevoked | Self::SessionInvalid => 401,
-            Self::SessionKeysMisconfigured => 500,
+            Self::SessionStoreUnavailable => 500,
+            Self::AuthFacilityUnavailable => 503,
         }
     }
 }
@@ -171,7 +177,8 @@ mod tests {
         AuthErrorCode::SessionExpired,
         AuthErrorCode::SessionRevoked,
         AuthErrorCode::SessionInvalid,
-        AuthErrorCode::SessionKeysMisconfigured,
+        AuthErrorCode::SessionStoreUnavailable,
+        AuthErrorCode::AuthFacilityUnavailable,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -195,11 +202,12 @@ mod tests {
                 AuthErrorCode::SessionExpired => "session expired",
                 AuthErrorCode::SessionRevoked => "session revoked",
                 AuthErrorCode::SessionInvalid => "session invalid",
-                AuthErrorCode::SessionKeysMisconfigured => "session keys misconfigured",
+                AuthErrorCode::SessionStoreUnavailable => "session store unavailable",
+                AuthErrorCode::AuthFacilityUnavailable => "auth facility unavailable",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 15, "the vocabulary has 15 members");
+        assert_eq!(ALL.len(), 16, "the vocabulary has 16 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -251,9 +259,14 @@ mod tests {
             (AuthErrorCode::SessionRevoked, "Auth.SessionRevoked", 401),
             (AuthErrorCode::SessionInvalid, "Auth.SessionInvalid", 401),
             (
-                AuthErrorCode::SessionKeysMisconfigured,
-                "Auth.SessionKeysMisconfigured",
+                AuthErrorCode::SessionStoreUnavailable,
+                "Auth.SessionStoreUnavailable",
                 500,
+            ),
+            (
+                AuthErrorCode::AuthFacilityUnavailable,
+                "Auth.AuthFacilityUnavailable",
+                503,
             ),
         ];
         assert_eq!(
@@ -303,8 +316,12 @@ mod tests {
             (AuthErrorCode::SessionRevoked, "session_revoked"),
             (AuthErrorCode::SessionInvalid, "session_invalid"),
             (
-                AuthErrorCode::SessionKeysMisconfigured,
-                "session_keys_misconfigured",
+                AuthErrorCode::SessionStoreUnavailable,
+                "session_store_unavailable",
+            ),
+            (
+                AuthErrorCode::AuthFacilityUnavailable,
+                "auth_facility_unavailable",
             ),
         ];
         assert_eq!(expected.len(), ALL.len());
