@@ -34,8 +34,9 @@ pub enum AuthErrorCode {
     /// The account is unknown or disabled — same wire code family as
     /// [`AuthErrorCode::InvalidCredentials`], distinct path for auditing.
     UnknownAccount,
-    /// The password half is proven; a second factor is required and the
-    /// announced set rides alongside (`LoginPolicy` order).
+    /// The password half is proven; a second factor is required. The
+    /// announced set travels as a payload only from A3 on (the vocabulary
+    /// member stays unit-structured until then).
     SecondFactorRequired,
     /// The second factor was offered but did not verify — the password
     /// half is already proven, so the panel stays on the factor box.
