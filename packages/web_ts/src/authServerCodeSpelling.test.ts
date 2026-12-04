@@ -35,8 +35,16 @@ describe("the auth-server vocabulary spelling", () => {
     // R9-a1-r9-b M8a: a shrinking union passes a contains-guard — count
     // the members instead.
     const line = authErrorCodeSource.split("\n").find((l) => l.startsWith("export type AuthErrorCode"));
-    const members = (line?.match(/ \| /g)?.length ?? 0) + 1;
-    expect(members).toBe(11);
+    // SET EQUALITY, not a count (R9-a1-r9-b: a count-preserving duplicate
+    // alias lost a wire code while staying at 11 members).
+    const members = new Set((line?.split(" = ")[1] ?? "").split(" | ").map((v) => v.split('"').join("").replace(";", "").trim()));
+    const expected = new Set([
+      "invalid_credentials", "unknown_account", "second_factor_required",
+      "second_factor_invalid", "password_login_disabled", "mailbox_not_locked",
+      "mailbox_locked", "passkey_not_configured", "passkey_invalid",
+      "passkey_already_registered", "too_many_attempts",
+    ]);
+    expect(members).toEqual(expected);
   });
 
   it("both auth-server bindings are re-exported from the package entry", () => {
