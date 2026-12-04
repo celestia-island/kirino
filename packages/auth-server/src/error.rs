@@ -13,16 +13,26 @@ use serde::{Deserialize, Serialize};
 
 /// Every auth refusal the composition layer answers, with the HTTP status
 /// a REST mapping would use and the visitor-facing prose (en).
+///
+/// Scope note: the session-lifecycle/transport codes only one family emits
+/// (handoff/claim/identity/OAuth) join with A2/A5 — see the crate docs.
+/// `SecondFactorRequired` rides as a bare 401 code for now; carrying the
+/// announced factor set as a payload is an A3 decision (the vocabulary
+/// member deliberately stays unit-structured until then).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "../web_ts/src/generated/"))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "packages/web_ts/src/generated/")
+)]
+#[cfg_attr(feature = "ts", ts(rename_all = "snake_case"))]
 #[serde(rename_all = "snake_case")]
 pub enum AuthErrorCode {
     /// The credential pair did not match (deliberately opaque: never
     /// confirm which half was wrong).
     InvalidCredentials,
-    /// The account is unknown or disabled — same prose as
-    /// [`AuthErrorCode::InvalidCredentials`] on the wire.
+    /// The account is unknown or disabled — same wire code family as
+    /// [`AuthErrorCode::InvalidCredentials`], distinct path for auditing.
     UnknownAccount,
     /// The password half is proven; a second factor is required and the
     /// announced set rides alongside (`LoginPolicy` order).
@@ -71,8 +81,10 @@ impl AuthErrorCode {
     /// The HTTP status a REST mapping answers with.
     pub fn http_status(self) -> u16 {
         match self {
-            Self::InvalidCredentials | Self::UnknownAccount | Self::SecondFactorInvalid => 401,
-            Self::SecondFactorRequired => 401,
+            Self::InvalidCredentials
+            | Self::UnknownAccount
+            | Self::SecondFactorRequired
+            | Self::SecondFactorInvalid => 401,
             Self::PasswordLoginDisabled => 403,
             Self::MailboxNotLocked | Self::MailboxLocked => 409,
             Self::PasskeyNotConfigured => 501,
@@ -86,7 +98,10 @@ impl AuthErrorCode {
 /// every mountable endpoint answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "../web_ts/src/generated/"))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "packages/web_ts/src/generated/")
+)]
 pub struct AuthError {
     /// The machine code path (`Auth.InvalidCredentials`, …).
     pub code_path: String,
@@ -123,31 +138,126 @@ impl AuthError {
 mod tests {
     use super::*;
 
-    /// MUT:error-vocabulary-exhaustive — every code answers with a stable
-    /// path, a 4xx/5xx status and non-empty prose.
+    /// The complete vocabulary. Adding a variant without adding it here
+    /// reddens [`all_codes_are_pinned`] — a new refusal cannot slip in
+    /// silently (R1-a1-b M8e).
+    const ALL: &[AuthErrorCode] = &[
+        AuthErrorCode::InvalidCredentials,
+        AuthErrorCode::UnknownAccount,
+        AuthErrorCode::SecondFactorRequired,
+        AuthErrorCode::SecondFactorInvalid,
+        AuthErrorCode::PasswordLoginDisabled,
+        AuthErrorCode::MailboxNotLocked,
+        AuthErrorCode::MailboxLocked,
+        AuthErrorCode::PasskeyNotConfigured,
+        AuthErrorCode::PasskeyInvalid,
+        AuthErrorCode::PasskeyAlreadyRegistered,
+        AuthErrorCode::TooManyAttempts,
+    ];
+
+    /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
+    /// every enum variant appears here exactly once, and the exhaustive
+    /// match fails to compile until a new variant is named here too.
     #[test]
-    fn every_code_has_path_status_and_prose() {
-        const ALL: &[AuthErrorCode] = &[
-            AuthErrorCode::InvalidCredentials,
-            AuthErrorCode::UnknownAccount,
-            AuthErrorCode::SecondFactorRequired,
-            AuthErrorCode::SecondFactorInvalid,
-            AuthErrorCode::PasswordLoginDisabled,
-            AuthErrorCode::MailboxNotLocked,
-            AuthErrorCode::MailboxLocked,
-            AuthErrorCode::PasskeyNotConfigured,
-            AuthErrorCode::PasskeyInvalid,
-            AuthErrorCode::PasskeyAlreadyRegistered,
-            AuthErrorCode::TooManyAttempts,
-        ];
+    fn all_codes_are_pinned() {
         for code in ALL {
-            assert!(code.path().starts_with("Auth."), "{code:?} path");
-            assert!((400..=599).contains(&code.http_status()), "{code:?} status");
+            let label = match code {
+                AuthErrorCode::InvalidCredentials => "invalid credentials",
+                AuthErrorCode::UnknownAccount => "unknown account",
+                AuthErrorCode::SecondFactorRequired => "second factor required",
+                AuthErrorCode::SecondFactorInvalid => "second factor invalid",
+                AuthErrorCode::PasswordLoginDisabled => "password login disabled",
+                AuthErrorCode::MailboxNotLocked => "mailbox not locked",
+                AuthErrorCode::MailboxLocked => "mailbox locked",
+                AuthErrorCode::PasskeyNotConfigured => "passkey not configured",
+                AuthErrorCode::PasskeyInvalid => "passkey invalid",
+                AuthErrorCode::PasskeyAlreadyRegistered => "already registered",
+                AuthErrorCode::TooManyAttempts => "too many attempts",
+            };
+            assert!(!label.is_empty(), "{code:?}");
         }
+        assert_eq!(ALL.len(), 11, "the vocabulary has 11 members");
+    }
+
+    /// MUT:error-path-per-member — every member's path and status is
+    /// pinned VERBATIM; a wrong-but-plausible name or an in-range but
+    /// wrong status reddens (R1-a1-b M8c/M8d).
+    #[test]
+    fn every_path_and_status_is_pinned_verbatim() {
+        let expected = [
+            (
+                AuthErrorCode::InvalidCredentials,
+                "Auth.InvalidCredentials",
+                401,
+            ),
+            (AuthErrorCode::UnknownAccount, "Auth.UnknownAccount", 401),
+            (
+                AuthErrorCode::SecondFactorRequired,
+                "Auth.SecondFactorRequired",
+                401,
+            ),
+            (
+                AuthErrorCode::SecondFactorInvalid,
+                "Auth.SecondFactorInvalid",
+                401,
+            ),
+            (
+                AuthErrorCode::PasswordLoginDisabled,
+                "Auth.PasswordLoginDisabled",
+                403,
+            ),
+            (
+                AuthErrorCode::MailboxNotLocked,
+                "Auth.MailboxNotLocked",
+                409,
+            ),
+            (AuthErrorCode::MailboxLocked, "Auth.MailboxLocked", 409),
+            (
+                AuthErrorCode::PasskeyNotConfigured,
+                "Auth.PasskeyNotConfigured",
+                501,
+            ),
+            (AuthErrorCode::PasskeyInvalid, "Auth.PasskeyInvalid", 409),
+            (
+                AuthErrorCode::PasskeyAlreadyRegistered,
+                "Auth.PasskeyAlreadyRegistered",
+                409,
+            ),
+            (AuthErrorCode::TooManyAttempts, "Auth.TooManyAttempts", 429),
+        ];
+        assert_eq!(
+            expected.len(),
+            ALL.len(),
+            "the pin table covers every member"
+        );
+        for (code, path, status) in expected {
+            assert_eq!(code.path(), path, "{code:?}");
+            assert_eq!(code.http_status(), status, "{code:?}");
+        }
+    }
+
+    /// MUT:error-wire-spelling — the serde form is snake_case; dropping
+    /// the attribute would silently flip the wire spelling to
+    /// `InvalidCredentials` (R1-a1-b M8b). Pinned by executed round-trip.
+    #[test]
+    fn the_wire_spelling_is_snake_case() {
+        let json = serde_json::to_string(&AuthErrorCode::InvalidCredentials).expect("serialize");
+        assert_eq!(json, "\"invalid_credentials\"");
+        let back: AuthErrorCode =
+            serde_json::from_str("\"passkey_already_registered\"").expect("deserialize");
+        assert_eq!(back, AuthErrorCode::PasskeyAlreadyRegistered);
+    }
+
+    /// MUT:error-assembly — `AuthError::new` carries the code's own path
+    /// and status (never a hardcoded default).
+    #[test]
+    fn assembly_carries_the_code_not_a_default() {
         let err = AuthError::new(AuthErrorCode::PasskeyAlreadyRegistered, "already enrolled");
         assert_eq!(err.code_path, "Auth.PasskeyAlreadyRegistered");
         assert_eq!(err.http_status, 409);
         assert_eq!(err.prose, "already enrolled");
+        let other = AuthError::new(AuthErrorCode::TooManyAttempts, "slow down");
+        assert_eq!(other.http_status, 429);
     }
 
     /// MUT:opaque-pair-failure — the canonical pair failure states the
@@ -159,7 +269,9 @@ mod tests {
         let err = AuthError::invalid_credentials();
         assert_eq!(err.code_path, "Auth.InvalidCredentials");
         assert_eq!(err.prose, "address or password is wrong");
+        // Neither half may be named as THE failing one.
         assert!(!err.prose.contains("password does not match"));
         assert!(!err.prose.contains("unknown account"));
+        assert!(!err.prose.contains("wrong password"));
     }
 }

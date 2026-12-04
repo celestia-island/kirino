@@ -11,8 +11,15 @@
 //! * (follow-ups) mountable endpoints over `AuthService`, the session store
 //!   plumbing, the passkey roster, cookie/CSRF.
 //!
-//! The crate depends on the protocol cores and adds **no** new cryptography.
-//! Everything crossing to the UI is exported through ts-rs (`ts` feature).
+//! ## Vocabulary scope
+//!
+//! [`AuthErrorCode`] covers the SHARED refusal tree both families answer
+//! today (credentials, second factor, mailbox lock, passkey, rate limit).
+//! The session-lifecycle/transport codes only one family emits (ayane's
+//! `HandoffInvalid` / `Claim*` / `IdentityUnknown` / `OAuth*`, chest's
+//! `Required` / `Store`) join with the A2/A5 work packages that produce
+//! them — they are per-consumer today by design, and the enum admits them
+//! additively.
 
 pub mod error;
 
