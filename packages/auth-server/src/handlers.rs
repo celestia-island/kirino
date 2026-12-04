@@ -26,11 +26,30 @@
 //! `{code_path, http_status, prose}` — and the status is the code's
 //! [`AuthErrorCode::http_status`](crate::AuthErrorCode::http_status), never a
 //! number decided at the call site.
+//!
+//! ## The hop is the transport's, on both login legs
+//!
+//! A parked journey is bound to the client hop the password step parked it
+//! under, and the factor step must continue from that same hop. Both legs
+//! therefore take the hop from **one** place — [`hop_of`] over the
+//! connection's peer address — never from the body: a body field is what the
+//! caller says about itself, so a caller that varies it would get a fresh
+//! lockout budget per value (see `LockoutScope::AccountAndHop`) and could
+//! then complete a journey parked under a hop it does not own.
+//!
+//! The consequence, which a host must honour: the router carries
+//! `ConnectInfo<SocketAddr>`, so it has to be served through
+//! `into_make_service_with_connect_info::<SocketAddr>()` rather than a bare
+//! `into_make_service()`. And the peer is the **socket** peer — behind a
+//! reverse proxy every request carries the proxy's address, so a deployment in
+//! that shape must terminate per-client state at the proxy or extend
+//! [`hop_of`] deliberately; `X-Forwarded-For` is not trusted here, because it
+//! is a header the client writes.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -108,6 +127,13 @@ impl AuthState {
 ///
 /// A host may nest it under its own prefix; the paths here are the family's
 /// `/api/auth/...` wire verbatim.
+///
+/// The login legs read `ConnectInfo<SocketAddr>`, so the router must be
+/// served through `into_make_service_with_connect_info::<SocketAddr>()`; a
+/// bare `into_make_service()` answers every login with a `500` (the missing
+/// request extension's rejection), never a silent sign-in with an empty hop.
+/// The tests pin both halves: the happy path under the connect-info service,
+/// and that `500` for a router mounted without it.
 pub fn router(state: Arc<AuthState>) -> Router {
     Router::new()
         .route(routes::LOGIN, post(login))
@@ -119,24 +145,34 @@ pub fn router(state: Arc<AuthState>) -> Router {
         .with_state(state)
 }
 
+/// The client hop both login legs carry: the connection peer (a parked
+/// journey must continue from the same hop the password step parked it
+/// under — X-Forwarded-For is NOT trusted, only the socket peer).
+fn hop_of(addr: Option<SocketAddr>) -> Option<String> {
+    addr.map(|a| a.to_string())
+}
+
 // ── the wire requests ──────────────────────────────────────────────
 
 /// `POST /api/auth/login`: the password step.
+///
+/// No hop field: the hop is the transport's (see [`hop_of`]). A body that
+/// still carries one is not refused — an unknown field is ignored by serde,
+/// so an old client keeps working — it simply has no effect.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginParams {
     /// The account, in whatever spelling the host's verifier expects.
     pub address: String,
     /// The secret presented.
     pub password: String,
-    /// The client hop the parked journey is bound to. A deployment that
-    /// counts per hop must fill this from the transport layer it trusts;
-    /// the body value is only what an unmediated caller says about itself.
-    #[serde(default)]
-    pub hop: Option<String>,
 }
 
 /// `POST /api/auth/login/begin` and `POST /api/auth/login/continue`: the
 /// factor step (the external-proof continuation is the same call).
+///
+/// No hop field either, and for the same reason: the continuation is checked
+/// against the hop the password step parked under, and only the transport
+/// knows what that hop is now.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FactorParams {
     /// The token the parked journey was handed out under.
@@ -171,10 +207,26 @@ pub struct WhoAmI {
 // ── handlers ───────────────────────────────────────────────────────
 
 /// The password step: one pipeline call, then the mapping.
-async fn login(State(state): State<Arc<AuthState>>, Json(params): Json<LoginParams>) -> Response {
+///
+/// The hop is the connection's both times, so the record a parked journey
+/// carries and the hop its continuation is checked against come from the same
+/// source and can only differ when the request really did arrive from
+/// elsewhere:
+///
+/// - [`login`] parks the journey under the peer it arrived from;
+/// - [`factor_step`] continues it under the peer it arrives from *now*;
+/// - a body field would make both caller-chosen. A caller could then park
+///   under one value and complete under another, and — with a hop-scoped
+///   lockout — buy a fresh budget per value.
+async fn login(
+    State(state): State<Arc<AuthState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(params): Json<LoginParams>,
+) -> Response {
+    let hop = hop_of(Some(addr));
     let outcome = state
         .pipeline
-        .password_login(&params.address, &params.password, params.hop.as_deref())
+        .password_login(&params.address, &params.password, hop.as_deref())
         .await;
     match outcome {
         Ok(outcome) => {
@@ -193,28 +245,42 @@ async fn login(State(state): State<Arc<AuthState>>, Json(params): Json<LoginPara
 /// The factor step.
 async fn login_step(
     State(state): State<Arc<AuthState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(params): Json<FactorParams>,
 ) -> Response {
-    factor_step(state, params).await
+    factor_step(state, addr, params).await
 }
 
-/// The external-proof continuation — the same call and the same mapping as
-/// the factor step, so the two paths cannot drift apart.
+/// The external-proof continuation — the same call, the same hop and the
+/// same mapping as the factor step, so the two paths cannot drift apart.
 async fn continue_login(
     State(state): State<Arc<AuthState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(params): Json<FactorParams>,
 ) -> Response {
-    factor_step(state, params).await
+    factor_step(state, addr, params).await
 }
 
 /// The one factor-step implementation behind both routes.
-async fn factor_step(state: Arc<AuthState>, params: FactorParams) -> Response {
+///
+/// The hop comes from the transport here too, and that is the point: it is
+/// the value the pipeline compares against the record parked by [`login`]. A
+/// journey parked from one peer and presented from another is
+/// `LoginError::InvalidPending` (and the presented token burns with it) —
+/// the check the `None` leg could never make.
+async fn factor_step(state: Arc<AuthState>, addr: SocketAddr, params: FactorParams) -> Response {
     let Some(factor) = presented(&params.factor) else {
         return refusal(factor_invalid());
     };
+    let hop = hop_of(Some(addr));
     match state
         .pipeline
-        .complete_login(&params.pending_token, &factor, &params.proof, None)
+        .complete_login(
+            &params.pending_token,
+            &factor,
+            &params.proof,
+            hop.as_deref(),
+        )
         .await
     {
         Ok(FactorOutcome::Granted { account, amr, acr }) => {
@@ -391,9 +457,13 @@ fn presented(factor: &str) -> Option<Presented> {
 
 /// Mint the access token a grant answers with.
 ///
-/// `sub` is a v5 UUID folded from the account as the host spelled it, so one
-/// account keeps one stable subject across restarts and replicas (a random
-/// one per grant would make every session a different principal).
+/// `sub` is a v5 UUID folded from the account, so one account keeps one
+/// stable subject across restarts and replicas (a random one per grant would
+/// make every session a different principal). The fold is the authority: the
+/// factor path passes `FactorOutcome::Granted`'s `account` here, which is the
+/// record's account rather than this request's, and both must land on the
+/// same `sub` or one account would hold two subjects depending on how it
+/// signed in.
 fn mint(state: &AuthState, subject: &str) -> Result<String, SessionError> {
     let claims = TokenClaims::new(
         Uuid::new_v5(&Uuid::NAMESPACE_OID, subject.as_bytes()),
