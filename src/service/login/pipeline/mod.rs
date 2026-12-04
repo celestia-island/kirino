@@ -788,10 +788,15 @@ impl LoginPipeline {
         // A parked CHANGE is also refused while the account's SIGN-IN budget is
         // locked. Counting stays apart - a wrong factor on a change never
         // spends a sign-in slot - but the check reads both: the sign-in lock
-        // is the account's last door, and someone who got a change parked
-        // before it closed must not finish it with a stolen factor while the
+        // is the account's last door, and someone who got a change parked on
+        // the old password must not finish it with a stolen factor while the
         // owner is locked out. This mirrors the sign-in side, where a parked
         // factor step is refused once the account is locked.
+        //
+        // The refusal is terminal for the pending token: it was claimed above,
+        // before this check, and a `Locked` answer re-issues nothing (unlike a
+        // `Rejected` one, which hands back a fresh token). The user who hits it
+        // waits out the sign-in window and starts the change again.
         let sign_in_keys = match record.purpose() {
             JourneyPurpose::Login => None,
             JourneyPurpose::PasswordChange { .. } => Some(self.lock_keys(&account, hop)),

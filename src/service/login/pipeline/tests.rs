@@ -503,8 +503,9 @@ async fn a_wrong_factor_on_a_parked_change_spends_the_change_budget() {
 ///
 /// Counting is apart - a wrong factor on a change spends a change slot - but
 /// the check reads the sign-in lock too. Someone who got a change parked
-/// before the account was locked must not finish it with a stolen factor while
-/// the owner is locked out; the sign-in lock is the account's last door, and
+/// before the account was locked (which takes the old password) must not finish
+/// it with a stolen factor while the owner is locked out; the sign-in lock is
+/// the account's last door, and
 /// the sign-in side already refuses a parked factor step under it.
 ///
 /// Negative control (applied and seen red): drop the sign-in read for a change
