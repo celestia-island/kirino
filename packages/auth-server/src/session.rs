@@ -84,6 +84,11 @@ mod tests {
             ),
             (SessionError::Revoked, AuthErrorCode::SessionRevoked, 401),
             (
+                SessionError::SigningUnavailable,
+                AuthErrorCode::SessionKeysMisconfigured,
+                500,
+            ),
+            (
                 SessionError::Keys("no key".into()),
                 AuthErrorCode::SessionKeysMisconfigured,
                 500,
