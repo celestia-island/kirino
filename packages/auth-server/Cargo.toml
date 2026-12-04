@@ -14,8 +14,11 @@ default = []
 ts = ["dep:ts-rs", "kirino/ts"]
 
 [dependencies]
-# The protocol cores this crate composes (used from A2 on).
-kirino = { path = "../..", version = "0.12" }
+# The protocol cores this crate composes - OPTIONAL (the session/ts
+# precedent): nothing references `kirino::` until the A2 session plumbing
+# lands, and an unconditional dep would force every consumer to build all
+# of kirino's default dependencies for a serde-only crate today.
+kirino = { path = "../..", version = "0.12", optional = true }
 serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
 

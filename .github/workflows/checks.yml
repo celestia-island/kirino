@@ -52,6 +52,7 @@ jobs:
         # new type whose binding was never committed — shows up here.
         run: |
           cargo test -p kirino --lib --features ts export_bindings
+          cargo test -p kirino-auth-server --features ts export_bindings
           git diff --exit-code --stat -- packages/web_ts/src/generated
           test -z "$(git ls-files --others --exclude-standard -- packages/web_ts/src/generated)"
           # A type exported without `export_to` lands at the crate root instead.

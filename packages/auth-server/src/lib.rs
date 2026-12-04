@@ -1,7 +1,7 @@
 //! # kirino-auth-server
 //!
 //! The auth **composition layer** (2026-12-04 ruling): the protocol cores in
-//! [`kirino::auth`] are complete but publish no routes, no wire error codes
+//! `kirino::auth` are complete but publish no routes, no wire error codes
 //! and no session plumbing — every downstream (chest, ayane) re-implemented
 //! its own. This crate owns that composition:
 //!
