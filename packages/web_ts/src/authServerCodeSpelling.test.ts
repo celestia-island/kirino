@@ -11,6 +11,7 @@
 import { describe, expect, it } from "vitest";
 import authErrorCodeSource from "./generated/AuthErrorCode.ts?raw";
 import indexSource from "./index.ts?raw";
+import authErrorSource from "./generated/AuthError.ts?raw";
 
 describe("the auth-server vocabulary spelling", () => {
   it("AuthErrorCode.ts speaks snake_case, matching the Rust serde form", () => {
@@ -19,6 +20,23 @@ describe("the auth-server vocabulary spelling", () => {
     expect(authErrorCodeSource).toContain('"second_factor_required"');
     expect(authErrorCodeSource).not.toContain('"invalidCredentials"');
     expect(authErrorCodeSource).not.toContain('"secondFactorRequired"');
+  });
+
+  it("AuthError.ts keeps the snake_case field names", () => {
+    // The STRUCT binding's fields (R9-a1-r9-b M8b: a codePath/httpStatus
+    // rename survived every Rust test and the entry guard).
+    expect(authErrorSource).toContain("code_path");
+    expect(authErrorSource).toContain("http_status");
+    expect(authErrorSource).not.toContain("codePath");
+    expect(authErrorSource).not.toContain("httpStatus");
+  });
+
+  it("the AuthErrorCode union is complete, not a subset", () => {
+    // R9-a1-r9-b M8a: a shrinking union passes a contains-guard — count
+    // the members instead.
+    const line = authErrorCodeSource.split("\n").find((l) => l.startsWith("export type AuthErrorCode"));
+    const members = (line?.match(/ \| /g)?.length ?? 0) + 1;
+    expect(members).toBe(11);
   });
 
   it("both auth-server bindings are re-exported from the package entry", () => {
