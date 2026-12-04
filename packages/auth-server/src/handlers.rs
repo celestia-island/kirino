@@ -398,7 +398,13 @@ fn respond(outcome: &LoginOutcome) -> Response {
     let body = login_response(outcome);
     let status = match &body {
         LoginResponse::Locked { .. } => StatusCode::TOO_MANY_REQUESTS,
-        LoginResponse::Refused { error } => status_of(error.http_status),
+        // MUT:there-is-no-Refused-arm — `LoginOutcome` carries no `Refused`
+        // member, so a pipeline answer maps into this arm only through
+        // `login_response`'s non_exhaustive default, and every refusal
+        // reaches the wire as `AuthError` via `refusal`, which owns its
+        // status. The arm is consequently unreachable: answering 500 for it
+        // cannot change a byte on the wire (mutation M8 SURVIVED, round 12).
+        LoginResponse::Refused { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         LoginResponse::Granted { .. }
         | LoginResponse::NeedsFactor { .. }
         | LoginResponse::NeedsEnrollment { .. }
@@ -449,7 +455,10 @@ fn presented(factor: &str) -> Option<Presented> {
         "otp" => Some(Presented::Otp),
         "fido" => Some(Presented::Fido),
         "recovery" => Some(Presented::Recovery),
-        "" => None,
+        // An EMPTY factor name is refused by the journey itself
+        // (`NotInPolicy` — a factor must have a name), so no arm is needed
+        // here; the wire answers the same 401 either way (R12's design
+        // call: the duplication was untestable, so it is removed).
         other => Some(Presented::Other(other.to_owned())),
     }
 }

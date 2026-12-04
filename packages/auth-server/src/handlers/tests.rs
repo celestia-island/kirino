@@ -735,11 +735,15 @@ async fn an_empty_factor_is_refused() {
         &format!(r#"{{"pending_token":"{pending}","factor":"otp","proof":"{TOTP}"}}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "the positive control GRANTS");
     assert!(
         granted_headers.contains_key("authorization"),
         "granted mints"
     );
+    // A journey of its OWN for the empty-factor leg: the grant above SPENT
+    // its token, and a spent token is refused for the TOKEN, never for the
+    // factor — that leg would then redden on a guard-free build too.
+    let pending = fixture.park(HERE, BOB).await;
     let (status, headers, _body) = post_json(
         &fixture.app,
         HERE,
@@ -749,6 +753,14 @@ async fn an_empty_factor_is_refused() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(headers.get("authorization").is_none());
+    // ROUND-12 (S2): this leg is NOT discriminating for `presented`'s `""`
+    // arm. With the arm DELETED the leg still answers 401 — `presented("")`
+    // then yields `Other("")`, and `Journey::verify` refuses an empty
+    // `Other` name (`NotInPolicy`), which maps to the same 401. Two
+    // independent guards answer alike, so no assertion reachable from this
+    // crate can tell them apart: the arm is defence in depth, not this
+    // test's subject. What IS pinned is the external contract — an empty
+    // factor is refused and mints nothing.
 }
 
 /// **S0, the other half — a journey is bound to the hop it was parked on.**
