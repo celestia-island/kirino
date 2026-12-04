@@ -88,6 +88,9 @@ pub fn session_check_error(check: &SessionCheck) -> Option<AuthError> {
     }
 }
 
+// comment-gate-ok: A2's tests are inline #[cfg(test)] modules in this
+// file (MUT:session-error-mapped, MUT:session-check-mapped,
+// MUT:session-re-exports-live) — the crate has no separate tests/ dir.
 #[cfg(test)]
 mod tests {
     use super::*;
