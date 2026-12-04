@@ -140,6 +140,45 @@ mod tests {
         }
     }
 
+    /// MUT:session-check-mapped — every refusal maps to its code, a live
+    /// session maps to NO error (R3-a2-r3: gutting the Refused branch to
+    /// always-None kept the suite green — session death silently became
+    /// "no error").
+    #[test]
+    fn session_check_refusals_map_and_live_maps_to_none() {
+        assert_eq!(
+            session_check_error(&SessionCheck::Live(test_session())),
+            None
+        );
+        for (reason, code) in [
+            (SessionRefusal::Unknown, AuthErrorCode::SessionInvalid),
+            (SessionRefusal::Idle, AuthErrorCode::SessionExpired),
+            (SessionRefusal::Absolute, AuthErrorCode::SessionExpired),
+            (
+                SessionRefusal::StaleGeneration,
+                AuthErrorCode::SessionInvalid,
+            ),
+        ] {
+            let mapped = session_check_error(&SessionCheck::Refused(reason));
+            assert_eq!(
+                mapped.map(|e| e.code_path),
+                Some(code.path().to_owned()),
+                "{reason:?}"
+            );
+        }
+    }
+
+    fn test_session() -> ServerSession {
+        ServerSession {
+            id: "test-session".to_owned(),
+            subject: "test@example.test".to_owned(),
+            created_at: chrono::Utc::now(),
+            last_seen: chrono::Utc::now(),
+            generation: 0,
+            tokens: None,
+        }
+    }
+
     /// MUT:session-re-exports-live — the composition re-exports resolve
     /// and construct (a downstream's one-stop import actually works).
     #[test]
