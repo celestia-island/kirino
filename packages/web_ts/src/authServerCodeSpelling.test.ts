@@ -43,6 +43,8 @@ describe("the auth-server vocabulary spelling", () => {
       "second_factor_invalid", "password_login_disabled", "mailbox_not_locked",
       "mailbox_locked", "passkey_not_configured", "passkey_invalid",
       "passkey_already_registered", "too_many_attempts",
+      "session_expired", "session_revoked", "session_invalid",
+      "session_keys_misconfigured",
     ]);
     expect(members).toEqual(expected);
   });

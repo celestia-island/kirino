@@ -57,6 +57,15 @@ pub enum AuthErrorCode {
     PasskeyAlreadyRegistered,
     /// Rate limit / lockout: too many attempts for this bucket.
     TooManyAttempts,
+    /// A2: the session token expired — sign in again.
+    SessionExpired,
+    /// A2: the session token was revoked (logout / admin revocation).
+    SessionRevoked,
+    /// A2: the session token is malformed or otherwise unverifiable.
+    SessionInvalid,
+    /// A2: the deployment's token keys are misconfigured — a server-side
+    /// fault, not a visitor error.
+    SessionKeysMisconfigured,
 }
 
 impl AuthErrorCode {
@@ -75,6 +84,10 @@ impl AuthErrorCode {
             Self::PasskeyInvalid => "Auth.PasskeyInvalid",
             Self::PasskeyAlreadyRegistered => "Auth.PasskeyAlreadyRegistered",
             Self::TooManyAttempts => "Auth.TooManyAttempts",
+            Self::SessionExpired => "Auth.SessionExpired",
+            Self::SessionRevoked => "Auth.SessionRevoked",
+            Self::SessionInvalid => "Auth.SessionInvalid",
+            Self::SessionKeysMisconfigured => "Auth.SessionKeysMisconfigured",
         }
     }
 
@@ -90,6 +103,8 @@ impl AuthErrorCode {
             Self::PasskeyNotConfigured => 501,
             Self::PasskeyInvalid | Self::PasskeyAlreadyRegistered => 409,
             Self::TooManyAttempts => 429,
+            Self::SessionExpired | Self::SessionRevoked | Self::SessionInvalid => 401,
+            Self::SessionKeysMisconfigured => 500,
         }
     }
 }
@@ -153,6 +168,10 @@ mod tests {
         AuthErrorCode::PasskeyInvalid,
         AuthErrorCode::PasskeyAlreadyRegistered,
         AuthErrorCode::TooManyAttempts,
+        AuthErrorCode::SessionExpired,
+        AuthErrorCode::SessionRevoked,
+        AuthErrorCode::SessionInvalid,
+        AuthErrorCode::SessionKeysMisconfigured,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -173,10 +192,14 @@ mod tests {
                 AuthErrorCode::PasskeyInvalid => "passkey invalid",
                 AuthErrorCode::PasskeyAlreadyRegistered => "already registered",
                 AuthErrorCode::TooManyAttempts => "too many attempts",
+                AuthErrorCode::SessionExpired => "session expired",
+                AuthErrorCode::SessionRevoked => "session revoked",
+                AuthErrorCode::SessionInvalid => "session invalid",
+                AuthErrorCode::SessionKeysMisconfigured => "session keys misconfigured",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 11, "the vocabulary has 11 members");
+        assert_eq!(ALL.len(), 15, "the vocabulary has 15 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -224,6 +247,14 @@ mod tests {
                 409,
             ),
             (AuthErrorCode::TooManyAttempts, "Auth.TooManyAttempts", 429),
+            (AuthErrorCode::SessionExpired, "Auth.SessionExpired", 401),
+            (AuthErrorCode::SessionRevoked, "Auth.SessionRevoked", 401),
+            (AuthErrorCode::SessionInvalid, "Auth.SessionInvalid", 401),
+            (
+                AuthErrorCode::SessionKeysMisconfigured,
+                "Auth.SessionKeysMisconfigured",
+                500,
+            ),
         ];
         assert_eq!(
             expected.len(),
@@ -268,6 +299,13 @@ mod tests {
                 "passkey_already_registered",
             ),
             (AuthErrorCode::TooManyAttempts, "too_many_attempts"),
+            (AuthErrorCode::SessionExpired, "session_expired"),
+            (AuthErrorCode::SessionRevoked, "session_revoked"),
+            (AuthErrorCode::SessionInvalid, "session_invalid"),
+            (
+                AuthErrorCode::SessionKeysMisconfigured,
+                "session_keys_misconfigured",
+            ),
         ];
         assert_eq!(expected.len(), ALL.len());
         for (code, wire) in expected {

@@ -10,4 +10,4 @@
  * announced factor set as a payload is an A3 decision (the vocabulary
  * member deliberately stays unit-structured until then).
  */
-export type AuthErrorCode = "invalid_credentials" | "unknown_account" | "second_factor_required" | "second_factor_invalid" | "password_login_disabled" | "mailbox_not_locked" | "mailbox_locked" | "passkey_not_configured" | "passkey_invalid" | "passkey_already_registered" | "too_many_attempts";
+export type AuthErrorCode = "invalid_credentials" | "unknown_account" | "second_factor_required" | "second_factor_invalid" | "password_login_disabled" | "mailbox_not_locked" | "mailbox_locked" | "passkey_not_configured" | "passkey_invalid" | "passkey_already_registered" | "too_many_attempts" | "session_expired" | "session_revoked" | "session_invalid" | "session_keys_misconfigured";
