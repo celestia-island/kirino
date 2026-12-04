@@ -13,6 +13,12 @@ workspace = true
 default = ["login-pipeline"]
 login-pipeline = ["kirino/login-pipeline"]
 ts = ["dep:ts-rs"]
+# A3.1: the HTTP binding — the six routes over axum. Off by default on
+# purpose: the crate is framework-free by default (the `packages/session`
+# precedent), so a consumer that only wants the vocabulary, the mappings or
+# the session plumbing builds no web framework. Turning it on also pulls the
+# pipeline types the handlers hand to the router.
+axum = ["dep:axum", "dep:uuid"]
 # Passthrough: kirino-session's postgres-backed store (the Db mapping arm).
 postgres = ["kirino-session/postgres"]
 
@@ -27,9 +33,19 @@ kirino = { path = "../..", version = "0.12", default-features = false }
 kirino-session = { path = "../session", version = "0.9", default-features = false }
 serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
+# A3.1: the HTTP binding (`handlers`), behind the `axum` feature. `uuid` is
+# the grant's subject: a v5 UUID folded from the account, so a subject is
+# stable across restarts and replicas.
+axum = { version = "^0.8", optional = true }
+uuid = { version = "^1", features = ["v5"], optional = true }
 
 [dev-dependencies]
 anyhow = "^1"
+async-trait = "^0.1"
+uuid = { version = "^1", features = ["v4", "v5"] }
+tokio = { version = "^1", features = ["rt", "rt-multi-thread", "macros"] }
+# Drives the router in the handler tests (`oneshot`); the axum lane needs it.
+tower = { version = "^0.5", features = ["util"] }
 # The two error-constructor deps the mapping fixture names (dev-only).
 lacrymira = "^0.2"
 jsonwebtoken = { version = "^12", features = ["rust_crypto"] }

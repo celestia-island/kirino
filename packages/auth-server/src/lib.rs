@@ -8,8 +8,13 @@
 //! * [`error::AuthError`] — one machine-readable code → HTTP status + prose
 //!   vocabulary for every auth refusal (replaces the per-consumer
 //!   `Session.*` / HTTP-501 answers);
-//! * (follow-ups) mountable endpoints over `AuthService`, the session store
-//!   plumbing, the passkey roster, cookie/CSRF.
+//! * [`login`] — the login wire shapes and the pipeline mappings, framework
+//!   free; and, behind the optional `axum` feature, `handlers` — the six
+//!   `/api/auth/...` routes mounted over a `LoginPipeline` and a session
+//!   `TokenManager`;
+//! * [`session`] — the session store / token manager / cookie plumbing and the
+//!   `SessionError` → refusal mapping;
+//! * (follow-ups) the passkey roster, cookie/CSRF wiring.
 //!
 //! ## Vocabulary scope
 //!
@@ -22,6 +27,8 @@
 //! additively.
 
 pub mod error;
+#[cfg(feature = "axum")]
+pub mod handlers;
 pub mod login;
 pub mod session;
 

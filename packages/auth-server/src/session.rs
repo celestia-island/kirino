@@ -15,7 +15,12 @@ pub use kirino_session::{
         CookiePolicy, CookieRefusal, InMemoryServerSessionStore, ServerSession, ServerSessionStore,
         SessionCheck, SessionCookie, SessionRefusal, SessionTokens,
     },
-    SessionError, TokenManager,
+    // A3.1: the claims a granted token is minted under and the manager's own
+    // token type — the handler layer signs with these.
+    SessionError,
+    TokenClaims,
+    TokenManager,
+    TokenType,
 };
 
 use crate::error::{AuthError, AuthErrorCode};
