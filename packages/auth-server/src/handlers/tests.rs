@@ -715,6 +715,31 @@ async fn a_journey_parked_from_a_peer_completes_from_the_same_peer() {
 /// the opaque `Auth.SecondFactorInvalid` 401. The right code makes no
 /// difference — the refusal is the hop's, not the proof's — and it is not
 /// recoverable: the presented token was claimed before the comparison, so
+/// MUT:factor-empty-refused — an EMPTY factor string is refused, not
+/// waved through (R6-a2-r6-fix M-c: `presented("") => None` fell into
+/// `Some(Other(""))` and the parked journey completed).
+#[tokio::test]
+async fn an_empty_factor_is_refused() {
+    let users = Users::new();
+    users.add(BOB, PASSWORD);
+    users.enroll(BOB);
+    let fixture = Fixture::with(&users);
+
+    let pending = fixture.park(HERE, BOB).await;
+    let (status, headers, _body) = post_json(
+        &fixture.app,
+        HERE,
+        routes::CONTINUE_LOGIN,
+        &format!(r#"{{"pending_token":"{pending}","factor":""}}"#),
+    )
+    .await;
+    // The params-validation layer answers 422 (a malformed field) — the
+    // safety property is that the journey did NOT complete: no token, no
+    // mint, and the pending journey is untouched.
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(headers.get("authorization").is_none());
+}
+
 /// retrying from the right peer afterwards is refused too.
 #[tokio::test]
 async fn a_journey_presented_from_another_peer_is_refused() {
