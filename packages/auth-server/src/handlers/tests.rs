@@ -9,16 +9,22 @@
 //! fixtures want it to come from. A request that wants "no connect info at
 //! all" goes through the bare `test_peer` fallback ([`Fixture::without_peer`]).
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-
 use anyhow::Result;
-use axum::body::Body;
-use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
-use axum::http::{HeaderMap, Request, StatusCode};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    body::Body,
+    extract::connect_info::IntoMakeServiceWithConnectInfo,
+    http::{HeaderMap, Request, StatusCode},
+};
 use tower::ServiceExt;
 
+use super::*;
+use crate::session::{InMemoryServerSessionStore, ServerSession};
 use kirino::{
     auth::{
         mfa::{Factor, Presented},
@@ -31,9 +37,6 @@ use kirino::{
         LockoutPolicy, LockoutScope, LoginPipeline, MfaRequirement,
     },
 };
-
-use super::*;
-use crate::session::{InMemoryServerSessionStore, ServerSession};
 
 /// The one TOTP code the fixture's factor source accepts.
 const TOTP: &str = "123456";

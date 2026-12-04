@@ -46,7 +46,9 @@
 //! [`hop_of`] deliberately; `X-Forwarded-For` is not trusted here, because it
 //! is a header the client writes.
 
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
+use uuid::Uuid;
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -55,21 +57,18 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-
-use kirino::{
-    auth::mfa::Presented,
-    service::login::pipeline::{
-        CredentialVerdict, CredentialVerifier, FactorOutcome, LoginOutcome, LoginPipeline,
-    },
-};
 
 use crate::{
     error::{AuthError, AuthErrorCode},
     login::{login_refused, login_response, routes, LoginResponse},
     session::{
         auth_error_for, ServerSessionStore, SessionError, TokenClaims, TokenManager, TokenType,
+    },
+};
+use kirino::{
+    auth::mfa::Presented,
+    service::login::pipeline::{
+        CredentialVerdict, CredentialVerifier, FactorOutcome, LoginOutcome, LoginPipeline,
     },
 };
 
