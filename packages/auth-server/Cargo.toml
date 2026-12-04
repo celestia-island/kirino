@@ -1,6 +1,6 @@
 [package]
 name = "kirino-auth-server"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.94"
 description = "The auth composition layer: machine-readable error codes, mountable endpoints, session plumbing"

@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
     feature = "ts",
     ts(export, export_to = "packages/web_ts/src/generated/")
 )]
-#[cfg_attr(feature = "ts", ts(rename_all = "snake_case"))]
 #[serde(rename_all = "snake_case")]
 pub enum AuthErrorCode {
     /// The credential pair did not match (deliberately opaque: never
@@ -242,11 +241,41 @@ mod tests {
     /// `InvalidCredentials` (R1-a1-b M8b). Pinned by executed round-trip.
     #[test]
     fn the_wire_spelling_is_snake_case() {
-        let json = serde_json::to_string(&AuthErrorCode::InvalidCredentials).expect("serialize");
-        assert_eq!(json, "\"invalid_credentials\"");
-        let back: AuthErrorCode =
-            serde_json::from_str("\"passkey_already_registered\"").expect("deserialize");
-        assert_eq!(back, AuthErrorCode::PasskeyAlreadyRegistered);
+        // EVERY member's wire string pinned verbatim (R9-A: a
+        // #[serde(rename)] on one variant left the two-sample round-trip
+        // green) — this loop is the exhaustive spelling pin.
+        let expected = [
+            (AuthErrorCode::InvalidCredentials, "invalid_credentials"),
+            (AuthErrorCode::UnknownAccount, "unknown_account"),
+            (
+                AuthErrorCode::SecondFactorRequired,
+                "second_factor_required",
+            ),
+            (AuthErrorCode::SecondFactorInvalid, "second_factor_invalid"),
+            (
+                AuthErrorCode::PasswordLoginDisabled,
+                "password_login_disabled",
+            ),
+            (AuthErrorCode::MailboxNotLocked, "mailbox_not_locked"),
+            (AuthErrorCode::MailboxLocked, "mailbox_locked"),
+            (
+                AuthErrorCode::PasskeyNotConfigured,
+                "passkey_not_configured",
+            ),
+            (AuthErrorCode::PasskeyInvalid, "passkey_invalid"),
+            (
+                AuthErrorCode::PasskeyAlreadyRegistered,
+                "passkey_already_registered",
+            ),
+            (AuthErrorCode::TooManyAttempts, "too_many_attempts"),
+        ];
+        assert_eq!(expected.len(), ALL.len());
+        for (code, wire) in expected {
+            let json = serde_json::to_string(&code).expect("serialize");
+            assert_eq!(json, format!("\"{wire}\""), "{code:?}");
+            let back: AuthErrorCode = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, code);
+        }
     }
 
     /// MUT:error-assembly — `AuthError::new` carries the code's own path
