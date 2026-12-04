@@ -110,10 +110,10 @@ pub fn login_response(outcome: &LoginOutcome) -> LoginResponse {
             missing,
         } => LoginResponse::NeedsFactor {
             pending_token: pending_token.clone(),
-            missing: missing.iter().map(|f| format!("{f:?}")).collect(),
+            missing: missing.iter().map(|f| f.amr().to_owned()).collect(),
         },
         LoginOutcome::NeedsEnrollment { missing } => LoginResponse::NeedsEnrollment {
-            missing: missing.iter().map(|f| format!("{f:?}")).collect(),
+            missing: missing.iter().map(|f| f.amr().to_owned()).collect(),
         },
         LoginOutcome::PasswordChangeRequired { .. } => LoginResponse::PasswordChangeRequired,
         LoginOutcome::Locked { until } => LoginResponse::Locked {
@@ -215,11 +215,18 @@ mod tests {
         );
         let needs = login_response(&LoginOutcome::NeedsFactor {
             pending_token: "tok".into(),
-            missing: vec![kirino::auth::mfa::Factor::Other("otp".to_owned())],
+            missing: vec![kirino::service::login::pipeline::Factor::Otp],
         });
         match &needs {
-            LoginResponse::NeedsFactor { pending_token, .. } => {
+            LoginResponse::NeedsFactor {
+                pending_token,
+                missing,
+            } => {
                 assert_eq!(pending_token, "tok");
+                // The wire value is the FAMILY's amr vocabulary, not the
+                // Rust Debug identifier (R1-a3-a S1: "Otp" was unparseable
+                // by any client).
+                assert_eq!(missing, &["otp".to_owned()]);
             }
             other => panic!("wrong shape: {other:?}"),
         }
