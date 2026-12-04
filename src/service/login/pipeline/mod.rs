@@ -770,8 +770,17 @@ impl LoginPipeline {
             return Err(LoginError::InvalidPending);
         }
 
-        // 3. Lockout, in every bucket.
-        let keys = self.lock_keys(&account, hop);
+        // 3. Lockout, in every bucket - the buckets THIS journey spends. A
+        //    journey parked for a factor continues the attempt that parked
+        //    it, so it spends that attempt's budget: a sign-in journey the
+        //    sign-in buckets, a change journey the change ones. Keying the
+        //    change journey into the sign-in buckets here let a session holder
+        //    burn the sign-in budget through the factor step of a change, which
+        //    is the lockout this namespace split exists to remove.
+        let keys = match record.purpose() {
+            JourneyPurpose::Login => self.lock_keys(&account, hop),
+            JourneyPurpose::PasswordChange { .. } => self.change_lock_keys(&account, hop),
+        };
         if let Some(until) = self.blocked_at(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked { account, until })
                 .await;
@@ -815,15 +824,11 @@ impl LoginPipeline {
                         Ok(FactorOutcome::Granted { account, amr, acr })
                     }
                     JourneyPurpose::PasswordChange { new_password_hash } => {
-                        // A completed change clears the CHANGE budget, not the
-                        // sign-in one: the two answer different questions
-                        // (see `change_lock_keys`), and a change that parked
-                        // for a factor may have spent several change slots
-                        // before this fold. Releasing the sign-in keys here
-                        // would clear a budget this journey never spent and
-                        // leave the one it did spend to expire on its own.
-                        self.release_attempt(&self.change_lock_keys(&account, hop))
-                            .await?;
+                        // The keys were chosen by purpose above, so this
+                        // releases the CHANGE budget - the one this journey
+                        // and any wrong current passwords presented while it
+                        // was parked actually spent - and never the sign-in one.
+                        self.release_attempt(&keys).await?;
                         self.credentials
                             .set_password(&account, new_password_hash, &PasswordState::rotated(now))
                             .await?;

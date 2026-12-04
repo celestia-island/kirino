@@ -435,6 +435,65 @@ async fn a_completed_parked_change_clears_the_change_budget_not_the_sign_in_one(
     );
 }
 
+/// A wrong factor on a parked CHANGE spends the change budget, not the sign-in one.
+///
+/// `complete_login` continues the attempt that parked it, so a change journey
+/// that is parked for a factor spends the CHANGE budget on its factor attempts.
+/// It used to key the sign-in buckets here: a session holder with the old
+/// password could then burn the sign-in budget through the factor step of a
+/// change, and the owner would be locked out of signing in - the very lockout
+/// the namespace split exists to remove, reached through the second door.
+///
+/// Negative control (applied and seen red): key `complete_login` by
+/// `lock_keys` regardless of purpose - `a wrong factor on a parked change
+/// must NOT write into the sign-in bucket`.
+#[tokio::test]
+async fn a_wrong_factor_on_a_parked_change_spends_the_change_budget() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let mut token = change_token(parked).await;
+
+    // Two wrong proofs: each one continues the change journey and spends a
+    // change slot.
+    for i in 1..=2u32 {
+        // `retry_token` panics unless the outcome is a Rejected with a fresh
+        // token, which is the contract a wrong proof must keep.
+        let (_, fresh) = retry_token(
+            pipeline
+                .complete_login(&token, &Presented::Otp, "000000", None)
+                .await
+                .unwrap(),
+        );
+        token = fresh;
+        assert_eq!(
+            store.peek_failures(&LockKey::scoped("pwdchange", "alice")),
+            Some(i),
+            "wrong factor {i} on a parked change must spend a change slot"
+        );
+        assert_eq!(
+            store.peek_failures(&LockKey::account("alice")),
+            None,
+            "a wrong factor on a parked change must NOT write into the sign-in bucket"
+        );
+    }
+}
+
 /// The hash write and the state write never disagree: when the state write
 /// fails, the previous hash is put back, so the old password still works and
 /// the new one never does.
