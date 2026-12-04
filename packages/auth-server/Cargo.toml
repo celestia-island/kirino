@@ -1,0 +1,19 @@
+[package]
+name = "kirino-auth-server"
+version = "0.1.0"
+edition = "2021"
+description = "The auth composition layer: machine-readable error codes, mountable endpoints, session plumbing"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+ts = ["dep:ts-rs", "kirino/ts"]
+
+[dependencies]
+kirino = { path = "../..", version = "0.12" }
+serde = { version = "^1", features = ["derive"] }
+ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
+thiserror = "^2.0"
+
+[dev-dependencies]
+tokio = { version = "^1", features = ["rt", "macros"] }

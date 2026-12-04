@@ -17,6 +17,7 @@ workspace = true
 [workspace]
 members = [
     "packages/session",
+    "packages/auth-server",
     "packages/kirino-macro",
     "packages/config",
     "packages/envelope",
