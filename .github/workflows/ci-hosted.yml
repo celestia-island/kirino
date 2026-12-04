@@ -48,10 +48,10 @@ jobs:
           restore-keys: ${{ runner.os }}-hosted-cargo-
 
       - name: Check compilation
-        run: cargo check -p kirino-session -p kirino -p kirino-macro -p kirino-config --lib
+        run: cargo check -p kirino-session -p kirino -p kirino-macro -p kirino-config -p kirino-auth-server --lib
 
       - name: Run tests
-        run: cargo test -p kirino-session -p kirino -p kirino-macro -p kirino-config
+        run: cargo test -p kirino-session -p kirino -p kirino-macro -p kirino-config -p kirino-auth-server
 
       - name: Run tests, every feature
         # The default-feature run above never compiles the modules that sit

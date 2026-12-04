@@ -1,0 +1,26 @@
+//! # kirino-auth-server
+//!
+//! The auth **composition layer** (2026-12-04 ruling): the protocol cores in
+//! `kirino::auth` are complete but publish no routes, no wire error codes
+//! and no session plumbing — every downstream (chest, ayane) re-implemented
+//! its own. This crate owns that composition:
+//!
+//! * [`error::AuthError`] — one machine-readable code → HTTP status + prose
+//!   vocabulary for every auth refusal (replaces the per-consumer
+//!   `Session.*` / HTTP-501 answers);
+//! * (follow-ups) mountable endpoints over `AuthService`, the session store
+//!   plumbing, the passkey roster, cookie/CSRF.
+//!
+//! ## Vocabulary scope
+//!
+//! [`AuthErrorCode`] covers the SHARED refusal tree both families answer
+//! today (credentials, second factor, mailbox lock, passkey, rate limit).
+//! The session-lifecycle/transport codes only one family emits (ayane's
+//! `HandoffInvalid` / `Claim*` / `IdentityUnknown` / `OAuth*`, chest's
+//! `Required` / `Store`) join with the A2/A5 work packages that produce
+//! them — they are per-consumer today by design, and the enum admits them
+//! additively.
+
+pub mod error;
+
+pub use error::{AuthError, AuthErrorCode};
