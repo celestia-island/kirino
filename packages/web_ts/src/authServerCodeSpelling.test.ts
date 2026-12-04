@@ -13,6 +13,10 @@ import authErrorCodeSource from "./generated/AuthErrorCode.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
+// The 16 members include A2's session-lifecycle codes (session_expired,
+// session_revoked, session_invalid, session_keys_misconfigured) — added by
+// kirino #263 and pinned here (MUT:auth-server-wire-spelling) so a
+// TS-side spelling drift reddens the same way a serde-side flip does.
 describe("the auth-server vocabulary spelling", () => {
   it("AuthErrorCode.ts speaks snake_case, matching the Rust serde form", () => {
     expect(authErrorCodeSource).toContain('"invalid_credentials"');
@@ -43,6 +47,8 @@ describe("the auth-server vocabulary spelling", () => {
       "second_factor_invalid", "password_login_disabled", "mailbox_not_locked",
       "mailbox_locked", "passkey_not_configured", "passkey_invalid",
       "passkey_already_registered", "too_many_attempts",
+      "session_expired", "session_revoked", "session_invalid",
+      "session_store_unavailable", "auth_facility_unavailable",
     ]);
     expect(members).toEqual(expected);
   });
