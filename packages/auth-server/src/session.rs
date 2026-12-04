@@ -10,12 +10,13 @@
 //! stay in kirino-session — they are framework-bound, and this crate is
 //! framework-free until A3.
 
-pub use kirino_session::server_session::{
-    CookiePolicy, InMemoryServerSessionStore, ServerSession, ServerSessionStore, SessionCookie,
-    SessionTokens,
+pub use kirino_session::{
+    server_session::{
+        CookiePolicy, CookieRefusal, InMemoryServerSessionStore, ServerSession,
+        ServerSessionStore, SessionCheck, SessionCookie, SessionRefusal, SessionTokens,
+    },
+    SessionError, TokenManager,
 };
-pub use kirino_session::SessionError;
-pub use kirino_session::TokenManager;
 
 use crate::error::{AuthError, AuthErrorCode};
 
@@ -29,17 +30,17 @@ pub fn auth_error_for(err: &SessionError) -> AuthError {
             AuthErrorCode::SessionInvalid,
             "the session token is not verifiable".to_owned(),
         ),
-        SessionError::Expired(at) => (
+        SessionError::Expired(_) => (
             AuthErrorCode::SessionExpired,
-            format!("the session expired at {at} — sign in again"),
+            "the session expired — sign in again".to_owned(),
         ),
         SessionError::Revoked => (
             AuthErrorCode::SessionRevoked,
             "the session was revoked".to_owned(),
         ),
         SessionError::SigningUnavailable => (
-            AuthErrorCode::SessionStoreUnavailable,
-            "signing is unavailable on this instance (verify-only)".to_owned(),
+            AuthErrorCode::AuthFacilityUnavailable,
+            "signing is unavailable on this instance (verify-only posture)".to_owned(),
         ),
         SessionError::Keys(what) => (
             AuthErrorCode::SessionStoreUnavailable,
@@ -55,11 +56,36 @@ pub fn auth_error_for(err: &SessionError) -> AuthError {
             format!("session storage is unavailable: {what}"),
         ),
         SessionError::Other(what) => (
-            AuthErrorCode::SessionInvalid,
-            format!("session state is not verifiable: {what}"),
+            AuthErrorCode::SessionStoreUnavailable,
+            format!("session state is unavailable: {what}"),
         ),
     };
     AuthError::new(code, prose)
+}
+
+/// The session-check refusal → the vocabulary (the case a downstream BFF
+/// hits most often: the session in this request is dead). A live session
+/// maps to `None` — no refusal to answer.
+pub fn session_check_error(check: &SessionCheck) -> Option<AuthError> {
+    match check {
+        SessionCheck::Live(_) => None,
+        SessionCheck::Refused(reason) => {
+            let code = match reason {
+                SessionRefusal::Unknown | SessionRefusal::StaleGeneration => {
+                    AuthErrorCode::SessionInvalid
+                }
+                SessionRefusal::Idle | SessionRefusal::Absolute => AuthErrorCode::SessionExpired,
+                // SessionRefusal is #[non_exhaustive]: a future refusal
+                // defaults to the invalid-session mapping rather than
+                // breaking this crate's build.
+                _ => AuthErrorCode::SessionInvalid,
+            };
+            Some(AuthError::new(
+                code,
+                "this session is no longer valid — sign in again".to_owned(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +103,9 @@ mod tests {
                 AuthErrorCode::SessionInvalid,
                 401,
             ),
+            // The `Jwt` arm is covered by the compile-time exhaustiveness
+            // (jsonwebtoken's error type has no cheap public constructor
+            // to fixture; InvalidToken exercises the same member).
             (
                 SessionError::Expired(chrono::Utc::now()),
                 AuthErrorCode::SessionExpired,
@@ -85,8 +114,8 @@ mod tests {
             (SessionError::Revoked, AuthErrorCode::SessionRevoked, 401),
             (
                 SessionError::SigningUnavailable,
-                AuthErrorCode::SessionStoreUnavailable,
-                500,
+                AuthErrorCode::AuthFacilityUnavailable,
+                503,
             ),
             (
                 SessionError::Keys("no key".into()),
@@ -100,8 +129,8 @@ mod tests {
             ),
             (
                 SessionError::Other("odd".into()),
-                AuthErrorCode::SessionInvalid,
-                401,
+                AuthErrorCode::SessionStoreUnavailable,
+                500,
             ),
         ];
         for (err, code, status) in cases {
