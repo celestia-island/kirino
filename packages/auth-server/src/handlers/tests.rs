@@ -712,10 +712,13 @@ async fn a_journey_parked_from_a_peer_completes_from_the_same_peer() {
 }
 
 /// MUT:factor-empty-refused — an EMPTY factor string is refused, not
-/// waved through (R6's fixture gap: `presented("") => None` falls into
-/// `Some(Other(""))` and the parked journey completed). The body carries a
-/// WELL-FORMED proof so the request reaches the factor mapping — the guard
-/// answers 401 fail-closed, and deleting it reddens this test.
+/// waved through. The mutation that bites: delete the `park` before the
+/// empty-factor leg (a spent token reddens for the token, never for the
+/// factor). The refusal itself is three-layer redundant — the journey's
+/// `NotInPolicy` refuses an empty factor name regardless of any handler
+/// arm — and R13 proved the assertion holds with every internal arm
+/// deleted, so this test pins the END-TO-END contract, not any single
+/// guard.
 #[tokio::test]
 async fn an_empty_factor_is_refused() {
     let users = Users::new();
