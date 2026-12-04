@@ -127,7 +127,8 @@ pub type LegacyPasswordState = Arc<dyn Fn(&str, DateTime<Utc>) -> PasswordState 
 /// family runs. The same setting gates a password change: a change verifies
 /// the current password, so under any policy that asks for a second factor
 /// the change is parked and completed through
-/// [`complete_login`](LoginPipeline::complete_login) exactly like a sign-in.
+/// [`complete_login`](LoginPipeline::complete_login) like a sign-in, spending
+/// its own change budget while it is parked and subject to the sign-in lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MfaRequirement {
@@ -436,6 +437,35 @@ impl LoginPipeline {
         (LockKey::account(account), by_hop)
     }
 
+    /// The buckets a password CHANGE spends, kept apart from the sign-in ones.
+    ///
+    /// A change is attempted from inside an already-authenticated session, so
+    /// the question its budget answers is "is someone who holds a session
+    /// guessing the OLD password?" - never "is someone guessing this account's
+    /// password?", which is the sign-in budget's question. Keying the change
+    /// into the sign-in bucket let someone who holds a session for the account
+    /// AND knows its current password burn the sign-in budget with a few wrong
+    /// current passwords, and lock the real owner out of signing in with the
+    /// right one for the sign-in window. Holding the session alone is not
+    /// enough to reach that: burning the budget takes a current-password
+    /// attempt, so the exposure is a valid credential used against its own
+    /// account, not any token. Both buckets live under the `pwdchange`
+    /// namespace, so a change attempt can never spend a sign-in slot. Recovery is kept apart too: a completed change
+    /// (directly, or in the fold of a parked one) clears the change budget and
+    /// never the sign-in one, and a successful sign-in clears the sign-in
+    /// budget and never the change one - so each budget is only ever cleared
+    /// by the kind of attempt that spent it, or by its own window passing.
+    fn change_lock_keys(&self, account: &str, hop: Option<&str>) -> LockKeys {
+        const NAMESPACE: &str = "pwdchange";
+        let by_hop = match (self.lockout_scope, hop) {
+            (LockoutScope::AccountAndHop, Some(hop)) => {
+                Some(LockKey::scoped(&format!("{NAMESPACE}|{hop}"), account))
+            }
+            _ => None,
+        };
+        (LockKey::scoped(NAMESPACE, account), by_hop)
+    }
+
     /// Take the attempt slot in every bucket before any credential is read:
     /// `Some(until)` when any bucket is already blocked.
     async fn reserve_attempt(
@@ -681,7 +711,11 @@ impl LoginPipeline {
     ///    the token being spent, burns the journey: a token lifted from one
     ///    client cannot be retried from the right one afterwards.
     /// 3. **Lockout.** A blocked account — in any bucket — is refused here
-    ///    too, so the factor step is never a way around a lock.
+    ///    too, so the factor step is never a way around a lock. The journey
+    ///    reads its own budget (the sign-in one for a sign-in, the change one
+    ///    for a change) and a parked change also reads the sign-in lock. Like
+    ///    step 2 the refusal burns the token: a `Locked` answer re-issues
+    ///    nothing, so the user waits out the window and starts again.
     /// 4. **Verify the factor.** [`FactorSource::verify_factor`] does the
     ///    real check. A refused proof is [`FactorOutcome::Rejected`]: the
     ///    old token is spent and, while attempts remain, a **new** one is
@@ -743,12 +777,45 @@ impl LoginPipeline {
             return Err(LoginError::InvalidPending);
         }
 
-        // 3. Lockout, in every bucket.
-        let keys = self.lock_keys(&account, hop);
+        // 3. Lockout, in every bucket - the buckets THIS journey spends. A
+        //    journey parked for a factor continues the attempt that parked
+        //    it, so it spends that attempt's budget: a sign-in journey the
+        //    sign-in buckets, a change journey the change ones. Keying the
+        //    change journey into the sign-in buckets here let someone who had
+        //    already parked a change (which takes the current password) burn
+        //    the sign-in budget through wrong factors against it - the lockout
+        //    this namespace split exists to remove, reached by a second door.
+        let keys = match record.purpose() {
+            JourneyPurpose::Login => self.lock_keys(&account, hop),
+            JourneyPurpose::PasswordChange { .. } => self.change_lock_keys(&account, hop),
+        };
+        // A parked CHANGE is also refused while the account's SIGN-IN budget is
+        // locked. Counting stays apart - a wrong factor on a change never
+        // spends a sign-in slot - but the check reads both: the sign-in lock
+        // is the account's last door, and someone who got a change parked on
+        // the old password must not finish it with a stolen factor while the
+        // owner is locked out. This mirrors the sign-in side, where a parked
+        // factor step is refused once the account is locked.
+        //
+        // The refusal is terminal for the pending token: it was claimed above,
+        // before this check, and a `Locked` answer re-issues nothing (unlike a
+        // `Rejected` one, which hands back a fresh token). The user who hits it
+        // waits out the sign-in window and starts the change again.
+        let sign_in_keys = match record.purpose() {
+            JourneyPurpose::Login => None,
+            JourneyPurpose::PasswordChange { .. } => Some(self.lock_keys(&account, hop)),
+        };
         if let Some(until) = self.blocked_at(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked { account, until })
                 .await;
             return Err(LoginError::Locked { until });
+        }
+        if let Some(sign_in) = &sign_in_keys {
+            if let Some(until) = self.blocked_at(sign_in, now).await? {
+                self.audit(LoginEvent::AccountLocked { account, until })
+                    .await;
+                return Err(LoginError::Locked { until });
+            }
         }
 
         // 4. Verify the factor; a refusal spends the token and re-issues.
@@ -781,13 +848,18 @@ impl LoginPipeline {
         let mut journey = record.rebuild(&self.acr_scale)?;
         match journey.verify(factor.clone(), &self.acr_scale) {
             Ok(JourneyOutcome::Done { amr, acr }) => {
-                self.release_attempt(&keys).await?;
                 match record.purpose() {
                     JourneyPurpose::Login => {
+                        self.release_attempt(&keys).await?;
                         self.record_grant(&account, &amr, &acr).await?;
                         Ok(FactorOutcome::Granted { account, amr, acr })
                     }
                     JourneyPurpose::PasswordChange { new_password_hash } => {
+                        // The keys were chosen by purpose above, so this
+                        // releases the CHANGE budget - the one this journey
+                        // and any wrong current passwords presented while it
+                        // was parked actually spent - and never the sign-in one.
+                        self.release_attempt(&keys).await?;
                         self.credentials
                             .set_password(&account, new_password_hash, &PasswordState::rotated(now))
                             .await?;
@@ -825,10 +897,13 @@ impl LoginPipeline {
     /// sign-in.
     ///
     /// A password change verifies the current password, so it is a guessing
-    /// oracle like login and takes an attempt slot like one — a locked account
-    /// is refused with [`LoginError::Locked`] before anything is read, an
-    /// unknown account pays the dummy cost, and a wrong current password is
-    /// [`LoginError::InvalidCredentials`]. The new password must pass the
+    /// oracle like login and takes an attempt slot before anything is read —
+    /// but from the CHANGE budget, not the sign-in one (see `change_lock_keys`):
+    /// a spent change budget refuses with [`LoginError::Locked`] and never
+    /// costs the account a sign-in slot. An unknown account pays the dummy
+    /// cost, and a wrong current password is [`LoginError::InvalidCredentials`].
+    /// A change parked for a factor is refused by the sign-in lock too (see
+    /// [`complete_login`](Self::complete_login)). The new password must pass the
     /// kernel's strength rules and is hashed at once. Then the **MFA gate**:
     /// a change is a credential write, and under any policy that demands a
     /// second factor it is parked under a pending token
@@ -856,7 +931,7 @@ impl LoginPipeline {
         hop: Option<&str>,
     ) -> Result<PasswordChangeOutcome, LoginError> {
         let now = (self.clock)();
-        let keys = self.lock_keys(account, hop);
+        let keys = self.change_lock_keys(account, hop);
         if let Some(until) = self.reserve_attempt(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked {
                 account: account.to_owned(),

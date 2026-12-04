@@ -65,6 +65,11 @@ impl Table {
     fn verify_calls(&self) -> usize {
         self.verify_calls.load(Ordering::SeqCst)
     }
+
+    /// The stored hash for `account`, so a test can say which password stands.
+    fn stored_hash(&self, account: &str) -> Option<String> {
+        self.hashes.lock().unwrap().get(account).cloned()
+    }
 }
 
 #[async_trait::async_trait]
@@ -231,9 +236,10 @@ fn two_factor() -> MfaRequirement {
     MfaRequirement::Required(Policy::all([Factor::Password, Factor::Otp]).unwrap())
 }
 
-/// The change-password path charges the same bucket as the sign-in path,
-/// BEFORE it reads the credential: a flood of wrong current passwords locks
-/// the account, and the next attempt never reaches the verifier.
+/// The change-password path charges its OWN budget (the `pwdchange`
+/// namespace), BEFORE it reads the credential: a flood of wrong current
+/// passwords locks the change for the account, the next attempt never reaches
+/// the verifier, and the sign-in budget is untouched throughout.
 ///
 /// Negative control (applied and seen red): read the block, verify, then
 /// count - the sixth attempt still pays for a full verification.
@@ -260,7 +266,7 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         let store_hook = Arc::clone(&store);
         let seen = Arc::clone(&observed);
         let hook: VerifyHook = Arc::new(move |_nth: usize| {
-            let sample = store_hook.peek_failures(&LockKey::account("alice"));
+            let sample = store_hook.peek_failures(&LockKey::scoped("pwdchange", "alice"));
             seen.lock().unwrap().push(sample);
         });
         *table.on_verify.lock().unwrap() = Some(hook);
@@ -298,9 +304,20 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         // The slot was taken before the credential was read: the bucket now
         // holds exactly this many failures.
         let stored = store
+            .status(&LockKey::scoped("pwdchange", "alice"), Utc::now())
+            .await
+            .unwrap();
+        // …and the SIGN-IN bucket is never touched by a change attempt: a
+        // session holder failing to guess the old password must not lock the
+        // owner out of signing in.
+        let sign_in = store
             .status(&LockKey::account("alice"), Utc::now())
             .await
             .unwrap();
+        assert!(
+            matches!(sign_in, LockStatus::Clear),
+            "a change attempt must never write into the sign-in bucket, got {sign_in:?}"
+        );
         if attempt < 5 {
             assert!(
                 matches!(stored, LockStatus::Clear),
@@ -314,12 +331,22 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         }
     }
 
-    // The sixth is refused before any verification happens.
+    // The sixth is refused before any verification happens - and the sign-in
+    // bucket is still clear, so the owner can still sign in with the right
+    // password while the change endpoint is locked.
+    let sign_in_after = store
+        .status(&LockKey::account("alice"), Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        matches!(sign_in_after, LockStatus::Clear),
+        "five failed changes must leave the sign-in bucket untouched, got {sign_in_after:?}"
+    );
     let verified_before = table.verify_calls();
     let sixth = pipeline
         .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
         .await
-        .expect_err("the account is locked");
+        .expect_err("the change bucket is full");
     assert!(
         matches!(sixth, LoginError::Locked { .. }),
         "a filled bucket must lock, got {sixth:?}"
@@ -328,6 +355,270 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         table.verify_calls(),
         verified_before,
         "a locked change-password attempt must not reach the verifier"
+    );
+}
+
+/// A parked change that completes clears the CHANGE budget, not the sign-in one.
+///
+/// An MFA account's change spends a change slot, parks for the factor, and
+/// completes in `complete_login` - a different method from the direct change.
+/// That fold used to release the SIGN-IN keys: it cleared a budget the journey
+/// never spent and left the change budget it did spend to expire on its own,
+/// so an account whose change budget had filled while parked could not change
+/// its password until the TTL passed, even holding the right old password and
+/// the factor. Completing the change must clear the change bucket and must not
+/// touch the sign-in one.
+///
+/// Negative control (applied and seen red): release the sign-in keys at the
+/// fold - `a parked change must NOT clear the sign-in budget` and the change
+/// bucket stays at its spent count.
+#[tokio::test]
+async fn a_completed_parked_change_clears_the_change_budget_not_the_sign_in_one() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // The change parks on the right password (which releases its own slot),
+    // and WHILE IT IS PARKED someone keeps guessing the old password: each
+    // wrong attempt spends a change slot, exactly as it would for a session
+    // holder trying to burn the budget.
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let token = change_token(parked).await;
+    for _ in 0..2 {
+        let _ = pipeline
+            .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+            .await;
+    }
+    let change_key = LockKey::scoped("pwdchange", "alice");
+    assert_eq!(
+        store.peek_failures(&change_key),
+        Some(2),
+        "two wrong current passwords spent two change slots while parked"
+    );
+
+    // Complete the change with the right factor: the fold must clear the
+    // change budget those guesses spent.
+    let done = pipeline
+        .complete_login(&token, &Presented::Otp, TOTP, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(done, FactorOutcome::PasswordChanged { .. }),
+        "the right proof writes the change: {done:?}"
+    );
+    assert_eq!(
+        store.peek_failures(&change_key),
+        None,
+        "a completed change must clear the change budget"
+    );
+    // No sign-in was attempted in this scenario, so the sign-in bucket is
+    // clear - and the fold must leave it that way rather than "releasing" it.
+    assert!(matches!(
+        store.status(&LockKey::account("alice"), Utc::now()).await,
+        Ok(LockStatus::Clear)
+    ));
+    // …and the change budget is usable again at once.
+    let again = pipeline
+        .change_password("alice", OTHER_PASSWORD, PASSWORD, None)
+        .await;
+    assert!(
+        matches!(again, Ok(PasswordChangeOutcome::NeedsFactor { .. })),
+        "the change budget is free again right after the fold, got {again:?}"
+    );
+}
+
+/// A wrong factor on a parked CHANGE spends the change budget, not the sign-in one.
+///
+/// `complete_login` continues the attempt that parked it, so a change journey
+/// that is parked for a factor spends the CHANGE budget on its factor attempts.
+/// It used to key the sign-in buckets here: a session holder with the old
+/// password could then burn the sign-in budget through the factor step of a
+/// change, and the owner would be locked out of signing in - the very lockout
+/// the namespace split exists to remove, reached through the second door.
+///
+/// Negative control (applied and seen red): key `complete_login` by
+/// `lock_keys` regardless of purpose - `a wrong factor on a parked change
+/// must NOT write into the sign-in bucket`.
+#[tokio::test]
+async fn a_wrong_factor_on_a_parked_change_spends_the_change_budget() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let mut token = change_token(parked).await;
+
+    // Two wrong proofs: each one continues the change journey and spends a
+    // change slot.
+    for i in 1..=2u32 {
+        // `retry_token` panics unless the outcome is a Rejected with a fresh
+        // token, which is the contract a wrong proof must keep.
+        let (_, fresh) = retry_token(
+            pipeline
+                .complete_login(&token, &Presented::Otp, "000000", None)
+                .await
+                .unwrap(),
+        );
+        token = fresh;
+        assert_eq!(
+            store.peek_failures(&LockKey::scoped("pwdchange", "alice")),
+            Some(i),
+            "wrong factor {i} on a parked change must spend a change slot"
+        );
+        assert_eq!(
+            store.peek_failures(&LockKey::account("alice")),
+            None,
+            "a wrong factor on a parked change must NOT write into the sign-in bucket"
+        );
+    }
+}
+
+/// A parked change is refused while the account's sign-in budget is locked.
+///
+/// Counting is apart - a wrong factor on a change spends a change slot - but
+/// the check reads the sign-in lock too. Someone who got a change parked
+/// before the account was locked (which takes the old password) must not finish
+/// it with a stolen factor while the owner is locked out; the sign-in lock is
+/// the account's last door, and
+/// the sign-in side already refuses a parked factor step under it.
+///
+/// Negative control (applied and seen red): drop the sign-in read for a change
+/// journey - `a parked change must be refused while the sign-in budget is
+/// locked`, the fold goes through instead.
+#[tokio::test]
+async fn a_parked_change_is_refused_while_the_sign_in_budget_is_locked() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // The change parks while the account can still sign in.
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let token = change_token(parked).await;
+
+    // Then the sign-in budget fills: five wrong passwords.
+    for _ in 0..5 {
+        let _ = pipeline.password_login("alice", "wrong", None).await;
+    }
+    assert!(matches!(
+        store.status(&LockKey::account("alice"), Utc::now()).await,
+        Ok(LockStatus::LockedUntil(_))
+    ));
+
+    // The RIGHT factor must not finish the parked change now.
+    let refused = pipeline
+        .complete_login(&token, &Presented::Otp, TOTP, None)
+        .await;
+    assert!(
+        matches!(refused, Err(LoginError::Locked { .. })),
+        "a parked change must be refused while the sign-in budget is locked, got {refused:?}"
+    );
+    // …and nothing was written: the stored hash is still the OLD password's.
+    // (The lock answers every sign-in right now, so the credential table is
+    // the only witness that can tell the two passwords apart.)
+    let stored = table
+        .stored_hash("alice")
+        .expect("the account still has a stored hash");
+    // Argon2 salts each hash, so the two passwords are told apart by
+    // verification, never by string equality.
+    assert!(
+        verify_password(PASSWORD, &stored).unwrap(),
+        "the refused fold must leave the OLD password in place"
+    );
+    assert!(
+        !verify_password(OTHER_PASSWORD, &stored).unwrap(),
+        "the refused fold must not have written the new password"
+    );
+}
+
+/// A spent CHANGE budget never stops a sign-in.
+///
+/// The other half of the split: the sign-in journey reads only the sign-in
+/// buckets, so an account whose change budget is full - someone who knows the
+/// current password and keeps getting the new one wrong - can still sign in.
+/// Together with the locked-account test above this pins both directions of
+/// the asymmetry: neither budget ever answers for the other.
+///
+/// Negative control (applied and seen red): make the sign-in journey read the
+/// change budget - `a full change budget must not stop the sign-in`.
+#[tokio::test]
+async fn a_spent_change_budget_leaves_the_sign_in_alone() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let (pipeline, table, states) =
+        rig(|b| b.lockout(store.clone() as Arc<dyn LockoutStore>, policy));
+    table.add("alice", PASSWORD);
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // Fill the change budget with wrong current passwords.
+    for _ in 0..5 {
+        let _ = pipeline
+            .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+            .await;
+    }
+    assert!(matches!(
+        store
+            .status(&LockKey::scoped("pwdchange", "alice"), Utc::now())
+            .await,
+        Ok(LockStatus::LockedUntil(_))
+    ));
+    assert!(
+        matches!(
+            pipeline
+                .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+                .await,
+            Err(LoginError::Locked { .. })
+        ),
+        "the change endpoint is locked for this account"
+    );
+
+    // The sign-in budget is a different one: the correct password still
+    // signs in, and this account has no factor so the grant is outright.
+    let signed_in = pipeline.password_login("alice", PASSWORD, None).await;
+    assert!(
+        matches!(signed_in, Ok(LoginOutcome::Granted { .. })),
+        "a spent change budget must not stop the sign-in, got {signed_in:?}"
     );
 }
 
@@ -1113,14 +1404,21 @@ async fn a_locked_account_never_reaches_the_credential_verifier() {
         5,
         "a locked account's credential is never read or hashed"
     );
-    // The change path is gated the same way.
-    assert!(matches!(
-        pipeline
-            .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
-            .await,
-        Err(LoginError::Locked { .. })
-    ));
-    assert_eq!(table.verify_calls(), 5);
+    // The change path is NOT gated by the sign-in lock: it spends its own
+    // budget under the `pwdchange` namespace. A sign-in lock therefore leaves
+    // the change endpoint its full budget — the two answer different
+    // questions (see `change_lock_keys`). Before the namespaces were split,
+    // this call answered `Locked`, and someone holding a session and the
+    // current password could lock the owner out of signing in by failing
+    // changes.
+    let changed = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await;
+    assert!(
+        matches!(changed, Ok(PasswordChangeOutcome::Changed)),
+        "the change budget is separate from the sign-in lock, got {changed:?}"
+    );
+    assert_eq!(table.verify_calls(), 6, "the change verified once");
 }
 
 /// The attempt slot is atomic, so a burst cannot slip past a budget: of
