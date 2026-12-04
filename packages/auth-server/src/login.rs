@@ -248,17 +248,16 @@ mod tests {
             }
             other => panic!("wrong shape: {other:?}"),
         }
-        let until = login_response(&LoginOutcome::Locked {
-            until: chrono::Utc::now(),
-        });
+        let at = chrono::DateTime::from_timestamp(1796472000, 0).expect("epoch");
+        let until = login_response(&LoginOutcome::Locked { until: at });
         match &until {
             LoginResponse::Locked { until } => {
-                assert!(!until.is_empty(), "the RFC 3339 instant is carried");
+                assert_eq!(until, "2026-12-05T12:00:00+00:00", "{until}");
             }
             other => panic!("wrong shape: {other:?}"),
         }
         let pc = login_response(&LoginOutcome::PasswordChangeRequired {
-            reason: kirino::service::login::pipeline::PasswordChangeReason::InitialPassword,
+            reason: kirino::rbac::policy::PasswordChangeReason::InitialPassword,
         });
         match &pc {
             LoginResponse::PasswordChangeRequired { reason } => {
