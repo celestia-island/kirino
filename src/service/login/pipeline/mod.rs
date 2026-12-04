@@ -711,7 +711,11 @@ impl LoginPipeline {
     ///    the token being spent, burns the journey: a token lifted from one
     ///    client cannot be retried from the right one afterwards.
     /// 3. **Lockout.** A blocked account — in any bucket — is refused here
-    ///    too, so the factor step is never a way around a lock.
+    ///    too, so the factor step is never a way around a lock. The journey
+    ///    reads its own budget (the sign-in one for a sign-in, the change one
+    ///    for a change) and a parked change also reads the sign-in lock. Like
+    ///    step 2 the refusal burns the token: a `Locked` answer re-issues
+    ///    nothing, so the user waits out the window and starts again.
     /// 4. **Verify the factor.** [`FactorSource::verify_factor`] does the
     ///    real check. A refused proof is [`FactorOutcome::Rejected`]: the
     ///    old token is spent and, while attempts remain, a **new** one is
