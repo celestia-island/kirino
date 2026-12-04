@@ -569,6 +569,59 @@ async fn a_parked_change_is_refused_while_the_sign_in_budget_is_locked() {
     );
 }
 
+/// A spent CHANGE budget never stops a sign-in.
+///
+/// The other half of the split: the sign-in journey reads only the sign-in
+/// buckets, so an account whose change budget is full - someone who knows the
+/// current password and keeps getting the new one wrong - can still sign in.
+/// Together with the locked-account test above this pins both directions of
+/// the asymmetry: neither budget ever answers for the other.
+///
+/// Negative control (applied and seen red): make the sign-in journey read the
+/// change budget - `a full change budget must not stop the sign-in`.
+#[tokio::test]
+async fn a_spent_change_budget_leaves_the_sign_in_alone() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let (pipeline, table, states) =
+        rig(|b| b.lockout(store.clone() as Arc<dyn LockoutStore>, policy));
+    table.add("alice", PASSWORD);
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // Fill the change budget with wrong current passwords.
+    for _ in 0..5 {
+        let _ = pipeline
+            .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
+            .await;
+    }
+    assert!(matches!(
+        store
+            .status(&LockKey::scoped("pwdchange", "alice"), Utc::now())
+            .await,
+        Ok(LockStatus::LockedUntil(_))
+    ));
+    assert!(
+        matches!(
+            pipeline
+                .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+                .await,
+            Err(LoginError::Locked { .. })
+        ),
+        "the change endpoint is locked for this account"
+    );
+
+    // The sign-in budget is a different one: the correct password still
+    // signs in, and this account has no factor so the grant is outright.
+    let signed_in = pipeline.password_login("alice", PASSWORD, None).await;
+    assert!(
+        matches!(signed_in, Ok(LoginOutcome::Granted { .. })),
+        "a spent change budget must not stop the sign-in, got {signed_in:?}"
+    );
+}
+
 /// The hash write and the state write never disagree: when the state write
 /// fails, the previous hash is put back, so the old password still works and
 /// the new one never does.
