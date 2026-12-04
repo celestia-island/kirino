@@ -127,7 +127,8 @@ pub type LegacyPasswordState = Arc<dyn Fn(&str, DateTime<Utc>) -> PasswordState 
 /// family runs. The same setting gates a password change: a change verifies
 /// the current password, so under any policy that asks for a second factor
 /// the change is parked and completed through
-/// [`complete_login`](LoginPipeline::complete_login) exactly like a sign-in.
+/// [`complete_login`](LoginPipeline::complete_login) like a sign-in, spending
+/// its own change budget while it is parked and subject to the sign-in lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MfaRequirement {
@@ -784,10 +785,28 @@ impl LoginPipeline {
             JourneyPurpose::Login => self.lock_keys(&account, hop),
             JourneyPurpose::PasswordChange { .. } => self.change_lock_keys(&account, hop),
         };
+        // A parked CHANGE is also refused while the account's SIGN-IN budget is
+        // locked. Counting stays apart - a wrong factor on a change never
+        // spends a sign-in slot - but the check reads both: the sign-in lock
+        // is the account's last door, and someone who got a change parked
+        // before it closed must not finish it with a stolen factor while the
+        // owner is locked out. This mirrors the sign-in side, where a parked
+        // factor step is refused once the account is locked.
+        let sign_in_keys = match record.purpose() {
+            JourneyPurpose::Login => None,
+            JourneyPurpose::PasswordChange { .. } => Some(self.lock_keys(&account, hop)),
+        };
         if let Some(until) = self.blocked_at(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked { account, until })
                 .await;
             return Err(LoginError::Locked { until });
+        }
+        if let Some(sign_in) = &sign_in_keys {
+            if let Some(until) = self.blocked_at(sign_in, now).await? {
+                self.audit(LoginEvent::AccountLocked { account, until })
+                    .await;
+                return Err(LoginError::Locked { until });
+            }
         }
 
         // 4. Verify the factor; a refusal spends the token and re-issues.
@@ -869,10 +888,13 @@ impl LoginPipeline {
     /// sign-in.
     ///
     /// A password change verifies the current password, so it is a guessing
-    /// oracle like login and takes an attempt slot like one — a locked account
-    /// is refused with [`LoginError::Locked`] before anything is read, an
-    /// unknown account pays the dummy cost, and a wrong current password is
-    /// [`LoginError::InvalidCredentials`]. The new password must pass the
+    /// oracle like login and takes an attempt slot before anything is read —
+    /// but from the CHANGE budget, not the sign-in one (see `change_lock_keys`):
+    /// a spent change budget refuses with [`LoginError::Locked`] and never
+    /// costs the account a sign-in slot. An unknown account pays the dummy
+    /// cost, and a wrong current password is [`LoginError::InvalidCredentials`].
+    /// A change parked for a factor is refused by the sign-in lock too (see
+    /// [`complete_login`](Self::complete_login)). The new password must pass the
     /// kernel's strength rules and is hashed at once. Then the **MFA gate**:
     /// a change is a credential write, and under any policy that demands a
     /// second factor it is parked under a pending token

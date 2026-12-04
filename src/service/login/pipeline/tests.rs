@@ -65,6 +65,11 @@ impl Table {
     fn verify_calls(&self) -> usize {
         self.verify_calls.load(Ordering::SeqCst)
     }
+
+    /// The stored hash for `account`, so a test can say which password stands.
+    fn stored_hash(&self, account: &str) -> Option<String> {
+        self.hashes.lock().unwrap().get(account).cloned()
+    }
 }
 
 #[async_trait::async_trait]
@@ -492,6 +497,75 @@ async fn a_wrong_factor_on_a_parked_change_spends_the_change_budget() {
             "a wrong factor on a parked change must NOT write into the sign-in bucket"
         );
     }
+}
+
+/// A parked change is refused while the account's sign-in budget is locked.
+///
+/// Counting is apart - a wrong factor on a change spends a change slot - but
+/// the check reads the sign-in lock too. Someone who got a change parked
+/// before the account was locked must not finish it with a stolen factor while
+/// the owner is locked out; the sign-in lock is the account's last door, and
+/// the sign-in side already refuses a parked factor step under it.
+///
+/// Negative control (applied and seen red): drop the sign-in read for a change
+/// journey - `a parked change must be refused while the sign-in budget is
+/// locked`, the fold goes through instead.
+#[tokio::test]
+async fn a_parked_change_is_refused_while_the_sign_in_budget_is_locked() {
+    let policy = LockoutPolicy::new(5, 300, 900);
+    let store = Arc::new(InMemoryLockoutStore::new());
+    let totp = Arc::new(Totp::default());
+    let (pipeline, table, states) = rig(|b| {
+        b.lockout(store.clone() as Arc<dyn LockoutStore>, policy)
+            .mfa(two_factor(), totp.clone(), pending(), five_minutes())
+    });
+    table.add("alice", PASSWORD);
+    totp.enroll("alice");
+    states
+        .put("alice", PasswordState::rotated(Utc::now()))
+        .await
+        .unwrap();
+
+    // The change parks while the account can still sign in.
+    let parked = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await
+        .unwrap();
+    let token = change_token(parked).await;
+
+    // Then the sign-in budget fills: five wrong passwords.
+    for _ in 0..5 {
+        let _ = pipeline.password_login("alice", "wrong", None).await;
+    }
+    assert!(matches!(
+        store.status(&LockKey::account("alice"), Utc::now()).await,
+        Ok(LockStatus::LockedUntil(_))
+    ));
+
+    // The RIGHT factor must not finish the parked change now.
+    let refused = pipeline
+        .complete_login(&token, &Presented::Otp, TOTP, None)
+        .await;
+    assert!(
+        matches!(refused, Err(LoginError::Locked { .. })),
+        "a parked change must be refused while the sign-in budget is locked, got {refused:?}"
+    );
+    // …and nothing was written: the stored hash is still the OLD password's.
+    // (The lock answers every sign-in right now, so the credential table is
+    // the only witness that can tell the two passwords apart.)
+    let stored = table
+        .stored_hash("alice")
+        .expect("the account still has a stored hash");
+    // Argon2 salts each hash, so the two passwords are told apart by
+    // verification, never by string equality.
+    assert!(
+        verify_password(PASSWORD, &stored).unwrap(),
+        "the refused fold must leave the OLD password in place"
+    );
+    assert!(
+        !verify_password(OTHER_PASSWORD, &stored).unwrap(),
+        "the refused fold must not have written the new password"
+    );
 }
 
 /// The hash write and the state write never disagree: when the state write
