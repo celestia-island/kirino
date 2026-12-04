@@ -440,14 +440,16 @@ impl LoginPipeline {
     ///
     /// A change is attempted from inside an already-authenticated session, so
     /// the question its budget answers is "is someone who holds a session
-    /// guessing the OLD password?" — never "is someone guessing this account's
+    /// guessing the OLD password?" - never "is someone guessing this account's
     /// password?", which is the sign-in budget's question. Keying the change
-    /// into the sign-in bucket let any session holder burn that bucket with a
-    /// few wrong current passwords and lock the real owner out of signing in
-    /// with the right one, and only a successful sign-in clears the sign-in
-    /// bucket, so the owner could not recover by waiting either. Both buckets
-    /// live under the `pwdchange` namespace, so a change attempt can never
-    /// spend a sign-in slot. Recovery is kept apart too: a completed change
+    /// into the sign-in bucket let someone who holds a session for the account
+    /// AND knows its current password burn the sign-in budget with a few wrong
+    /// current passwords, and lock the real owner out of signing in with the
+    /// right one for the sign-in window. Holding the session alone is not
+    /// enough to reach that: burning the budget takes a current-password
+    /// attempt, so the exposure is a valid credential used against its own
+    /// account, not any token. Both buckets live under the `pwdchange`
+    /// namespace, so a change attempt can never spend a sign-in slot. Recovery is kept apart too: a completed change
     /// (directly, or in the fold of a parked one) clears the change budget and
     /// never the sign-in one, and a successful sign-in clears the sign-in
     /// budget and never the change one - so each budget is only ever cleared
@@ -774,9 +776,10 @@ impl LoginPipeline {
         //    journey parked for a factor continues the attempt that parked
         //    it, so it spends that attempt's budget: a sign-in journey the
         //    sign-in buckets, a change journey the change ones. Keying the
-        //    change journey into the sign-in buckets here let a session holder
-        //    burn the sign-in budget through the factor step of a change, which
-        //    is the lockout this namespace split exists to remove.
+        //    change journey into the sign-in buckets here let someone who had
+        //    already parked a change (which takes the current password) burn
+        //    the sign-in budget through wrong factors against it - the lockout
+        //    this namespace split exists to remove, reached by a second door.
         let keys = match record.purpose() {
             JourneyPurpose::Login => self.lock_keys(&account, hop),
             JourneyPurpose::PasswordChange { .. } => self.change_lock_keys(&account, hop),

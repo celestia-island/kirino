@@ -1280,8 +1280,9 @@ async fn a_locked_account_never_reaches_the_credential_verifier() {
     // budget under the `pwdchange` namespace. A sign-in lock therefore leaves
     // the change endpoint its full budget — the two answer different
     // questions (see `change_lock_keys`). Before the namespaces were split,
-    // this call answered `Locked` and a session holder could lock the owner
-    // out of signing in by failing changes.
+    // this call answered `Locked`, and someone holding a session and the
+    // current password could lock the owner out of signing in by failing
+    // changes.
     let changed = pipeline
         .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
         .await;
