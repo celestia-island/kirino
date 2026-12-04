@@ -260,7 +260,7 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         let store_hook = Arc::clone(&store);
         let seen = Arc::clone(&observed);
         let hook: VerifyHook = Arc::new(move |_nth: usize| {
-            let sample = store_hook.peek_failures(&LockKey::account("alice"));
+            let sample = store_hook.peek_failures(&LockKey::scoped("pwdchange", "alice"));
             seen.lock().unwrap().push(sample);
         });
         *table.on_verify.lock().unwrap() = Some(hook);
@@ -298,9 +298,20 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         // The slot was taken before the credential was read: the bucket now
         // holds exactly this many failures.
         let stored = store
+            .status(&LockKey::scoped("pwdchange", "alice"), Utc::now())
+            .await
+            .unwrap();
+        // …and the SIGN-IN bucket is never touched by a change attempt: a
+        // session holder failing to guess the old password must not lock the
+        // owner out of signing in.
+        let sign_in = store
             .status(&LockKey::account("alice"), Utc::now())
             .await
             .unwrap();
+        assert!(
+            matches!(sign_in, LockStatus::Clear),
+            "a change attempt must never write into the sign-in bucket, got {sign_in:?}"
+        );
         if attempt < 5 {
             assert!(
                 matches!(stored, LockStatus::Clear),
@@ -314,12 +325,22 @@ async fn a_change_password_flood_counts_before_it_verifies() {
         }
     }
 
-    // The sixth is refused before any verification happens.
+    // The sixth is refused before any verification happens - and the sign-in
+    // bucket is still clear, so the owner can still sign in with the right
+    // password while the change endpoint is locked.
+    let sign_in_after = store
+        .status(&LockKey::account("alice"), Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        matches!(sign_in_after, LockStatus::Clear),
+        "five failed changes must leave the sign-in bucket untouched, got {sign_in_after:?}"
+    );
     let verified_before = table.verify_calls();
     let sixth = pipeline
         .change_password("alice", "wrong-current", OTHER_PASSWORD, None)
         .await
-        .expect_err("the account is locked");
+        .expect_err("the change bucket is full");
     assert!(
         matches!(sixth, LoginError::Locked { .. }),
         "a filled bucket must lock, got {sixth:?}"
@@ -1113,14 +1134,20 @@ async fn a_locked_account_never_reaches_the_credential_verifier() {
         5,
         "a locked account's credential is never read or hashed"
     );
-    // The change path is gated the same way.
-    assert!(matches!(
-        pipeline
-            .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
-            .await,
-        Err(LoginError::Locked { .. })
-    ));
-    assert_eq!(table.verify_calls(), 5);
+    // The change path is NOT gated by the sign-in lock: it spends its own
+    // budget under the `pwdchange` namespace. A sign-in lock therefore leaves
+    // the change endpoint its full budget — the two answer different
+    // questions (see `change_lock_keys`). Before the namespaces were split,
+    // this call answered `Locked` and a session holder could lock the owner
+    // out of signing in by failing changes.
+    let changed = pipeline
+        .change_password("alice", PASSWORD, OTHER_PASSWORD, None)
+        .await;
+    assert!(
+        matches!(changed, Ok(PasswordChangeOutcome::Changed)),
+        "the change budget is separate from the sign-in lock, got {changed:?}"
+    );
+    assert_eq!(table.verify_calls(), 6, "the change verified once");
 }
 
 /// The attempt slot is atomic, so a burst cannot slip past a budget: of

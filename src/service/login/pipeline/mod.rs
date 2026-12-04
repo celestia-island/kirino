@@ -436,6 +436,29 @@ impl LoginPipeline {
         (LockKey::account(account), by_hop)
     }
 
+    /// The buckets a password CHANGE spends, kept apart from the sign-in ones.
+    ///
+    /// A change is attempted from inside an already-authenticated session, so
+    /// the question its budget answers is "is someone who holds a session
+    /// guessing the OLD password?" — never "is someone guessing this account's
+    /// password?", which is the sign-in budget's question. Keying the change
+    /// into the sign-in bucket let any session holder burn that bucket with a
+    /// few wrong current passwords and lock the real owner out of signing in
+    /// with the right one, and only a successful sign-in clears the sign-in
+    /// bucket, so the owner could not recover by waiting either. Both buckets
+    /// live under the `pwdchange` namespace, so no change can ever touch a
+    /// sign-in slot.
+    fn change_lock_keys(&self, account: &str, hop: Option<&str>) -> LockKeys {
+        const NAMESPACE: &str = "pwdchange";
+        let by_hop = match (self.lockout_scope, hop) {
+            (LockoutScope::AccountAndHop, Some(hop)) => {
+                Some(LockKey::scoped(&format!("{NAMESPACE}|{hop}"), account))
+            }
+            _ => None,
+        };
+        (LockKey::scoped(NAMESPACE, account), by_hop)
+    }
+
     /// Take the attempt slot in every bucket before any credential is read:
     /// `Some(until)` when any bucket is already blocked.
     async fn reserve_attempt(
@@ -856,7 +879,7 @@ impl LoginPipeline {
         hop: Option<&str>,
     ) -> Result<PasswordChangeOutcome, LoginError> {
         let now = (self.clock)();
-        let keys = self.lock_keys(account, hop);
+        let keys = self.change_lock_keys(account, hop);
         if let Some(until) = self.reserve_attempt(&keys, now).await? {
             self.audit(LoginEvent::AccountLocked {
                 account: account.to_owned(),
