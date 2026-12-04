@@ -10,17 +10,18 @@ license-file = "../../LICENSE"
 workspace = true
 
 [features]
-default = []
-ts = ["dep:ts-rs", "kirino/ts"]
+default = ["login-pipeline"]
+login-pipeline = ["kirino/login-pipeline"]
+ts = ["dep:ts-rs"]
 # Passthrough: kirino-session's postgres-backed store (the Db mapping arm).
 postgres = ["kirino-session/postgres"]
 
 [dependencies]
-# The protocol cores this crate composes - OPTIONAL (the session/ts
-# precedent): nothing references `kirino::` until the A3 endpoints land,
-# and an unconditional dep would force every consumer to build all of
-# kirino's default dependencies for a serde-only crate today.
-kirino = { path = "../..", version = "0.12", optional = true }
+# A3: the login pipeline types this crate's endpoint layer maps. The
+# optional era ended here — the crate's own header promised the framework
+# (axum) would stay out until A3, and the pipeline types come from the
+# root crate without it.
+kirino = { path = "../..", version = "0.12", default-features = false }
 # A2: the session plumbing this crate composes (the store, the token
 # manager, the cookie policy) and the SessionError the vocabulary maps.
 kirino-session = { path = "../session", version = "0.9", default-features = false }
@@ -28,6 +29,7 @@ serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
 
 [dev-dependencies]
+anyhow = "^1"
 # The two error-constructor deps the mapping fixture names (dev-only).
 lacrymira = "^0.2"
 jsonwebtoken = { version = "^12", features = ["rust_crypto"] }

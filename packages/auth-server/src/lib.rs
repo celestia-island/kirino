@@ -22,6 +22,7 @@
 //! additively.
 
 pub mod error;
+pub mod login;
 pub mod session;
 
 pub use error::{AuthError, AuthErrorCode};

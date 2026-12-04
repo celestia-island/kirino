@@ -63,6 +63,9 @@ pub enum AuthErrorCode {
     SessionRevoked,
     /// A2: the session token is malformed or otherwise unverifiable.
     SessionInvalid,
+    /// A3: the proposed password fails the strength rules — 422, the
+    /// client can fix it and retry.
+    PasswordWeak,
     /// A2: the session store or its keys are broken — a server-side
     /// fault, not a visitor error.
     SessionStoreUnavailable,
@@ -93,6 +96,7 @@ impl AuthErrorCode {
             Self::SessionInvalid => "Auth.SessionInvalid",
             Self::SessionStoreUnavailable => "Auth.SessionStoreUnavailable",
             Self::AuthFacilityUnavailable => "Auth.AuthFacilityUnavailable",
+            Self::PasswordWeak => "Auth.PasswordWeak",
         }
     }
 
@@ -111,6 +115,7 @@ impl AuthErrorCode {
             Self::SessionExpired | Self::SessionRevoked | Self::SessionInvalid => 401,
             Self::SessionStoreUnavailable => 500,
             Self::AuthFacilityUnavailable => 503,
+            Self::PasswordWeak => 422,
         }
     }
 }
@@ -179,6 +184,7 @@ mod tests {
         AuthErrorCode::SessionInvalid,
         AuthErrorCode::SessionStoreUnavailable,
         AuthErrorCode::AuthFacilityUnavailable,
+        AuthErrorCode::PasswordWeak,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -203,11 +209,12 @@ mod tests {
                 AuthErrorCode::SessionRevoked => "session revoked",
                 AuthErrorCode::SessionInvalid => "session invalid",
                 AuthErrorCode::SessionStoreUnavailable => "session store unavailable",
+                AuthErrorCode::PasswordWeak => "password weak",
                 AuthErrorCode::AuthFacilityUnavailable => "auth facility unavailable",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 16, "the vocabulary has 16 members");
+        assert_eq!(ALL.len(), 17, "the vocabulary has 17 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -268,6 +275,7 @@ mod tests {
                 "Auth.AuthFacilityUnavailable",
                 503,
             ),
+            (AuthErrorCode::PasswordWeak, "Auth.PasswordWeak", 422),
         ];
         assert_eq!(
             expected.len(),
@@ -323,6 +331,7 @@ mod tests {
                 AuthErrorCode::AuthFacilityUnavailable,
                 "auth_facility_unavailable",
             ),
+            (AuthErrorCode::PasswordWeak, "password_weak"),
         ];
         assert_eq!(expected.len(), ALL.len());
         for (code, wire) in expected {

@@ -49,6 +49,7 @@ describe("the auth-server vocabulary spelling", () => {
       "passkey_already_registered", "too_many_attempts",
       "session_expired", "session_revoked", "session_invalid",
       "session_store_unavailable", "auth_facility_unavailable",
+      "password_weak",
     ]);
     expect(members).toEqual(expected);
   });
