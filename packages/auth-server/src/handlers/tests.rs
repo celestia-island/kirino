@@ -7,7 +7,7 @@
 //! `into_make_service_with_connect_info::<SocketAddr>()` — the same
 //! make-service a host serves it with — and each request carries the peer the
 //! fixtures want it to come from. A request that wants "no connect info at
-//! all" goes through the bare `test_peer` fallback ([`Fixture::without_peer`]).
+//! all" goes through the bare `test_peer` fallback.
 
 use anyhow::Result;
 use std::{
@@ -711,16 +711,11 @@ async fn a_journey_parked_from_a_peer_completes_from_the_same_peer() {
     assert_eq!(body_json(&body)["username"], BOB);
 }
 
-/// **S0, the other half — a journey is bound to the hop it was parked on.**
-///
-/// The body carries no hop, so there is nothing for the caller to claim: the
-/// token parked from [`HERE`], presented from [`ELSEWHERE`], is refused with
-/// the opaque `Auth.SecondFactorInvalid` 401. The right code makes no
-/// difference — the refusal is the hop's, not the proof's — and it is not
-/// recoverable: the presented token was claimed before the comparison, so
 /// MUT:factor-empty-refused — an EMPTY factor string is refused, not
-/// waved through (R6-a2-r6-fix M-c: `presented("") => None` fell into
-/// `Some(Other(""))` and the parked journey completed).
+/// waved through (R6's fixture gap: `presented("") => None` falls into
+/// `Some(Other(""))` and the parked journey completed). The body carries a
+/// WELL-FORMED proof so the request reaches the factor mapping — the guard
+/// answers 401 fail-closed, and deleting it reddens this test.
 #[tokio::test]
 async fn an_empty_factor_is_refused() {
     let users = Users::new();
@@ -733,16 +728,20 @@ async fn an_empty_factor_is_refused() {
         &fixture.app,
         HERE,
         routes::CONTINUE_LOGIN,
-        &format!(r#"{{"pending_token":"{pending}","factor":""}}"#),
+        &format!(r#"{{"pending_token":"{pending}","factor":"","proof":"{TOTP}"}}"#),
     )
     .await;
-    // The params-validation layer answers 422 (a malformed field) — the
-    // safety property is that the journey did NOT complete: no token, no
-    // mint, and the pending journey is untouched.
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(headers.get("authorization").is_none());
 }
 
+/// **S0, the other half — a journey is bound to the hop it was parked on.**
+///
+/// The body carries no hop, so there is nothing for the caller to claim: the
+/// token parked from [`HERE`], presented from [`ELSEWHERE`], is refused with
+/// the opaque `Auth.SecondFactorInvalid` 401. The right code makes no
+/// difference — the refusal is the hop's, not the proof's — and it is not
+/// recoverable: the presented token was claimed before the comparison, so
 /// retrying from the right peer afterwards is refused too.
 #[tokio::test]
 async fn a_journey_presented_from_another_peer_is_refused() {
