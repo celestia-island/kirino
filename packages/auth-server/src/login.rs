@@ -13,21 +13,23 @@
 use crate::error::{AuthError, AuthErrorCode};
 use kirino::service::login::pipeline::{LoginError, LoginOutcome};
 
-/// The route constants the endpoint layer answers (the family names the
-/// deployments already serve).
+/// The route constants the endpoint layer answers. The login paths
+/// mirror the family's compile-time wire (`packages/session/src/auth_surface.rs`,
+/// `/api/auth/...`); the session paths (logout/whoami/unlock) are ayane's
+/// names under the same prefix — the surface mirror grows with A3.1.
 pub mod routes {
     /// The password step.
-    pub const LOGIN: &str = "/auth/login";
+    pub const LOGIN: &str = "/api/auth/login";
     /// The second-factor step (the parked journey's proof).
-    pub const LOGIN_STEP: &str = "/auth/login/step";
+    pub const LOGIN_STEP: &str = "/api/auth/login/begin";
     /// Continue a parked journey after an external proof.
-    pub const CONTINUE_LOGIN: &str = "/auth/login/continue";
+    pub const CONTINUE_LOGIN: &str = "/api/auth/login/continue";
     /// Kill the current session.
-    pub const LOGOUT: &str = "/auth/logout";
+    pub const LOGOUT: &str = "/api/auth/logout";
     /// Who the session belongs to.
-    pub const WHOAMI: &str = "/auth/whoami";
+    pub const WHOAMI: &str = "/api/auth/whoami";
     /// Unlock a mailbox session (the password proof).
-    pub const UNLOCK: &str = "/auth/unlock";
+    pub const UNLOCK: &str = "/api/auth/unlock";
 }
 
 /// Map a pipeline refusal to the shared vocabulary.
@@ -80,20 +82,20 @@ pub enum LoginResponse {
         missing: Vec<String>,
     },
     /// The password may be used for nothing but a change.
-    PasswordChangeRequired,
+    PasswordChangeRequired {
+        /// Why: the bootstrap password, or past its maximum age.
+        reason: String,
+    },
     /// The account is blocked until this instant (RFC 3339).
     Locked {
         /// When the block ends.
         until: String,
     },
-    /// A refusal — the vocabulary member carries the status and prose.
+    /// A refusal — the shared [`AuthError`] shape (one wire form for one
+    /// refusal concept, not two).
     Refused {
-        /// The machine path (`Auth.InvalidCredentials`, …).
-        code_path: String,
-        /// The HTTP status the REST mapping answers with.
-        http_status: u16,
-        /// Visitor-facing prose.
-        prose: String,
+        /// The refusal: code path + HTTP status + prose.
+        error: crate::error::AuthError,
     },
 }
 
@@ -115,16 +117,19 @@ pub fn login_response(outcome: &LoginOutcome) -> LoginResponse {
         LoginOutcome::NeedsEnrollment { missing } => LoginResponse::NeedsEnrollment {
             missing: missing.iter().map(|f| f.amr().to_owned()).collect(),
         },
-        LoginOutcome::PasswordChangeRequired { .. } => LoginResponse::PasswordChangeRequired,
+        LoginOutcome::PasswordChangeRequired { reason } => LoginResponse::PasswordChangeRequired {
+            reason: format!("{reason:?}"),
+        },
         LoginOutcome::Locked { until } => LoginResponse::Locked {
             until: until.to_rfc3339(),
         },
         // LoginOutcome is #[non_exhaustive]: a future outcome defaults to
         // the store-unavailable refusal rather than breaking this crate.
         _ => LoginResponse::Refused {
-            code_path: "Auth.SessionStoreUnavailable".to_owned(),
-            http_status: 500,
-            prose: "session storage is unavailable".to_owned(),
+            error: AuthError::new(
+                AuthErrorCode::SessionStoreUnavailable,
+                "session storage is unavailable".to_owned(),
+            ),
         },
     }
 }
