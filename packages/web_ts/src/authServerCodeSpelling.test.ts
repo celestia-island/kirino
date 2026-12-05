@@ -62,6 +62,14 @@ describe("the auth-server vocabulary spelling", () => {
     expect(members).toEqual(expected);
   });
 
+  it("the core's policy-violation vocabulary is re-exported too", () => {
+    // A9: a webui that edits a policy needs the names the server refuses
+    // with, so the binding ships beside the auth-server ones.
+    expect(indexSource).toContain(
+      'export type { LoginPolicyViolation } from "./generated/LoginPolicyViolation"',
+    );
+  });
+
   it("all three auth-server bindings are re-exported from the package entry", () => {
     expect(indexSource).toContain('export type { AuthError } from "./generated/AuthError"');
     expect(indexSource).toContain('export type { AuthErrorCode } from "./generated/AuthErrorCode"');
