@@ -14,7 +14,8 @@ import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 20 members include A2's session-lifecycle codes and A5's OAuth pair;
+// The 20 members include A2's session-lifecycle codes, A5's OAuth pair and
+// A6's CSRF member — the set-equality assertion catches any member dropped
 // the set-equality assertion catches any member that goes missing
 // (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
