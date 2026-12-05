@@ -24,17 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The old recipe (hosted runner + cargo install --branch dev) has failed
-      # on every run since 2026-08-06: the lagrange dev branch no longer
-      # builds. Use the preinstalled binary on the self-hosted pool instead
-      # (crates.io 0.2.6 == git master), with a cargo-install fallback.
       # The hikari webui lane needs lagrange's SOURCES beside this repo (the
       # SSR renderer renders every page through the family component tree,
-      # diagrams included) — a `cargo install` binary cannot serve them.
+      # diagrams included) — a `cargo install` binary cannot serve them. The
+      # retired fallback recipe (hosted runner + `cargo install --branch dev`,
+      # then a preinstalled pool binary) is gone with the legacy chrome lane:
+      # a pinned released tag is the only surface this site builds through.
       - uses: actions/checkout@v7
         with:
           repository: celestia-island/lagrange
-          ref: v0.3.39
+          ref: v0.3.44
           path: lagrange
 
       - uses: pnpm/action-setup@v4
