@@ -216,6 +216,36 @@ mod tests {
         assert_eq!(grant.provider, "gitlab-self-hosted");
         assert_ne!(grant.provider, grant.subject);
         assert_ne!(grant.subject, grant.address.clone().unwrap_or_default());
+
+        // And a SECOND provider through the same projection: a hardcoded
+        // provider satisfies one run but not both (R2-a5 S1).
+        let other = FederatedGrant::from_relay(relay_with("google", "sub-9", None));
+        assert_eq!(other.provider, "google");
+        assert_ne!(grant.provider, other.provider, "the provider is carried");
+
+        fn relay_with(
+            provider: &str,
+            subject: &str,
+            return_to: Option<&str>,
+        ) -> kirino::auth::passport::oauth::RelayLogin {
+            kirino::auth::passport::oauth::RelayLogin {
+                identity: kirino::auth::identity::external::ExternalIdentity {
+                    provider: provider.to_owned(),
+                    issuer: None,
+                    subject: subject.to_owned(),
+                },
+                profile: kirino::auth::passport::oauth::ProviderIdentity {
+                    subject: "profile-side".to_owned(),
+                    username: None,
+                    email: None,
+                    email_verified: None,
+                    display_name: None,
+                    issuer: None,
+                    claims: serde_json::Value::Null,
+                },
+                return_to: return_to.map(str::to_owned),
+            }
+        }
         assert_eq!(grant.issuer.as_deref(), Some("https://github.com"));
         // The JOIN KEY is the identity's subject, never the profile's and
         // never the address.
