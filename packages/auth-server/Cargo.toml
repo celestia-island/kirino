@@ -17,7 +17,8 @@ ts = ["dep:ts-rs"]
 # purpose: the crate is framework-free by default (the `packages/session`
 # precedent), so a consumer that only wants the vocabulary, the mappings or
 # the session plumbing builds no web framework. Turning it on also pulls the
-# pipeline types the handlers hand to the router.
+# pipeline types the handlers hand to the router; the lane never carries the
+# feature in default builds, and the mount test catches a route left unhooked.
 axum = ["dep:axum", "dep:uuid"]
 # Passthrough: kirino-session's postgres-backed store (the Db mapping arm).
 postgres = ["kirino-session/postgres"]
@@ -35,7 +36,8 @@ serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
 # A3.1: the HTTP binding (`handlers`), behind the `axum` feature. `uuid` is
 # the grant's subject: a v5 UUID folded from the account, so a subject is
-# stable across restarts and replicas.
+# stable across restarts and replicas. MUT:login-outcome-shaped — the
+# handler fixture reddens if this fold ever becomes a per-grant random.
 axum = { version = "^0.8", optional = true }
 uuid = { version = "^1", features = ["v5"], optional = true }
 
