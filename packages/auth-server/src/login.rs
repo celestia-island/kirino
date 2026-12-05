@@ -13,10 +13,13 @@
 use crate::error::{AuthError, AuthErrorCode};
 use kirino::service::login::pipeline::{LoginError, LoginOutcome};
 
-/// The route constants the endpoint layer answers. The login paths
-/// mirror the family's compile-time wire (`packages/session/src/auth_surface.rs`,
-/// `/api/auth/...`); the session paths (logout/whoami/unlock) are ayane's
-/// names under the same prefix — the surface mirror grows with A3.1.
+/// The route constants the endpoint layer answers, from the A3 spec
+/// (`_ledger/auth-composition.md` §1). `LOGIN` and `LOGIN_STEP` additionally
+/// match the family's compile-time wire (`packages/session/src/auth_surface.rs`
+/// serves `/api/auth/login` and `/api/auth/login/begin`); `CONTINUE_LOGIN`,
+/// `LOGOUT`, `WHOAMI` and `UNLOCK` are this layer's own names under the same
+/// prefix — the surface mirror has no counterpart for them today, and no
+/// test cross-checks the constants against `AUTH_ENDPOINTS` (R16 S2).
 pub mod routes {
     /// The password step.
     pub const LOGIN: &str = "/api/auth/login";

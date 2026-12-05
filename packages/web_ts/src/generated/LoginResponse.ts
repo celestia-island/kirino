@@ -2,7 +2,9 @@
 import type { AuthError } from "./AuthError";
 
 /**
- * The outcome → response shape the wire answers with.
+ * The outcome → response shape the wire answers with: the shape the
+ * client switches on, where a granted login carries the proven methods
+ * and a parked login carries the pending token.
  */
 export type LoginResponse = { "outcome": "granted", 
 /**
