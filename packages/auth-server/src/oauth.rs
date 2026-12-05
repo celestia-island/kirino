@@ -194,7 +194,7 @@ mod tests {
     fn the_grant_projects_every_field() {
         let relay = kirino::auth::passport::oauth::RelayLogin {
             identity: kirino::auth::identity::external::ExternalIdentity {
-                provider: "github".to_owned(),
+                provider: "gitlab-self-hosted".to_owned(),
                 issuer: Some("https://github.com".to_owned()),
                 subject: "gh-12345".to_owned(),
             },
@@ -210,7 +210,12 @@ mod tests {
             return_to: Some("/mail".to_owned()),
         };
         let grant = FederatedGrant::from_relay(relay);
-        assert_eq!(grant.provider, "github");
+        // The three identity fields are mutually distinct in this fixture,
+        // so a field swap cannot collide on a shared prefix (R2-a5 S1:
+        // `"github"` and `"octocat"` shared one and a constant survived).
+        assert_eq!(grant.provider, "gitlab-self-hosted");
+        assert_ne!(grant.provider, grant.subject);
+        assert_ne!(grant.subject, grant.address.clone().unwrap_or_default());
         assert_eq!(grant.issuer.as_deref(), Some("https://github.com"));
         // The JOIN KEY is the identity's subject, never the profile's and
         // never the address.
