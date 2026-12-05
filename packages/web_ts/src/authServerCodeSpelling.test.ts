@@ -16,8 +16,9 @@ import authErrorSource from "./generated/AuthError.ts?raw";
 
 // The 17 members include A2's session-lifecycle codes (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
-// kirino #263 and pinned here (MUT:auth-server-wire-spelling) so a
-// TS-side spelling drift reddens the same way a serde-side flip does.
+// kirino #263 and pinned here so a TS-side spelling drift reddens the same
+// way a serde-side flip does: MUT:auth-server-wire-spelling catches it,
+// and the set-equality assertion never accepts a count-preserving alias.
 describe("the auth-server vocabulary spelling", () => {
   it("AuthErrorCode.ts speaks snake_case, matching the Rust serde form", () => {
     expect(authErrorCodeSource).toContain('"invalid_credentials"');
