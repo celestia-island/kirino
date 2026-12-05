@@ -17,6 +17,10 @@ login-pipeline = ["kirino/login-pipeline"]
 passkey = ["kirino/auth-webauthn"]
 # A5: the OAuth RP ceremony types the orchestration wraps.
 oauth = ["kirino/auth-oauth", "dep:chrono", "kirino-session/relay"]
+# A8: refresh rotation. NOTE: `RefreshRevocationStore` is an IN-MEMORY,
+# per-process store — a multi-replica deployment must funnel all refresh
+# traffic to the process holding it, or supply its own store.
+refresh = []
 ts = ["dep:ts-rs"]
 # A3.1: the HTTP binding — the six routes over axum. Off by default on
 # purpose: the crate is framework-free by default (the `packages/session`
