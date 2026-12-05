@@ -12,6 +12,9 @@ workspace = true
 [features]
 default = ["login-pipeline"]
 login-pipeline = ["kirino/login-pipeline"]
+# A4: the WebAuthn ceremony types the roster composes (registration and
+# assertion verification live in the root crate; this crate owns the roster).
+passkey = ["kirino/auth-webauthn"]
 ts = ["dep:ts-rs"]
 # A3.1: the HTTP binding — the six routes over axum. Off by default on
 # purpose: the crate is framework-free by default (the `packages/session`
