@@ -338,6 +338,10 @@ mod tests {
             .expect("invited");
         assert_eq!(params.token, "tok");
         assert_eq!(params.username, "alice");
+        // The password is the ONE field this path carries that the host
+        // cannot recover elsewhere: blanking it created every account with
+        // an empty password while the suite stayed green (R2-a7-b S1).
+        assert_eq!(params.password, "secret");
         assert_eq!(params.email.as_deref(), Some("alice@example.test"));
         assert_eq!(params.client_ip.as_deref(), Some("203.0.113.7"));
         assert_eq!(params.client_ua.as_deref(), Some("test-ua"));
