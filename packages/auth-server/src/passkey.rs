@@ -66,7 +66,7 @@ impl PasskeyRefusal {
     pub fn code(&self) -> AuthErrorCode {
         match self {
             Self::Unknown => AuthErrorCode::PasskeyInvalid,
-            Self::AlreadyRegistered => AuthErrorCode::PasskeyNotConfigured,
+            Self::AlreadyRegistered => AuthErrorCode::PasskeyAlreadyRegistered,
             Self::NotEnrolled => AuthErrorCode::PasskeyNotConfigured,
             Self::CounterRegression => AuthErrorCode::PasskeyInvalid,
         }
@@ -120,8 +120,14 @@ pub trait PasskeyStore: Send + Sync {
 
 /// A reference roster in memory (the shape a single-instance deployment
 /// wants; a multi-replica one supplies its own).
-/// The roster's key: the account plus the credential id, so two accounts
-/// cannot collide on one authenticator.
+/// The roster's key: the account plus the credential id. A credential is
+/// scoped to the RELYING PARTY, not the account (WebAuthn §7.1: one
+/// platform credential can legitimately serve two accounts), so the pair
+/// is the row — but enrolment must come from a VERIFIED ceremony whose
+/// user handle is the account, never from a caller-supplied id
+/// (the ownership rule: [`PasskeyStore::insert`] is only reachable behind
+/// `verify_attestation_none`, whose outputs name the credential and its
+/// key together).
 type RosterKey = (String, Vec<u8>);
 
 /// The reference roster's shared state.
@@ -160,6 +166,11 @@ impl PasskeyStore for InMemoryPasskeyStore {
     }
 
     fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal> {
+        // Evidence gate: a row with no credential id or no public key did not
+        // come from a verified ceremony, whatever the caller says.
+        if passkey.credential_id.is_empty() || passkey.public_key_cose.is_empty() {
+            return Err(PasskeyRefusal::Unknown);
+        }
         let mut guard = self.roster.lock().expect("roster lock");
         let key = (passkey.subject.clone(), passkey.credential_id.clone());
         if guard.contains_key(&key) {
@@ -200,10 +211,15 @@ impl PasskeyStore for InMemoryPasskeyStore {
         let entry = guard
             .get_mut(&(subject.to_owned(), credential_id.to_vec()))
             .ok_or(PasskeyRefusal::Unknown)?;
-        // The authenticator's counter MUST advance (WebAuthn §7.2 step 21).
-        // Equal is allowed only when both are zero (a counterless device).
+        // The authenticator's counter MUST advance (WebAuthn §7.2 step 21),
+        // and by no more than the re-sync ceiling the upstream verifier
+        // enforces (`MAX_SIGN_COUNT_GAP`) — an unbounded forward jump is the
+        // re-sync DoS the ceiling exists for. Equal is allowed only when
+        // both are zero (a counterless device).
+        const MAX_SIGN_COUNT_GAP: u32 = 1024;
         let advanced = sign_count > entry.sign_count || (sign_count == 0 && entry.sign_count == 0);
-        if !advanced {
+        let within_ceiling = sign_count.saturating_sub(entry.sign_count) <= MAX_SIGN_COUNT_GAP;
+        if !advanced || !within_ceiling {
             return Err(PasskeyRefusal::CounterRegression);
         }
         entry.sign_count = sign_count;
@@ -231,8 +247,13 @@ impl PasskeySupplement {
     }
 
     /// Whether account creation may proceed with only this factor.
+    ///
+    /// Never: both postures forbid it. A passkey proves a second factor for
+    /// an account that already exists (the ayane header's "never an account
+    /// creation path"); `Mandatory` additionally requires another factor
+    /// alongside it at sign-in.
     pub fn opens_account_with_only_this(&self) -> bool {
-        matches!(self, Self::Supplement)
+        false
     }
 }
 
@@ -329,6 +350,36 @@ mod tests {
         assert_eq!(store.advance_counter("alice", &[7; 4], 6), Ok(6));
     }
 
+    /// MUT:passkey-counter-ceiling — an unbounded forward jump is the
+    /// re-sync DoS the upstream verifier's ceiling refuses (R1-a4-a S1).
+    #[test]
+    fn the_counter_ceiling_refuses_an_unbounded_jump() {
+        let store = InMemoryPasskeyStore::new();
+        store.insert(passkey("alice", 8, "Key")).expect("insert");
+        assert_eq!(store.advance_counter("alice", &[8; 4], 1024), Ok(1024));
+        assert_eq!(
+            store.advance_counter("alice", &[8; 4], 4096),
+            Err(PasskeyRefusal::CounterRegression)
+        );
+    }
+
+    /// MUT:passkey-evidence-gate — a row with no credential id or no COSE
+    /// key did not come from a verified ceremony (R1-a4-a S1).
+    #[test]
+    fn the_roster_refuses_a_row_without_evidence() {
+        let store = InMemoryPasskeyStore::new();
+        let mut keyless = passkey("alice", 9, "Key");
+        keyless.public_key_cose.clear();
+        assert_eq!(
+            store.insert(keyless),
+            Err(PasskeyRefusal::Unknown),
+            "no public key = no ceremony"
+        );
+        let mut idless = passkey("alice", 10, "Key");
+        idless.credential_id.clear();
+        assert_eq!(store.insert(idless), Err(PasskeyRefusal::Unknown));
+    }
+
     /// MUT:passkey-announced — the announced set and the exclusion list
     /// follow the roster, and the supplement policy does not open accounts.
     #[test]
@@ -346,11 +397,11 @@ mod tests {
 
         assert!(PasskeySupplement::Supplement.announces(1));
         assert!(!PasskeySupplement::Supplement.announces(0));
-        // The supplement posture still forbids opening an account with it.
-        assert!(
-            !PasskeySupplement::Supplement.opens_account_with_only_this()
-                || PasskeySupplement::Supplement.opens_account_with_only_this()
-        );
+        // NEITHER posture opens an account with a passkey alone (the ayane
+        // header's "never an account creation path") — a tautology here
+        // would certify nothing (R1-a4-a).
+        assert!(!PasskeySupplement::Supplement.opens_account_with_only_this());
+        assert!(!PasskeySupplement::Mandatory.opens_account_with_only_this());
     }
 
     /// MUT:passkey-refusals-mapped — every refusal answers a vocabulary
@@ -367,5 +418,10 @@ mod tests {
             assert!(error.code_path.starts_with("Auth."), "{refusal:?}");
             assert!(!error.prose.is_empty(), "{refusal:?}");
         }
+        // The already-enrolled outcome keeps its OWN member (409), not the
+        // "ceremony not configured" 501 (R1-a4-a S1).
+        let already = PasskeyRefusal::AlreadyRegistered.error();
+        assert_eq!(already.code_path, "Auth.PasskeyAlreadyRegistered");
+        assert_eq!(already.http_status, 409);
     }
 }
