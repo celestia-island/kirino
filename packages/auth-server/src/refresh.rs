@@ -11,8 +11,10 @@
 
 use kirino_session::{RefreshRevocationStore, SessionError, TokenManager, TokenPair};
 
-use crate::error::{AuthError, AuthErrorCode};
-use crate::session::auth_error_for;
+use crate::{
+    error::{AuthError, AuthErrorCode},
+    session::auth_error_for,
+};
 
 /// The pair a rotation answers with.
 pub type Rotated = TokenPair;
@@ -41,12 +43,12 @@ pub async fn rotate(
 
 /// Map a rotation failure to the vocabulary.
 ///
-/// `Revoked` is the replay signal and keeps its own member; everything else
-/// is the session mapping's answer. Weaker than `auth_error_for` on one
-/// point, and deliberately: a refresh token that is merely EXPIRED is not
-/// a credential the visitor can do anything with, so it answers the same
-/// session-invalid code the rest of the layer uses rather than a
-/// distinct "your refresh token aged out" that no UI acts on differently.
+/// `Revoked` is the replay signal and keeps its own member — an audit sink
+/// reads that, and the client must NOT fall back to a non-rotating refresh.
+/// Every other variant is the session mapping's own answer, unchanged: an
+/// expired refresh token answers `SessionExpired`, an unverifiable one
+/// `SessionInvalid`, an infrastructure failure `SessionStoreUnavailable`.
+/// This function adds nothing to the vocabulary; it only names the replay.
 fn refresh_error(err: SessionError) -> AuthError {
     match err {
         SessionError::Revoked => AuthError::new(
@@ -98,7 +100,10 @@ mod tests {
     }
 
     /// MUT:refresh-maps — a token that does not verify answers the session
-    /// vocabulary, not a bare error.
+    /// vocabulary the rest of the layer uses, and a REPLAY answers the
+    /// revoked member with its OWN prose (an audit sink reads that), not
+    /// the generic invalid-session line (R1-a8-a S2/S3: the passthrough
+    /// and the revoked prose both survived a flattening mutation).
     #[tokio::test]
     async fn an_unverifiable_token_answers_the_vocabulary() {
         let manager = manager();
@@ -106,7 +111,29 @@ mod tests {
         let err = rotate(&manager, &revocations, "not-a-token")
             .await
             .expect_err("garbage");
-        assert!(err.code_path.starts_with("Auth."), "{}", err.code_path);
+        // The exact member, not merely an "Auth.*" prefix: a garbage token
+        // is the invalid-session member this layer already speaks.
+        assert_eq!(err.code_path, "Auth.SessionInvalid");
         assert!(!err.prose.is_empty());
+
+        // And the replay's prose names the replay.
+        let pair = manager
+            .issue_pair(
+                uuid::Uuid::nil(),
+                "alice".to_owned(),
+                vec!["member".to_owned()],
+            )
+            .expect("issue");
+        let _ = rotate(&manager, &revocations, &pair.refresh_token)
+            .await
+            .expect("first rotation");
+        let replay = rotate(&manager, &revocations, &pair.refresh_token)
+            .await
+            .expect_err("replay");
+        assert_eq!(replay.code_path, "Auth.SessionRevoked");
+        assert_eq!(
+            replay.prose, "this refresh token was already used — sign in again",
+            "the replay prose an audit sink reads"
+        );
     }
 }
