@@ -102,10 +102,16 @@ pub trait PasskeyStore: Send + Sync {
     /// One credential by id, if this account holds it.
     fn get(&self, subject: &str, credential_id: &[u8]) -> Option<StoredPasskey>;
 
-    /// Which account holds this credential — the lookup an assertion makes
-    /// before it can verify anything (a presented credential id names no
-    /// account by itself). `None` when no account holds it.
-    fn owner_of(&self, credential_id: &[u8]) -> Option<StoredPasskey>;
+    /// EVERY account holding this credential.
+    ///
+    /// A credential is scoped to the relying party, not the account: one
+    /// platform credential may legitimately serve two accounts, so a
+    /// presented credential id names a SET of owners, never one. The
+    /// caller disambiguates with the user handle the ceremony carries —
+    /// returning a single row here would resolve the ambiguity by
+    /// iteration order and could verify an assertion against the wrong
+    /// account (R2-a4 S1).
+    fn owners_of(&self, credential_id: &[u8]) -> Vec<StoredPasskey>;
 
     /// Enrol a credential. Refuses a duplicate id (`AlreadyRegistered`).
     fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal>;
@@ -178,18 +184,24 @@ impl PasskeyStore for InMemoryPasskeyStore {
             .cloned()
     }
 
-    fn owner_of(&self, credential_id: &[u8]) -> Option<StoredPasskey> {
+    fn owners_of(&self, credential_id: &[u8]) -> Vec<StoredPasskey> {
         let guard = self.roster.lock().expect("roster lock");
-        guard
+        let mut found: Vec<StoredPasskey> = guard
             .values()
-            .find(|p| p.credential_id == credential_id)
+            .filter(|p| p.credential_id == credential_id)
             .cloned()
+            .collect();
+        found.sort_by(|a, b| a.subject.cmp(&b.subject));
+        found
     }
 
     fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal> {
         // Evidence gate: a row with no credential id or no public key did not
         // come from a verified ceremony, whatever the caller says.
-        if passkey.credential_id.is_empty() || passkey.public_key_cose.is_empty() {
+        if passkey.subject.is_empty()
+            || passkey.credential_id.is_empty()
+            || passkey.public_key_cose.is_empty()
+        {
             return Err(PasskeyRefusal::Unknown);
         }
         let mut guard = self.roster.lock().expect("roster lock");
@@ -455,15 +467,47 @@ mod tests {
         let store = InMemoryPasskeyStore::new();
         store.insert(passkey("alice", 3, "A")).expect("insert");
         store.insert(passkey("bob", 4, "B")).expect("insert");
+        let alice_owners: Vec<String> = store
+            .owners_of(&[3; 4])
+            .into_iter()
+            .map(|p| p.subject)
+            .collect();
+        assert_eq!(alice_owners, vec!["alice".to_owned()]);
+        let bob_owners: Vec<String> = store
+            .owners_of(&[4; 4])
+            .into_iter()
+            .map(|p| p.subject)
+            .collect();
+        assert_eq!(bob_owners, vec!["bob".to_owned()]);
+        assert!(store.owners_of(&[9; 4]).is_empty());
+    }
+
+    /// MUT:passkey-owners-disambiguated — one credential id may serve two
+    /// accounts (per-RP scope), so the lookup answers a SET and the caller
+    /// disambiguates by user handle — a single-row answer would resolve by
+    /// iteration order (R2-a4 S1).
+    #[test]
+    fn a_shared_credential_answers_every_owner() {
+        let store = InMemoryPasskeyStore::new();
+        store
+            .insert(passkey("alice", 40, "Shared"))
+            .expect("insert");
+        store.insert(passkey("bob", 40, "Shared")).expect("insert");
+        let owners: Vec<String> = store
+            .owners_of(&[40; 4])
+            .into_iter()
+            .map(|p| p.subject)
+            .collect();
         assert_eq!(
-            store.owner_of(&[3; 4]).map(|p| p.subject),
-            Some("alice".to_owned())
+            owners,
+            vec!["alice".to_owned(), "bob".to_owned()],
+            "both owners, deterministically ordered"
         );
-        assert_eq!(
-            store.owner_of(&[4; 4]).map(|p| p.subject),
-            Some("bob".to_owned())
-        );
-        assert_eq!(store.owner_of(&[9; 4]), None);
+        // And an ownerless row is refused at enrolment.
+        let mut ghost = passkey("", 41, "Ghost");
+        assert_eq!(store.insert(ghost.clone()), Err(PasskeyRefusal::Unknown));
+        ghost.subject = "alice".to_owned();
+        assert_eq!(store.insert(ghost), Ok(()));
     }
 
     /// MUT:passkey-counter-ceiling — an unbounded forward jump is the
