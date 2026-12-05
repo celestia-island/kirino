@@ -37,6 +37,8 @@ pub mod login;
 pub mod oauth;
 #[cfg(feature = "passkey")]
 pub mod passkey;
+#[cfg(feature = "refresh")]
+pub mod refresh;
 pub mod registration;
 pub mod session;
 
