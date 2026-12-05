@@ -33,6 +33,14 @@ pub struct StoredPasskey {
     pub subject: String,
     /// The COSE public key, verbatim from the registration ceremony.
     pub public_key_cose: Vec<u8>,
+    /// The authenticator's AAGUID (all-zero = no specific model) — carried
+    /// so an operator can tell which device class enrolled.
+    pub aaguid: [u8; 16],
+    /// Backup-eligible / backup-state flags from the registration ceremony
+    /// (a synced credential is a different risk posture).
+    pub backup_eligible: bool,
+    /// The backup state at the last ceremony.
+    pub backup_state: bool,
     /// The signature counter to compare the next assertion against.
     pub sign_count: u32,
     /// A human label ("Work laptop") — never an identifier.
@@ -93,6 +101,11 @@ pub trait PasskeyStore: Send + Sync {
 
     /// One credential by id, if this account holds it.
     fn get(&self, subject: &str, credential_id: &[u8]) -> Option<StoredPasskey>;
+
+    /// Which account holds this credential — the lookup an assertion makes
+    /// before it can verify anything (a presented credential id names no
+    /// account by itself). `None` when no account holds it.
+    fn owner_of(&self, credential_id: &[u8]) -> Option<StoredPasskey>;
 
     /// Enrol a credential. Refuses a duplicate id (`AlreadyRegistered`).
     fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal>;
@@ -162,6 +175,14 @@ impl PasskeyStore for InMemoryPasskeyStore {
         let guard = self.roster.lock().expect("roster lock");
         guard
             .get(&(subject.to_owned(), credential_id.to_vec()))
+            .cloned()
+    }
+
+    fn owner_of(&self, credential_id: &[u8]) -> Option<StoredPasskey> {
+        let guard = self.roster.lock().expect("roster lock");
+        guard
+            .values()
+            .find(|p| p.credential_id == credential_id)
             .cloned()
     }
 
@@ -257,9 +278,17 @@ impl PasskeySupplement {
     }
 }
 
-/// The credentials a registration ceremony must EXCLUDE (WebAuthn §5.1.3):
-/// every credential this account already holds, so the authenticator does
-/// not silently re-mint one.
+/// The credentials the account already holds, in the base64url form a
+/// registration ceremony's exclusion list carries (WebAuthn §5.1.3).
+///
+/// R1-a4-c S2: the upstream attestation path
+/// (`kirino::auth::passport::webauthn::verify_attestation_none`) does NOT
+/// yet accept an exclusion list — its `AttestationPolicy` carries only
+/// user-verification and origin rules — so this helper produces the values
+/// a host puts in the ceremony's `excludeCredentials`, and the upstream
+/// parameter is the follow-up. A duplicate ceremony is refused by
+/// [`PasskeyStore::insert`] either way, so the roster is closed even
+/// before the ceremony learns to exclude.
 pub fn exclude_list(store: &dyn PasskeyStore, subject: &str) -> Vec<String> {
     store
         .list(subject)
@@ -268,16 +297,30 @@ pub fn exclude_list(store: &dyn PasskeyStore, subject: &str) -> Vec<String> {
         .collect()
 }
 
-/// The announced factor set for an account: `["passkey"]` when it holds
-/// one, empty otherwise. The login layer unions this with the pipeline's
-/// own factors (R1-a3-a's the one thing the vocabulary left open).
+/// The FACTOR the roster contributes when the account holds a passkey.
+///
+/// `"fido"` is the upstream factor vocabulary's spelling
+/// (`kirino::auth::mfa::Factor::Fido.amr()`), which is what an `amr` set and
+/// the step-up rule compare against — `"passkey"` is the *method* id
+/// (`AuthMethod::Passkey.as_str()`) used for audit rows and discovery
+/// descriptors, and feeding it into `amr` would yield `Factor::Other(...)`
+/// (R1-a4-c S2).
+pub const ANNOUNCED_FACTOR: &str = "fido";
+
+/// The announced factor set for an account: `["fido"]` when it holds a
+/// passkey, empty otherwise. The login layer unions this with the
+/// pipeline's own factors.
 pub fn announced_factors(store: &dyn PasskeyStore, subject: &str) -> Vec<&'static str> {
     if store.list(subject).is_empty() {
         Vec::new()
     } else {
-        vec!["passkey"]
+        vec![ANNOUNCED_FACTOR]
     }
 }
+
+/// The METHOD id the roster's announcement corresponds to (discovery
+/// descriptors and audit rows), as opposed to the factor name.
+pub const ANNOUNCED_METHOD: &str = "passkey";
 
 #[cfg(test)]
 mod tests {
@@ -288,6 +331,9 @@ mod tests {
             credential_id: vec![id; 4],
             subject: subject.to_owned(),
             public_key_cose: vec![0xa0],
+            aaguid: [0u8; 16],
+            backup_eligible: false,
+            backup_state: false,
             sign_count: 0,
             name: name.to_owned(),
             created_at: "2026-12-05T00:00:00+00:00".to_owned(),
@@ -350,6 +396,24 @@ mod tests {
         assert_eq!(store.advance_counter("alice", &[7; 4], 6), Ok(6));
     }
 
+    /// MUT:passkey-owner-lookup — an assertion starts from a presented
+    /// credential id, which names no account by itself (R1-a4-c S2).
+    #[test]
+    fn the_owner_lookup_resolves_a_presented_credential() {
+        let store = InMemoryPasskeyStore::new();
+        store.insert(passkey("alice", 3, "A")).expect("insert");
+        store.insert(passkey("bob", 4, "B")).expect("insert");
+        assert_eq!(
+            store.owner_of(&[3; 4]).map(|p| p.subject),
+            Some("alice".to_owned())
+        );
+        assert_eq!(
+            store.owner_of(&[4; 4]).map(|p| p.subject),
+            Some("bob".to_owned())
+        );
+        assert_eq!(store.owner_of(&[9; 4]), None);
+    }
+
     /// MUT:passkey-counter-ceiling — an unbounded forward jump is the
     /// re-sync DoS the upstream verifier's ceiling refuses (R1-a4-a S1).
     #[test]
@@ -390,7 +454,12 @@ mod tests {
 
         store.insert(passkey("alice", 1, "A")).expect("insert");
         store.insert(passkey("alice", 2, "B")).expect("insert");
-        assert_eq!(announced_factors(&store, "alice"), vec!["passkey"]);
+        assert_eq!(announced_factors(&store, "alice"), vec!["fido"]);
+        assert_eq!(
+            ANNOUNCED_FACTOR, "fido",
+            "the FACTOR spelling, not the method id"
+        );
+        assert_eq!(ANNOUNCED_METHOD, "passkey");
         let excluded = exclude_list(&store, "alice");
         assert_eq!(excluded.len(), 2, "both credentials are excluded");
         assert!(excluded.contains(&passkey("alice", 1, "A").credential_id_b64()));
