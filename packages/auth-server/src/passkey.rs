@@ -396,6 +396,58 @@ mod tests {
         assert_eq!(store.advance_counter("alice", &[7; 4], 6), Ok(6));
     }
 
+    /// MUT:passkey-get-scoped — `get` answers only the OWNING account's
+    /// row (R1-a4-b S1: a credential-id-only read was a cross-account
+    /// leak, and the method had no test at all), and `list` orders by the
+    /// enrolment time (a stable order the panel renders).
+    #[test]
+    fn get_is_subject_scoped_and_list_orders_by_time() {
+        let store = InMemoryPasskeyStore::new();
+        let mut older = passkey("alice", 5, "Older");
+        older.created_at = "2026-01-01T00:00:00+00:00".to_owned();
+        let mut newer = passkey("alice", 6, "Newer");
+        newer.created_at = "2026-06-01T00:00:00+00:00".to_owned();
+        store.insert(newer.clone()).expect("insert");
+        store.insert(older.clone()).expect("insert");
+
+        // The order is the enrolment time, oldest first — two distinct
+        // timestamps so the assertion can see it.
+        let listed = store.list("alice");
+        assert_eq!(
+            listed.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            vec!["Older".to_owned(), "Newer".to_owned()]
+        );
+
+        // `get` answers the owner's row…
+        assert_eq!(
+            store.get("alice", &[5; 4]).map(|p| p.name),
+            Some("Older".to_owned())
+        );
+        // …and NOT another account's, even with the right id.
+        assert_eq!(store.get("bob", &[5; 4]), None);
+        assert_eq!(store.get("alice", &[99; 4]), None);
+    }
+
+    /// MUT:passkey-counter-not-written-on-refusal — a refused assertion
+    /// must leave the stored counter untouched (R1-a4-b S3).
+    #[test]
+    fn a_refused_assertion_leaves_the_counter_alone() {
+        let store = InMemoryPasskeyStore::new();
+        store.insert(passkey("alice", 11, "Key")).expect("insert");
+        assert_eq!(store.advance_counter("alice", &[11; 4], 5), Ok(5));
+        assert_eq!(
+            store.advance_counter("alice", &[11; 4], 3),
+            Err(PasskeyRefusal::CounterRegression)
+        );
+        // The row still holds 5, so the next legitimate 6 is accepted.
+        assert_eq!(
+            store.get("alice", &[11; 4]).map(|p| p.sign_count),
+            Some(5),
+            "the refusal did not write"
+        );
+        assert_eq!(store.advance_counter("alice", &[11; 4], 6), Ok(6));
+    }
+
     /// MUT:passkey-owner-lookup — an assertion starts from a presented
     /// credential id, which names no account by itself (R1-a4-c S2).
     #[test]
