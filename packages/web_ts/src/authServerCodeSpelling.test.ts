@@ -14,7 +14,7 @@ import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 17 members include A2's session-lifecycle codes (session_expired,
+// The 19 members include A2's session-lifecycle codes (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
 // kirino #263 and pinned here so a TS-side spelling drift reddens the same
 // way a serde-side flip does: MUT:auth-server-wire-spelling catches it,
@@ -51,7 +51,7 @@ describe("the auth-server vocabulary spelling", () => {
       "passkey_already_registered", "too_many_attempts",
       "session_expired", "session_revoked", "session_invalid",
       "session_store_unavailable", "auth_facility_unavailable",
-      "password_weak",
+      "password_weak", "oauth_failed", "oauth_provider_denied",
     ]);
     expect(members).toEqual(expected);
   });

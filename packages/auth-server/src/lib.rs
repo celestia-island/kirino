@@ -32,6 +32,8 @@ pub mod handlers;
 pub mod login;
 /// A4 roster composes the WebAuthn ceremony types, so the module
 /// rides the `passkey` feature (the ceremony itself is upstream).
+#[cfg(feature = "oauth")]
+pub mod oauth;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 pub mod session;

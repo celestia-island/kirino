@@ -1,0 +1,177 @@
+//! A5: OAuth RP orchestration.
+//!
+//! The ceremony is upstream (`kirino::auth::passport::oauth`): the provider
+//! table, PKCE, the token exchange, the identity extraction, and the
+//! one-shot attempt store. What every downstream re-implemented is the
+//! ORCHESTRATION around it:
+//!
+//! * the **browser binding** a federated attempt carries (a cookie value
+//!   the callback must present — the CSRF defence for a redirect flow),
+//! * the **callback refusal** vocabulary (`CallbackProblem` → the shared
+//!   refusal codes, so a client sees one error shape),
+//! * and the **bridge to a session**: a verified identity becomes a grant
+//!   the host mints, with the return path kept aside.
+//!
+//! Framework-free: the routes ride a later slice; this module owns the
+//! policy and the mappings.
+
+use kirino::auth::passport::oauth::{
+    begin_with_binding, CallbackProblem, LoginAttempt, LoginAttemptStore, RelayLogin,
+};
+
+use crate::error::{AuthError, AuthErrorCode};
+
+/// The cookie the federated flow binds an attempt to.
+///
+/// A redirect flow leaves the browser for the provider and comes back with
+/// whatever the provider was told to carry, so the only thing that proves
+/// the callback belongs to THIS browser is a value only this browser holds.
+/// The name is the family's (chest serves the same flow).
+pub const BINDING_COOKIE: &str = "kirino_oauth_binding";
+
+/// Start a federated attempt bound to `binding` (a value the caller keeps
+/// in [`BINDING_COOKIE`]).
+///
+/// The binding is the CSRFs answer for a redirect flow: an attacker who
+/// learns a `state` still cannot complete the callback in a browser that
+/// does not hold the matching value.
+pub async fn begin(
+    store: &dyn LoginAttemptStore,
+    provider: &str,
+    return_to: Option<String>,
+    binding: &str,
+    ttl: chrono::TimeDelta,
+) -> Result<LoginAttempt, AuthError> {
+    begin_with_binding(store, provider, return_to, Some(binding.to_owned()), ttl)
+        .await
+        .map_err(|_| {
+            AuthError::new(
+                AuthErrorCode::AuthFacilityUnavailable,
+                "the OAuth attempt store is unavailable",
+            )
+        })
+}
+
+/// What the callback answers with on success: the identity to sign in as,
+/// and where to send the browser next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederatedGrant {
+    /// The provider's stable subject for this identity.
+    pub subject: String,
+    /// The address the provider asserted (may be absent for some
+    /// providers).
+    pub address: Option<String>,
+    /// Where the flow started, when the caller asked for a place to return.
+    pub return_to: Option<String>,
+}
+
+impl FederatedGrant {
+    /// The grant a verified relay login implies.
+    pub fn from_relay(relay: RelayLogin) -> Self {
+        Self {
+            subject: relay.identity.subject.clone(),
+            address: relay.profile.email.clone(),
+            return_to: relay.return_to.clone(),
+        }
+    }
+}
+
+/// Map a callback refusal to the shared vocabulary.
+///
+/// Every variant answers a member: a colliding `state`, a binding that does
+/// not match this browser, and a provider that says no are all
+/// [`AuthErrorCode::OauthFailed`] on the wire — the DISTINCTION is for the
+/// audit sink, not for the browser (the same opacity law the password pair
+/// follows), except a provider denial, which is a deliberate refusal the
+/// visitor caused and answers its own code.
+pub fn callback_error(problem: &CallbackProblem) -> AuthError {
+    let (code, prose) = match problem {
+        CallbackProblem::ProviderDenied { .. } => (
+            AuthErrorCode::OauthProviderDenied,
+            "the provider declined the sign-in",
+        ),
+        CallbackProblem::MissingState | CallbackProblem::MissingCode => (
+            AuthErrorCode::OauthFailed,
+            "the provider's answer is incomplete",
+        ),
+        CallbackProblem::UnknownState | CallbackProblem::BindingMismatch => (
+            AuthErrorCode::OauthFailed,
+            "this sign-in attempt is no longer valid",
+        ),
+        CallbackProblem::ProviderMismatch => (
+            AuthErrorCode::OauthFailed,
+            "this sign-in attempt belongs to another provider",
+        ),
+        CallbackProblem::TokenInvalid(_)
+        | CallbackProblem::IdTokenInvalid(_)
+        | CallbackProblem::Transport(_) => (
+            AuthErrorCode::OauthFailed,
+            "the provider's answer is not trustworthy",
+        ),
+        CallbackProblem::IdentityEmpty => (
+            AuthErrorCode::OauthFailed,
+            "the provider did not identify the account",
+        ),
+    };
+    AuthError::new(code, prose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    /// MUT:oauth-begin-binds — a federated attempt carries the binding the
+    /// caller gave it, so the callback can prove the browser (R1-a5).
+    #[tokio::test]
+    async fn begin_parks_the_binding() {
+        let store = kirino::auth::passport::oauth::InMemoryLoginAttemptStore::new();
+        let attempt = begin(
+            &store,
+            "github",
+            Some("/mail".to_owned()),
+            "browser-1",
+            TimeDelta::seconds(300),
+        )
+        .await
+        .expect("begin");
+        assert_eq!(attempt.browser_binding.as_deref(), Some("browser-1"));
+        assert_eq!(attempt.provider, "github");
+        assert_eq!(attempt.return_to.as_deref(), Some("/mail"));
+        // The state is single-use: the first take answers it, the second
+        // does not.
+        let taken = store.take(&attempt.state).await.expect("take");
+        assert!(taken.is_some(), "the first take claims the attempt");
+        let again = store.take(&attempt.state).await.expect("take");
+        assert!(again.is_none(), "a replayed callback finds nothing");
+    }
+
+    /// MUT:oauth-callback-mapped — every callback refusal answers a member,
+    /// and the deliberate denial is not conflated with an attack.
+    #[test]
+    fn every_callback_problem_maps() {
+        let denial = callback_error(&CallbackProblem::ProviderDenied {
+            error: "access_denied".to_owned(),
+            description: None,
+        });
+        assert_eq!(denial.code_path, "Auth.OAuthProviderDenied");
+        assert!(
+            denial.http_status >= 400,
+            "a refusal is a refusal: {}",
+            denial.http_status
+        );
+
+        for problem in [
+            CallbackProblem::MissingState,
+            CallbackProblem::MissingCode,
+            CallbackProblem::UnknownState,
+            CallbackProblem::BindingMismatch,
+            CallbackProblem::ProviderMismatch,
+            CallbackProblem::TokenInvalid("bad".to_owned()),
+        ] {
+            let mapped = callback_error(&problem);
+            assert_eq!(mapped.code_path, "Auth.OAuthFailed", "{problem:?}");
+            assert!(!mapped.prose.is_empty(), "{problem:?}");
+        }
+    }
+}
