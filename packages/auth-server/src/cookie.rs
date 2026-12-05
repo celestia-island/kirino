@@ -117,16 +117,28 @@ mod tests {
     #[test]
     fn the_double_submit_needs_both_halves() {
         assert_eq!(check_double_submit(Some("t"), Some("t")), Ok(()));
-        // Missing either half is a refusal.
+        // BOTH absent. This is the case the two presence checks exist for:
+        // the equality comparison below would see "" == "" and PASS, so a
+        // build with the presence checks removed accepts a request carrying
+        // no token at all (R1-a6-b S1). The two checks are symmetric — one
+        // is enough to refuse this — which is why the assertion pins the
+        // REQUIREMENT rather than either line.
+        assert_eq!(
+            check_double_submit(None, None)
+                .expect_err("neither half present")
+                .code_path,
+            "Auth.CsrfInvalid",
+            "an empty pair must never compare equal"
+        );
         assert_eq!(
             check_double_submit(None, Some("t"))
-                .expect_err("no cookie")
+                .expect_err("no cookie, header present")
                 .code_path,
             "Auth.CsrfInvalid"
         );
         assert_eq!(
             check_double_submit(Some("t"), None)
-                .expect_err("no header")
+                .expect_err("cookie present, no header")
                 .code_path,
             "Auth.CsrfInvalid"
         );

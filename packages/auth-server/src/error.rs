@@ -311,6 +311,14 @@ mod tests {
             ALL.len(),
             "the pin table covers every member"
         );
+        // COUNT alone accepts an equal-magnitude substitution; both the
+        // pin table and ALL must name each member EXACTLY once
+        // (R1-a6-b S3).
+        let pinned: std::collections::BTreeSet<&str> =
+            expected.iter().map(|(code, _, _)| code.path()).collect();
+        assert_eq!(pinned.len(), ALL.len(), "the pin table is a bijection");
+        let listed: std::collections::BTreeSet<&str> = ALL.iter().map(|c| c.path()).collect();
+        assert_eq!(listed.len(), ALL.len(), "ALL names each member once");
         for (code, path, status) in expected {
             assert_eq!(code.path(), path, "{code:?}");
             assert_eq!(code.http_status(), status, "{code:?}");
