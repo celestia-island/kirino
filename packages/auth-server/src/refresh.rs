@@ -46,7 +46,8 @@ pub async fn rotate(
 /// `Revoked` is the replay signal and keeps its own member — an audit sink
 /// reads that, and the client must NOT fall back to a non-rotating refresh.
 /// Every other variant is the session mapping's own answer, unchanged: an
-/// expired refresh token answers `SessionExpired`, an unverifiable one
+/// expired refresh token answers `SessionExpired` (pinned, including the
+/// verify-leeway grace — the fixture is a day stale), an unverifiable one
 /// `SessionInvalid`, an infrastructure failure `SessionStoreUnavailable`.
 /// This function adds nothing to the vocabulary; it only names the replay.
 fn refresh_error(err: SessionError) -> AuthError {
@@ -97,6 +98,39 @@ mod tests {
             replay.expect_err("a spent refresh token").code_path,
             "Auth.SessionRevoked"
         );
+    }
+
+    /// MUT:refresh-expiry — an EXPIRED refresh token answers its own member,
+    /// not the generic invalid one (R2-a8 S3: the Expired→SessionInvalid
+    /// swap survived because garbage never reaches that arm — garbage is a
+    /// signature failure, while an expiry needs a signed-but-stale token).
+    #[tokio::test]
+    async fn an_expired_token_answers_its_own_member() {
+        let manager = manager();
+        let revocations = RefreshRevocationStore::new(86_400);
+        let now = chrono::Utc::now().timestamp() as usize;
+        let claims = kirino_session::TokenClaims {
+            sub: uuid::Uuid::nil().to_string(),
+            username: "alice".to_owned(),
+            token_type: kirino_session::TokenType::Refresh,
+            iat: now - 90_000,
+            exp: now - 86_400,
+            iss: "kirino".to_owned(),
+            jti: "expired-1".to_owned(),
+            sid: Some("sid-expired".to_owned()),
+            roles: vec!["member".to_owned()],
+            user_id: Some(uuid::Uuid::nil().to_string()),
+            tenant_id: None,
+            relay_id: None,
+            workspace_id: None,
+            aud: None,
+            permissions: Vec::new(),
+        };
+        let token = manager.sign(&claims).expect("sign an expired token");
+        let err = rotate(&manager, &revocations, &token)
+            .await
+            .expect_err("expired");
+        assert_eq!(err.code_path, "Auth.SessionExpired");
     }
 
     /// MUT:refresh-maps — a token that does not verify answers the session
