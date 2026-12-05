@@ -38,12 +38,38 @@ pub enum RegistrationPolicy {
     Open,
 }
 
+/// What an empty installation means for THIS deployment.
+///
+/// A bare `installation_empty: bool` cannot tell "fresh, nobody has signed
+/// up yet" from "seeded out of band, the public surface must stay closed"
+/// — so the `RegistrationClosed` arm was unreachable (R1-a7-a/c S1). The
+/// state is named instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installation {
+    /// At least one account exists.
+    Populated,
+    /// No accounts yet, and this deployment grants the README's
+    /// first-account exception through the public surface.
+    EmptyFirstAccountAllowed,
+    /// No accounts yet, and the first account is created OUT OF BAND (a
+    /// migration, a CLI, an operator) — the public surface stays closed
+    /// even while empty.
+    EmptySeededOutOfBand,
+}
+
+impl Installation {
+    /// Whether the installation holds no accounts at all.
+    pub fn is_empty(&self) -> bool {
+        !matches!(self, Self::Populated)
+    }
+}
+
 /// The facts a registration decision needs.
 #[derive(Debug, Clone)]
 pub struct RegistrationRequest {
-    /// Whether the installation currently has NO accounts at all — from the
-    /// host's account store, never from the request.
-    pub installation_empty: bool,
+    /// The installation's state — from the host's account store and its own
+    /// seeding configuration, never from the request.
+    pub installation: Installation,
     /// The invitation the request's token resolved to, if it carried one.
     pub invitation: Option<Invitation>,
 }
@@ -69,18 +95,22 @@ pub fn admit(
 ) -> Result<Admission, AuthError> {
     let refuse = |code: AuthErrorCode, prose: &str| AuthError::new(code, prose.to_owned());
 
-    // The empty-installation exception comes FIRST and only where the
-    // policy grants it: an installation with no accounts cannot be
-    // invitation-gated, because there is nobody to issue the invitation.
-    if request.installation_empty {
-        return match policy {
-            RegistrationPolicy::InvitationOnlyWithFirstAccount | RegistrationPolicy::Open => {
-                Ok(Admission::FirstAccount)
-            }
-            RegistrationPolicy::InvitationOnly => Err(refuse(
+    // The first-account question comes FIRST and only where the policy and
+    // the deployment's own seeding posture both grant it: an installation
+    // with no accounts cannot be invitation-gated (nobody exists to issue
+    // an invitation), unless it seeds that account out of band — in which
+    // case the public surface stays closed and the refusal is REACHABLE,
+    // because the state names itself (R1-a7-a/c S1).
+    if request.installation.is_empty() {
+        let permitted = policy != RegistrationPolicy::InvitationOnly
+            && request.installation == Installation::EmptyFirstAccountAllowed;
+        return if permitted {
+            Ok(Admission::FirstAccount)
+        } else {
+            Err(refuse(
                 AuthErrorCode::RegistrationClosed,
                 "this installation seeds its first account out of band",
-            )),
+            ))
         };
     }
 
@@ -200,8 +230,19 @@ mod tests {
 
     fn req(empty: bool, inv: Option<InvitationStatus>) -> RegistrationRequest {
         RegistrationRequest {
-            installation_empty: empty,
+            installation: if empty {
+                Installation::EmptyFirstAccountAllowed
+            } else {
+                Installation::Populated
+            },
             invitation: inv.map(invitation),
+        }
+    }
+
+    fn seeded() -> RegistrationRequest {
+        RegistrationRequest {
+            installation: Installation::EmptySeededOutOfBand,
+            invitation: None,
         }
     }
 
@@ -218,6 +259,22 @@ mod tests {
                 .code_path,
             "Auth.RegistrationClosed"
         );
+        // A deployment that seeds its first account out of band closes the
+        // public surface EVEN WHILE EMPTY — the arm the bare bool could not
+        // reach (R1-a7-a/c S1).
+        for policy in [
+            RegistrationPolicy::InvitationOnlyWithFirstAccount,
+            RegistrationPolicy::InvitationOnly,
+            RegistrationPolicy::Open,
+        ] {
+            assert_eq!(
+                admit(policy, &seeded())
+                    .expect_err("seeded out of band")
+                    .code_path,
+                "Auth.RegistrationClosed",
+                "{policy:?}"
+            );
+        }
         assert_eq!(
             admit(RegistrationPolicy::Open, &req(true, None)),
             Ok(Admission::FirstAccount)
