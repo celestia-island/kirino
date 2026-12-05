@@ -178,6 +178,81 @@ mod tests {
         assert!(again.is_none(), "a replayed callback finds nothing");
     }
 
+    /// MUT:oauth-binding-cookie — the cookie name is a cross-service
+    /// contract (a deployment's proxy and its client both spell it), so a
+    /// rename must not pass unnoticed.
+    #[test]
+    fn the_binding_cookie_name_is_pinned() {
+        assert_eq!(BINDING_COOKIE, "kirino_oauth_binding");
+    }
+
+    /// MUT:oauth-grant-projected — the grant carries provider, issuer,
+    /// subject, address and return path from the relay answer, field for
+    /// field (R1-a5-b: the whole projection shipped unasserted, so a
+    /// subject←email swap would have keyed accounts on an address).
+    #[test]
+    fn the_grant_projects_every_field() {
+        let relay = kirino::auth::passport::oauth::RelayLogin {
+            identity: kirino::auth::identity::external::ExternalIdentity {
+                provider: "github".to_owned(),
+                issuer: Some("https://github.com".to_owned()),
+                subject: "gh-12345".to_owned(),
+            },
+            profile: kirino::auth::passport::oauth::ProviderIdentity {
+                subject: "profile-side".to_owned(),
+                username: Some("octocat".to_owned()),
+                email: Some("octo@example.test".to_owned()),
+                email_verified: Some(true),
+                display_name: None,
+                issuer: None,
+                claims: serde_json::Value::Null,
+            },
+            return_to: Some("/mail".to_owned()),
+        };
+        let grant = FederatedGrant::from_relay(relay);
+        assert_eq!(grant.provider, "github");
+        assert_eq!(grant.issuer.as_deref(), Some("https://github.com"));
+        // The JOIN KEY is the identity's subject, never the profile's and
+        // never the address.
+        assert_eq!(grant.subject, "gh-12345");
+        assert_eq!(grant.address.as_deref(), Some("octo@example.test"));
+        assert_eq!(grant.return_to.as_deref(), Some("/mail"));
+    }
+
+    /// MUT:oauth-store-outage — a failing attempt store answers a FACILITY
+    /// fault (503), never a provider denial (403): the browser must not be
+    /// told the provider declined when our store was down (R1-a5-b).
+    #[tokio::test]
+    async fn a_store_outage_is_a_facility_fault() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl LoginAttemptStore for Broken {
+            async fn put(
+                &self,
+                _attempt: kirino::auth::passport::oauth::LoginAttempt,
+            ) -> anyhow::Result<()> {
+                Err(anyhow::anyhow!("store down"))
+            }
+            async fn take(
+                &self,
+                _state: &str,
+            ) -> anyhow::Result<Option<kirino::auth::passport::oauth::LoginAttempt>> {
+                Err(anyhow::anyhow!("store down"))
+            }
+        }
+        let err = begin(
+            &Broken,
+            "github",
+            None,
+            "browser-1",
+            TimeDelta::seconds(300),
+        )
+        .await
+        .expect_err("a broken store refuses");
+        assert_eq!(err.code_path, "Auth.AuthFacilityUnavailable");
+        assert_eq!(err.http_status, 503);
+    }
+
     /// MUT:oauth-callback-mapped — every callback refusal answers a member,
     /// and the deliberate denial is not conflated with an attack.
     #[test]
@@ -200,6 +275,7 @@ mod tests {
             CallbackProblem::BindingMismatch,
             CallbackProblem::ProviderMismatch,
             CallbackProblem::TokenInvalid("bad".to_owned()),
+            CallbackProblem::IdentityEmpty,
         ] {
             let mapped = callback_error(&problem);
             assert_eq!(mapped.code_path, "Auth.OAuthFailed", "{problem:?}");
