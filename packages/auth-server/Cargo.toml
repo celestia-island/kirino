@@ -28,7 +28,9 @@ ts = ["dep:ts-rs"]
 # the session plumbing builds no web framework. Turning it on also pulls the
 # pipeline types the handlers hand to the router; the lane never carries the
 # feature in default builds, and the mount test catches a route left unhooked.
-axum = ["dep:axum", "dep:uuid"]
+# The axum binding serves the pipeline's endpoints; without the
+# pipeline it would mount routes over nothing.
+axum = ["dep:axum", "dep:uuid", "login-pipeline"]
 # Passthrough: kirino-session's postgres-backed store (the Db mapping arm).
 postgres = ["kirino-session/postgres"]
 

@@ -30,6 +30,11 @@ pub mod cookie;
 pub mod error;
 #[cfg(feature = "axum")]
 pub mod handlers;
+/// A3's endpoint layer composes the root pipeline's types
+/// (`LoginError`/`LoginOutcome` are its whole subject), so the module
+/// rides the `login-pipeline` feature — `--no-default-features` builds
+/// the vocabulary, the session plumbing and the gates without it.
+#[cfg(feature = "login-pipeline")]
 pub mod login;
 /// A4 roster composes the WebAuthn ceremony types, so the module
 /// rides the `passkey` feature (the ceremony itself is upstream).
