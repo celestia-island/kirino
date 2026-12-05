@@ -3,9 +3,10 @@
 //! Each downstream re-implemented the same three pieces: the wire shapes,
 //! the `LoginError` → refusal mapping, and the `LoginOutcome` → response
 //! mapping. This module owns all three as pure functions over the
-//! pipeline's types — the HTTP binding (axum handlers over these fns)
-//! rides the `axum` feature with A3.1; the routing constants live here
-//! so a downstream's route table names the same paths.
+//! pipeline's types; the axum binding rides the `axum` feature, and the
+//! routing constants live here so a downstream's route table names the
+//! same paths. The mappings catch every pipeline variant the compiler can
+//! see, and the fixtures redden on any arm the mapping drops.
 //!
 //! Deliberately NOT here: the pipeline itself (the root crate owns the
 //! journey rules) and the session minting (A2's [`crate::session`]).
@@ -21,9 +22,9 @@ use kirino::service::login::pipeline::{LoginError, LoginOutcome};
 /// `UNLOCK` are this layer's own names under the same prefix, and the
 /// surface mirror carries no counterpart for them.
 ///
-/// MUT:login-routes-pinned — `the_routes_are_pinned_verbatim` catches any
-/// drift: changing a single constant reddens it, so a mount can never
-/// serve a path the family wire does not.
+/// MUT:login-routes-pinned — `the_routes_are_pinned_verbatim` catches
+/// drift: changing a single constant reddens it, so a mount never serves
+/// a path the family wire does not.
 pub mod routes {
     /// The password step.
     pub const LOGIN: &str = "/api/auth/login";
