@@ -76,6 +76,15 @@ pub enum AuthErrorCode {
     /// A6: the CSRF double submit did not match — 403, the request did not
     /// come from a page this deployment served.
     CsrfInvalid,
+    /// A7: registration needs an invitation and the request carried none
+    /// — 403.
+    InvitationRequired,
+    /// A7: the invitation is used, revoked or expired — 410 (the link is
+    /// gone, not merely forbidden).
+    InvitationInvalid,
+    /// A7: this installation seeds its first account out of band, so the
+    /// public surface is closed even while empty — 403.
+    RegistrationClosed,
     /// A2: the session store or its keys are broken — a server-side
     /// fault, not a visitor error.
     SessionStoreUnavailable,
@@ -110,6 +119,9 @@ impl AuthErrorCode {
             Self::OauthFailed => "Auth.OAuthFailed",
             Self::OauthProviderDenied => "Auth.OAuthProviderDenied",
             Self::CsrfInvalid => "Auth.CsrfInvalid",
+            Self::InvitationRequired => "Auth.InvitationRequired",
+            Self::InvitationInvalid => "Auth.InvitationInvalid",
+            Self::RegistrationClosed => "Auth.RegistrationClosed",
         }
     }
 
@@ -132,6 +144,9 @@ impl AuthErrorCode {
             Self::OauthFailed => 400,
             Self::OauthProviderDenied => 403,
             Self::CsrfInvalid => 403,
+            Self::InvitationRequired => 403,
+            Self::InvitationInvalid => 410,
+            Self::RegistrationClosed => 403,
         }
     }
 }
@@ -204,6 +219,9 @@ mod tests {
         AuthErrorCode::OauthFailed,
         AuthErrorCode::OauthProviderDenied,
         AuthErrorCode::CsrfInvalid,
+        AuthErrorCode::InvitationRequired,
+        AuthErrorCode::InvitationInvalid,
+        AuthErrorCode::RegistrationClosed,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -232,11 +250,14 @@ mod tests {
                 AuthErrorCode::OauthFailed => "oauth failed",
                 AuthErrorCode::OauthProviderDenied => "oauth provider denied",
                 AuthErrorCode::CsrfInvalid => "csrf invalid",
+                AuthErrorCode::InvitationRequired => "invitation required",
+                AuthErrorCode::InvitationInvalid => "invitation invalid",
+                AuthErrorCode::RegistrationClosed => "registration closed",
                 AuthErrorCode::AuthFacilityUnavailable => "auth facility unavailable",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 20, "the vocabulary has 20 members");
+        assert_eq!(ALL.len(), 23, "the vocabulary has 23 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -305,6 +326,21 @@ mod tests {
                 403,
             ),
             (AuthErrorCode::CsrfInvalid, "Auth.CsrfInvalid", 403),
+            (
+                AuthErrorCode::InvitationRequired,
+                "Auth.InvitationRequired",
+                403,
+            ),
+            (
+                AuthErrorCode::InvitationInvalid,
+                "Auth.InvitationInvalid",
+                410,
+            ),
+            (
+                AuthErrorCode::RegistrationClosed,
+                "Auth.RegistrationClosed",
+                403,
+            ),
         ];
         assert_eq!(
             expected.len(),
@@ -372,6 +408,9 @@ mod tests {
             (AuthErrorCode::OauthFailed, "oauth_failed"),
             (AuthErrorCode::OauthProviderDenied, "oauth_provider_denied"),
             (AuthErrorCode::CsrfInvalid, "csrf_invalid"),
+            (AuthErrorCode::InvitationRequired, "invitation_required"),
+            (AuthErrorCode::InvitationInvalid, "invitation_invalid"),
+            (AuthErrorCode::RegistrationClosed, "registration_closed"),
         ];
         assert_eq!(expected.len(), ALL.len());
         for (code, wire) in expected {

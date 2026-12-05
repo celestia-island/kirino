@@ -14,7 +14,9 @@ import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 20 members include A2's session-lifecycle codes, A5's OAuth pair and
+// The 23 members include A2's session-lifecycle codes, A5's OAuth pair, A6's
+// CSRF member and A7's invitation trio — the set-equality assertion (MUT:auth-server-wire-spelling)
+// catches any member that goes missing; A2's session-lifecycle codes, A5's OAuth pair and
 // A6's CSRF member — the set-equality assertion (R1-a6-a MUT:auth-server-wire-spelling)
 // catches any member that goes missing
 // (session_expired,
@@ -55,6 +57,7 @@ describe("the auth-server vocabulary spelling", () => {
       "session_expired", "session_revoked", "session_invalid",
       "session_store_unavailable", "auth_facility_unavailable",
       "password_weak", "oauth_failed", "oauth_provider_denied", "csrf_invalid",
+      "invitation_required", "invitation_invalid", "registration_closed",
     ]);
     expect(members).toEqual(expected);
   });
