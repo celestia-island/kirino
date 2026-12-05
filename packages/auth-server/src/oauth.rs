@@ -42,11 +42,11 @@ pub async fn begin(
     binding: &str,
     ttl: chrono::TimeDelta,
 ) -> Result<LoginAttempt, AuthError> {
-    // An EMPTY binding is refused here, not forwarded: the upstream
+    // An EMPTY binding is refused here, never forwarded: the upstream
     // `begin_with_binding` filters empty to `None`, and `finish` then
-    // skips the comparison entirely — so forwarding `""` would silently
-    // mint an UNBOUND attempt, i.e. reopen the login-CSRF hole this API
-    // exists to close (R1-a5-a S1).
+    // skips the comparison entirely, so forwarding a blank would mint an
+    // UNBOUND attempt and reopen the login-CSRF hole this API exists to
+    // close. MUT:oauth-begin-binds catches a regression to forwarding.
     if binding.trim().is_empty() {
         return Err(AuthError::new(
             AuthErrorCode::OauthFailed,
