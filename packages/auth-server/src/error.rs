@@ -73,6 +73,9 @@ pub enum AuthErrorCode {
     /// A5: the provider itself declined (the visitor cancelled at the
     /// provider) — 403, a deliberate refusal, not an attack.
     OauthProviderDenied,
+    /// A6: the CSRF double submit did not match — 403, the request did not
+    /// come from a page this deployment served.
+    CsrfInvalid,
     /// A2: the session store or its keys are broken — a server-side
     /// fault, not a visitor error.
     SessionStoreUnavailable,
@@ -106,6 +109,7 @@ impl AuthErrorCode {
             Self::PasswordWeak => "Auth.PasswordWeak",
             Self::OauthFailed => "Auth.OAuthFailed",
             Self::OauthProviderDenied => "Auth.OAuthProviderDenied",
+            Self::CsrfInvalid => "Auth.CsrfInvalid",
         }
     }
 
@@ -127,6 +131,7 @@ impl AuthErrorCode {
             Self::PasswordWeak => 422,
             Self::OauthFailed => 400,
             Self::OauthProviderDenied => 403,
+            Self::CsrfInvalid => 403,
         }
     }
 }
@@ -198,6 +203,7 @@ mod tests {
         AuthErrorCode::PasswordWeak,
         AuthErrorCode::OauthFailed,
         AuthErrorCode::OauthProviderDenied,
+        AuthErrorCode::CsrfInvalid,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -225,11 +231,12 @@ mod tests {
                 AuthErrorCode::PasswordWeak => "password weak",
                 AuthErrorCode::OauthFailed => "oauth failed",
                 AuthErrorCode::OauthProviderDenied => "oauth provider denied",
+                AuthErrorCode::CsrfInvalid => "csrf invalid",
                 AuthErrorCode::AuthFacilityUnavailable => "auth facility unavailable",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 19, "the vocabulary has 19 members");
+        assert_eq!(ALL.len(), 20, "the vocabulary has 20 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -297,6 +304,7 @@ mod tests {
                 "Auth.OAuthProviderDenied",
                 403,
             ),
+            (AuthErrorCode::CsrfInvalid, "Auth.CsrfInvalid", 403),
         ];
         assert_eq!(
             expected.len(),
@@ -355,6 +363,7 @@ mod tests {
             (AuthErrorCode::PasswordWeak, "password_weak"),
             (AuthErrorCode::OauthFailed, "oauth_failed"),
             (AuthErrorCode::OauthProviderDenied, "oauth_provider_denied"),
+            (AuthErrorCode::CsrfInvalid, "csrf_invalid"),
         ];
         assert_eq!(expected.len(), ALL.len());
         for (code, wire) in expected {

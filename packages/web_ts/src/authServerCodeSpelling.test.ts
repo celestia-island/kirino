@@ -14,7 +14,7 @@ import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 19 members include A2's session-lifecycle codes and A5's OAuth pair;
+// The 20 members include A2's session-lifecycle codes and A5's OAuth pair;
 // the set-equality assertion catches any member that goes missing
 // (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
@@ -53,7 +53,7 @@ describe("the auth-server vocabulary spelling", () => {
       "passkey_already_registered", "too_many_attempts",
       "session_expired", "session_revoked", "session_invalid",
       "session_store_unavailable", "auth_facility_unavailable",
-      "password_weak", "oauth_failed", "oauth_provider_denied",
+      "password_weak", "oauth_failed", "oauth_provider_denied", "csrf_invalid",
     ]);
     expect(members).toEqual(expected);
   });
