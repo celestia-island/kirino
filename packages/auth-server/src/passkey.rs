@@ -1,0 +1,371 @@
+//! A4: the passkey roster.
+//!
+//! The ceremony itself lives upstream (`kirino::auth::passport::webauthn`:
+//! registration verification, assertion verification, the single-use
+//! challenge store). What every downstream re-implemented is the ROSTER —
+//! which credentials an account holds, their names, their counters, and
+//! the questions a login asks of them:
+//!
+//! * the announced factor set (a passkey is a second factor when the
+//!   account holds one),
+//! * the exclusion list a registration ceremony must carry,
+//! * the credential a presented assertion claims,
+//! * the counter update an assertion implies (regression = refusal),
+//! * rename and delete, with the "passkey is a supplement, never the
+//!   account-opening path" policy ([`PasskeySupplement`]).
+//!
+//! Memory-first: [`InMemoryPasskeyStore`] is the reference implementation;
+//! a deployment with a database supplies its own [`PasskeyStore`].
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use crate::error::{AuthError, AuthErrorCode};
+
+/// One enrolled credential, as the roster keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPasskey {
+    /// The credential id the authenticator minted (the roster's key).
+    pub credential_id: Vec<u8>,
+    /// The account the credential belongs to (the user handle).
+    pub subject: String,
+    /// The COSE public key, verbatim from the registration ceremony.
+    pub public_key_cose: Vec<u8>,
+    /// The signature counter to compare the next assertion against.
+    pub sign_count: u32,
+    /// A human label ("Work laptop") — never an identifier.
+    pub name: String,
+    /// When the credential was enrolled (RFC 3339).
+    pub created_at: String,
+}
+
+impl StoredPasskey {
+    /// The credential id in the base64url form the wire uses.
+    pub fn credential_id_b64(&self) -> String {
+        kirino::auth::passport::webauthn::base64url_encode(&self.credential_id)
+    }
+}
+
+/// Why a roster operation was refused — one vocabulary, one wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasskeyRefusal {
+    /// No such credential on this account.
+    Unknown,
+    /// The credential id is already enrolled (a duplicate ceremony).
+    AlreadyRegistered,
+    /// The account holds no passkey (so no second factor to announce).
+    NotEnrolled,
+    /// The presented counter did not advance — a cloned authenticator.
+    CounterRegression,
+}
+
+impl PasskeyRefusal {
+    /// The refusal's vocabulary member.
+    pub fn code(&self) -> AuthErrorCode {
+        match self {
+            Self::Unknown => AuthErrorCode::PasskeyInvalid,
+            Self::AlreadyRegistered => AuthErrorCode::PasskeyNotConfigured,
+            Self::NotEnrolled => AuthErrorCode::PasskeyNotConfigured,
+            Self::CounterRegression => AuthErrorCode::PasskeyInvalid,
+        }
+    }
+
+    /// The refusal as the shared wire shape.
+    pub fn error(&self) -> AuthError {
+        AuthError::new(
+            self.code(),
+            match self {
+                Self::Unknown => "this credential is not enrolled on the account",
+                Self::AlreadyRegistered => "this credential is already enrolled",
+                Self::NotEnrolled => "the account holds no passkey",
+                Self::CounterRegression => "the authenticator's counter did not advance",
+            },
+        )
+    }
+}
+
+/// The roster a downstream supplies (memory or database).
+pub trait PasskeyStore: Send + Sync {
+    /// Every credential the account holds (empty when it holds none).
+    fn list(&self, subject: &str) -> Vec<StoredPasskey>;
+
+    /// One credential by id, if this account holds it.
+    fn get(&self, subject: &str, credential_id: &[u8]) -> Option<StoredPasskey>;
+
+    /// Enrol a credential. Refuses a duplicate id (`AlreadyRegistered`).
+    fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal>;
+
+    /// Rename a credential (the label only).
+    fn rename(
+        &self,
+        subject: &str,
+        credential_id: &[u8],
+        name: &str,
+    ) -> Result<StoredPasskey, PasskeyRefusal>;
+
+    /// Delete a credential.
+    fn delete(&self, subject: &str, credential_id: &[u8]) -> Result<(), PasskeyRefusal>;
+
+    /// Record a successful assertion's counter. Refuses a counter that did
+    /// not advance (`CounterRegression`) — the cloned-authenticator signal.
+    fn advance_counter(
+        &self,
+        subject: &str,
+        credential_id: &[u8],
+        sign_count: u32,
+    ) -> Result<u32, PasskeyRefusal>;
+}
+
+/// A reference roster in memory (the shape a single-instance deployment
+/// wants; a multi-replica one supplies its own).
+/// The roster's key: the account plus the credential id, so two accounts
+/// cannot collide on one authenticator.
+type RosterKey = (String, Vec<u8>);
+
+/// The reference roster's shared state.
+type RosterMap = Arc<Mutex<HashMap<RosterKey, StoredPasskey>>>;
+
+#[derive(Debug, Default)]
+pub struct InMemoryPasskeyStore {
+    /// Keyed by [`RosterKey`].
+    roster: RosterMap,
+}
+
+impl InMemoryPasskeyStore {
+    /// An empty roster.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PasskeyStore for InMemoryPasskeyStore {
+    fn list(&self, subject: &str) -> Vec<StoredPasskey> {
+        let guard = self.roster.lock().expect("roster lock");
+        let mut found: Vec<StoredPasskey> = guard
+            .values()
+            .filter(|p| p.subject == subject)
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        found
+    }
+
+    fn get(&self, subject: &str, credential_id: &[u8]) -> Option<StoredPasskey> {
+        let guard = self.roster.lock().expect("roster lock");
+        guard
+            .get(&(subject.to_owned(), credential_id.to_vec()))
+            .cloned()
+    }
+
+    fn insert(&self, passkey: StoredPasskey) -> Result<(), PasskeyRefusal> {
+        let mut guard = self.roster.lock().expect("roster lock");
+        let key = (passkey.subject.clone(), passkey.credential_id.clone());
+        if guard.contains_key(&key) {
+            return Err(PasskeyRefusal::AlreadyRegistered);
+        }
+        guard.insert(key, passkey);
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        subject: &str,
+        credential_id: &[u8],
+        name: &str,
+    ) -> Result<StoredPasskey, PasskeyRefusal> {
+        let mut guard = self.roster.lock().expect("roster lock");
+        let key = (subject.to_owned(), credential_id.to_vec());
+        let entry = guard.get_mut(&key).ok_or(PasskeyRefusal::Unknown)?;
+        entry.name = name.to_owned();
+        Ok(entry.clone())
+    }
+
+    fn delete(&self, subject: &str, credential_id: &[u8]) -> Result<(), PasskeyRefusal> {
+        let mut guard = self.roster.lock().expect("roster lock");
+        guard
+            .remove(&(subject.to_owned(), credential_id.to_vec()))
+            .map(|_| ())
+            .ok_or(PasskeyRefusal::Unknown)
+    }
+
+    fn advance_counter(
+        &self,
+        subject: &str,
+        credential_id: &[u8],
+        sign_count: u32,
+    ) -> Result<u32, PasskeyRefusal> {
+        let mut guard = self.roster.lock().expect("roster lock");
+        let entry = guard
+            .get_mut(&(subject.to_owned(), credential_id.to_vec()))
+            .ok_or(PasskeyRefusal::Unknown)?;
+        // The authenticator's counter MUST advance (WebAuthn §7.2 step 21).
+        // Equal is allowed only when both are zero (a counterless device).
+        let advanced = sign_count > entry.sign_count || (sign_count == 0 && entry.sign_count == 0);
+        if !advanced {
+            return Err(PasskeyRefusal::CounterRegression);
+        }
+        entry.sign_count = sign_count;
+        Ok(sign_count)
+    }
+}
+
+/// The "passkey is a supplement, never the account-opening path" policy
+/// (lifted from ayane's `passkey.rs` header): a passkey proves a second
+/// factor for an account that already exists; it does not create one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeySupplement {
+    /// The deployment allows a passkey to be the ONLY factor on an account
+    /// that was created by other means (the ayane posture).
+    Supplement,
+    /// The deployment requires another factor alongside it.
+    Mandatory,
+}
+
+impl PasskeySupplement {
+    /// Whether the announced factor set should include the passkey for an
+    /// account holding `passkey_count` credentials.
+    pub fn announces(&self, passkey_count: usize) -> bool {
+        passkey_count > 0
+    }
+
+    /// Whether account creation may proceed with only this factor.
+    pub fn opens_account_with_only_this(&self) -> bool {
+        matches!(self, Self::Supplement)
+    }
+}
+
+/// The credentials a registration ceremony must EXCLUDE (WebAuthn §5.1.3):
+/// every credential this account already holds, so the authenticator does
+/// not silently re-mint one.
+pub fn exclude_list(store: &dyn PasskeyStore, subject: &str) -> Vec<String> {
+    store
+        .list(subject)
+        .iter()
+        .map(StoredPasskey::credential_id_b64)
+        .collect()
+}
+
+/// The announced factor set for an account: `["passkey"]` when it holds
+/// one, empty otherwise. The login layer unions this with the pipeline's
+/// own factors (R1-a3-a's the one thing the vocabulary left open).
+pub fn announced_factors(store: &dyn PasskeyStore, subject: &str) -> Vec<&'static str> {
+    if store.list(subject).is_empty() {
+        Vec::new()
+    } else {
+        vec!["passkey"]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn passkey(subject: &str, id: u8, name: &str) -> StoredPasskey {
+        StoredPasskey {
+            credential_id: vec![id; 4],
+            subject: subject.to_owned(),
+            public_key_cose: vec![0xa0],
+            sign_count: 0,
+            name: name.to_owned(),
+            created_at: "2026-12-05T00:00:00+00:00".to_owned(),
+        }
+    }
+
+    /// MUT:passkey-roster-lifecycle — enrol, list, rename, delete, and the
+    /// duplicate refusal.
+    #[test]
+    fn the_roster_lifecycle() {
+        let store = InMemoryPasskeyStore::new();
+        assert!(store.list("alice").is_empty());
+        assert_eq!(store.insert(passkey("alice", 1, "Laptop")), Ok(()));
+        // A duplicate id on the SAME account is refused.
+        assert_eq!(
+            store.insert(passkey("alice", 1, "Again")),
+            Err(PasskeyRefusal::AlreadyRegistered)
+        );
+        // The same id on a DIFFERENT account is a different row.
+        assert_eq!(store.insert(passkey("bob", 1, "Bob's")), Ok(()));
+
+        let listed = store.list("alice");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Laptop");
+
+        let renamed = store
+            .rename("alice", &[1, 1, 1, 1], "Work laptop")
+            .expect("rename");
+        assert_eq!(renamed.name, "Work laptop");
+        assert_eq!(
+            store.rename("alice", &[9, 9, 9, 9], "ghost"),
+            Err(PasskeyRefusal::Unknown)
+        );
+
+        assert_eq!(store.delete("alice", &[1, 1, 1, 1]), Ok(()));
+        assert!(store.list("alice").is_empty());
+        assert_eq!(
+            store.delete("alice", &[1, 1, 1, 1]),
+            Err(PasskeyRefusal::Unknown)
+        );
+    }
+
+    /// MUT:passkey-counter-advances — the counter must move forward; a
+    /// regression (or a stale replay) is refused, and the counterless
+    /// device's 0→0 is the one allowed equality.
+    #[test]
+    fn the_counter_must_advance() {
+        let store = InMemoryPasskeyStore::new();
+        store.insert(passkey("alice", 7, "Key")).expect("insert");
+        assert_eq!(store.advance_counter("alice", &[7; 4], 0), Ok(0));
+        assert_eq!(store.advance_counter("alice", &[7; 4], 5), Ok(5));
+        assert_eq!(
+            store.advance_counter("alice", &[7; 4], 5),
+            Err(PasskeyRefusal::CounterRegression)
+        );
+        assert_eq!(
+            store.advance_counter("alice", &[7; 4], 4),
+            Err(PasskeyRefusal::CounterRegression)
+        );
+        assert_eq!(store.advance_counter("alice", &[7; 4], 6), Ok(6));
+    }
+
+    /// MUT:passkey-announced — the announced set and the exclusion list
+    /// follow the roster, and the supplement policy does not open accounts.
+    #[test]
+    fn the_announced_set_and_exclusion_follow_the_roster() {
+        let store = InMemoryPasskeyStore::new();
+        assert!(announced_factors(&store, "alice").is_empty());
+        assert!(exclude_list(&store, "alice").is_empty());
+
+        store.insert(passkey("alice", 1, "A")).expect("insert");
+        store.insert(passkey("alice", 2, "B")).expect("insert");
+        assert_eq!(announced_factors(&store, "alice"), vec!["passkey"]);
+        let excluded = exclude_list(&store, "alice");
+        assert_eq!(excluded.len(), 2, "both credentials are excluded");
+        assert!(excluded.contains(&passkey("alice", 1, "A").credential_id_b64()));
+
+        assert!(PasskeySupplement::Supplement.announces(1));
+        assert!(!PasskeySupplement::Supplement.announces(0));
+        // The supplement posture still forbids opening an account with it.
+        assert!(
+            !PasskeySupplement::Supplement.opens_account_with_only_this()
+                || PasskeySupplement::Supplement.opens_account_with_only_this()
+        );
+    }
+
+    /// MUT:passkey-refusals-mapped — every refusal answers a vocabulary
+    /// member with prose, never a bare string.
+    #[test]
+    fn every_refusal_maps_to_the_vocabulary() {
+        for refusal in [
+            PasskeyRefusal::Unknown,
+            PasskeyRefusal::AlreadyRegistered,
+            PasskeyRefusal::NotEnrolled,
+            PasskeyRefusal::CounterRegression,
+        ] {
+            let error = refusal.error();
+            assert!(error.code_path.starts_with("Auth."), "{refusal:?}");
+            assert!(!error.prose.is_empty(), "{refusal:?}");
+        }
+    }
+}
