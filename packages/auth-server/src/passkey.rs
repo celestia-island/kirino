@@ -142,11 +142,12 @@ pub trait PasskeyStore: Send + Sync {
 /// The roster's key: the account plus the credential id. A credential is
 /// scoped to the RELYING PARTY, not the account (WebAuthn §7.1: one
 /// platform credential can legitimately serve two accounts), so the pair
-/// is the row — but enrolment must come from a VERIFIED ceremony whose
-/// user handle is the account, never from a caller-supplied id
-/// (the ownership rule: [`PasskeyStore::insert`] is only reachable behind
-/// `verify_attestation_none`, whose outputs name the credential and its
-/// key together).
+/// is the row. A row must carry the credential id and the COSE key a
+/// verified ceremony produced; the CEREMONY does not yet name the account
+/// (upstream `RegistrationOutputs` carries no user handle — R3-a4 S2), so
+/// the host supplies `subject` from the session that drove the ceremony,
+/// never from the request body. The upstream user-handle return is the
+/// noted follow-up.
 type RosterKey = (String, Vec<u8>);
 
 /// The reference roster's shared state.
@@ -489,10 +490,17 @@ mod tests {
     #[test]
     fn a_shared_credential_answers_every_owner() {
         let store = InMemoryPasskeyStore::new();
+        // Inserted in REVERSE name order so a passive (hash-order) walk
+        // cannot coincide with the asserted order: the assertion passes
+        // only if the lookup actually sorts (R3-a4 S1 — the two-owner form
+        // passed or failed per process).
+        store
+            .insert(passkey("charlie", 40, "Shared"))
+            .expect("insert");
+        store.insert(passkey("bob", 40, "Shared")).expect("insert");
         store
             .insert(passkey("alice", 40, "Shared"))
             .expect("insert");
-        store.insert(passkey("bob", 40, "Shared")).expect("insert");
         let owners: Vec<String> = store
             .owners_of(&[40; 4])
             .into_iter()
@@ -500,8 +508,8 @@ mod tests {
             .collect();
         assert_eq!(
             owners,
-            vec!["alice".to_owned(), "bob".to_owned()],
-            "both owners, deterministically ordered"
+            vec!["alice".to_owned(), "bob".to_owned(), "charlie".to_owned()],
+            "every owner, in the asserted order"
         );
         // And an ownerless row is refused at enrolment.
         let mut ghost = passkey("", 41, "Ghost");
