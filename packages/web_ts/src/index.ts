@@ -43,3 +43,4 @@ export type { LoginPolicy } from "./generated/LoginPolicy";
 export type { IdpCapabilities } from "./generated/IdpCapabilities";
 export type { AuthError } from "./generated/AuthError";
 export type { AuthErrorCode } from "./generated/AuthErrorCode";
+export type { LoginResponse } from "./generated/LoginResponse";

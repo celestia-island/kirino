@@ -10,24 +10,44 @@ license-file = "../../LICENSE"
 workspace = true
 
 [features]
-default = []
-ts = ["dep:ts-rs", "kirino/ts"]
+default = ["login-pipeline"]
+login-pipeline = ["kirino/login-pipeline"]
+ts = ["dep:ts-rs"]
+# A3.1: the HTTP binding — the six routes over axum. Off by default on
+# purpose: the crate is framework-free by default (the `packages/session`
+# precedent), so a consumer that only wants the vocabulary, the mappings or
+# the session plumbing builds no web framework. Turning it on also pulls the
+# pipeline types the handlers hand to the router; the lane never carries the
+# feature in default builds, and the mount test catches a route left unhooked.
+axum = ["dep:axum", "dep:uuid"]
 # Passthrough: kirino-session's postgres-backed store (the Db mapping arm).
 postgres = ["kirino-session/postgres"]
 
 [dependencies]
-# The protocol cores this crate composes - OPTIONAL (the session/ts
-# precedent): nothing references `kirino::` until the A3 endpoints land,
-# and an unconditional dep would force every consumer to build all of
-# kirino's default dependencies for a serde-only crate today.
-kirino = { path = "../..", version = "0.12", optional = true }
+# A3: the login pipeline types this crate's endpoint layer maps. The
+# optional era ended here — the crate's own header promised the framework
+# (axum) would stay out until A3, and the pipeline types come from the
+# root crate without it.
+kirino = { path = "../..", version = "0.12", default-features = false }
 # A2: the session plumbing this crate composes (the store, the token
 # manager, the cookie policy) and the SessionError the vocabulary maps.
 kirino-session = { path = "../session", version = "0.9", default-features = false }
 serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
+# A3.1: the HTTP binding (`handlers`), behind the `axum` feature. `uuid` is
+# the grant's subject: a v5 UUID folded from the account, so a subject is
+# stable across restarts and replicas. MUT:login-outcome-shaped — the
+# handler fixture reddens if this fold ever becomes a per-grant random.
+axum = { version = "^0.8", optional = true }
+uuid = { version = "^1", features = ["v5"], optional = true }
 
 [dev-dependencies]
+anyhow = "^1"
+async-trait = "^0.1"
+uuid = { version = "^1", features = ["v4", "v5"] }
+tokio = { version = "^1", features = ["rt", "rt-multi-thread", "macros"] }
+# Drives the router in the handler tests (`oneshot`); the axum lane needs it.
+tower = { version = "^0.5", features = ["util"] }
 # The two error-constructor deps the mapping fixture names (dev-only).
 lacrymira = "^0.2"
 jsonwebtoken = { version = "^12", features = ["rust_crypto"] }

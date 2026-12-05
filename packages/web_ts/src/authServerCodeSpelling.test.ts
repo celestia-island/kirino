@@ -10,13 +10,15 @@
  */
 import { describe, expect, it } from "vitest";
 import authErrorCodeSource from "./generated/AuthErrorCode.ts?raw";
+import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 16 members include A2's session-lifecycle codes (session_expired,
-// session_revoked, session_invalid, session_keys_misconfigured) — added by
-// kirino #263 and pinned here (MUT:auth-server-wire-spelling) so a
-// TS-side spelling drift reddens the same way a serde-side flip does.
+// The 17 members include A2's session-lifecycle codes (session_expired,
+// session_revoked, session_invalid, session_store_unavailable) — added by
+// kirino #263 and pinned here so a TS-side spelling drift reddens the same
+// way a serde-side flip does: MUT:auth-server-wire-spelling catches it,
+// and the set-equality assertion never accepts a count-preserving alias.
 describe("the auth-server vocabulary spelling", () => {
   it("AuthErrorCode.ts speaks snake_case, matching the Rust serde form", () => {
     expect(authErrorCodeSource).toContain('"invalid_credentials"');
@@ -49,12 +51,41 @@ describe("the auth-server vocabulary spelling", () => {
       "passkey_already_registered", "too_many_attempts",
       "session_expired", "session_revoked", "session_invalid",
       "session_store_unavailable", "auth_facility_unavailable",
+      "password_weak",
     ]);
     expect(members).toEqual(expected);
   });
 
-  it("both auth-server bindings are re-exported from the package entry", () => {
+  it("all three auth-server bindings are re-exported from the package entry", () => {
     expect(indexSource).toContain('export type { AuthError } from "./generated/AuthError"');
     expect(indexSource).toContain('export type { AuthErrorCode } from "./generated/AuthErrorCode"');
+    expect(indexSource).toContain('export type { LoginResponse } from "./generated/LoginResponse"');
+  });
+
+  it("LoginResponse.ts keeps the outcome tag and the snake_case fields", () => {
+    // R1-a3-r1-b M8j: a fully mangled binding passed every suite — the
+    // outcome tag and the field names are the wire contract.
+    const src = loginResponseSource;
+    // EVERY outcome tag and its snake_case shape (R16-a3-leg2 M8e/M8f: a
+    // whole variant could be deleted, and `locked`→`Locked`, with the suite
+    // green — the binding has no other consumer).
+    for (const tag of [
+      '"granted"',
+      '"needs_factor"',
+      '"needs_enrollment"',
+      '"password_change_required"',
+      '"locked"',
+      '"refused"',
+    ]) {
+      expect(src, `LoginResponse carries the ${tag} outcome`).toContain(tag);
+    }
+    expect(src).toContain("pending_token");
+    // The Refused variant NESTS the shared AuthError (one wire form per
+    // refusal concept) — the binding imports it rather than repeating
+    // code_path/http_status inline.
+    expect(src).toContain('import type { AuthError } from "./AuthError"');
+    expect(src).toContain("error: AuthError");
+    expect(src).not.toContain("pendingToken");
+    expect(src).not.toContain("codePath");
   });
 });
