@@ -65,8 +65,19 @@ describe("the auth-server vocabulary spelling", () => {
     // R1-a3-r1-b M8j: a fully mangled binding passed every suite — the
     // outcome tag and the field names are the wire contract.
     const src = loginResponseSource;
-    expect(src).toContain('"granted"');
-    expect(src).toContain('"needs_factor"');
+    // EVERY outcome tag and its snake_case shape (R16-a3-leg2 M8e/M8f: a
+    // whole variant could be deleted, and `locked`→`Locked`, with the suite
+    // green — the binding has no other consumer).
+    for (const tag of [
+      '"granted"',
+      '"needs_factor"',
+      '"needs_enrollment"',
+      '"password_change_required"',
+      '"locked"',
+      '"refused"',
+    ]) {
+      expect(src, `LoginResponse carries the ${tag} outcome`).toContain(tag);
+    }
     expect(src).toContain("pending_token");
     // The Refused variant NESTS the shared AuthError (one wire form per
     // refusal concept) — the binding imports it rather than repeating
