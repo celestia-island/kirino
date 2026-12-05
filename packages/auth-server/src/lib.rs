@@ -26,6 +26,7 @@
 //! them — they are per-consumer today by design, and the enum admits them
 //! additively.
 
+pub mod cookie;
 pub mod error;
 #[cfg(feature = "axum")]
 pub mod handlers;

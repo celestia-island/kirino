@@ -16,7 +16,7 @@ login-pipeline = ["kirino/login-pipeline"]
 # assertion verification live in the root crate; this crate owns the roster).
 passkey = ["kirino/auth-webauthn"]
 # A5: the OAuth RP ceremony types the orchestration wraps.
-oauth = ["kirino/auth-oauth", "dep:chrono"]
+oauth = ["kirino/auth-oauth", "dep:chrono", "kirino-session/relay"]
 ts = ["dep:ts-rs"]
 # A3.1: the HTTP binding — the six routes over axum. Off by default on
 # purpose: the crate is framework-free by default (the `packages/session`
