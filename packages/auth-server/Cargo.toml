@@ -15,6 +15,8 @@ login-pipeline = ["kirino/login-pipeline"]
 # A4: the WebAuthn ceremony types the roster composes (registration and
 # assertion verification live in the root crate; this crate owns the roster).
 passkey = ["kirino/auth-webauthn"]
+# A5: the OAuth RP ceremony types the orchestration wraps.
+oauth = ["kirino/auth-oauth", "dep:chrono"]
 ts = ["dep:ts-rs"]
 # A3.1: the HTTP binding — the six routes over axum. Off by default on
 # purpose: the crate is framework-free by default (the `packages/session`
@@ -37,6 +39,8 @@ kirino = { path = "../..", version = "0.12", default-features = false }
 kirino-session = { path = "../session", version = "0.9", default-features = false }
 serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
+# A5: the attempt TTL type the upstream ceremony takes (oauth-only).
+chrono = { version = "^0.4", default-features = false, features = ["clock"], optional = true }
 # A3.1: the HTTP binding (`handlers`), behind the `axum` feature. `uuid` is
 # the grant's subject: a v5 UUID folded from the account, so a subject is
 # stable across restarts and replicas. MUT:login-outcome-shaped — the

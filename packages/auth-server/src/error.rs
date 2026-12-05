@@ -66,6 +66,13 @@ pub enum AuthErrorCode {
     /// A3: the proposed password fails the strength rules — 422, the
     /// client can fix it and retry.
     PasswordWeak,
+    /// A5: the federated flow failed (a replayed state, a binding that is
+    /// not this browser's, an untrustworthy provider answer) — 400, and
+    /// deliberately opaque about which.
+    OauthFailed,
+    /// A5: the provider itself declined (the visitor cancelled at the
+    /// provider) — 403, a deliberate refusal, not an attack.
+    OauthProviderDenied,
     /// A2: the session store or its keys are broken — a server-side
     /// fault, not a visitor error.
     SessionStoreUnavailable,
@@ -97,6 +104,8 @@ impl AuthErrorCode {
             Self::SessionStoreUnavailable => "Auth.SessionStoreUnavailable",
             Self::AuthFacilityUnavailable => "Auth.AuthFacilityUnavailable",
             Self::PasswordWeak => "Auth.PasswordWeak",
+            Self::OauthFailed => "Auth.OAuthFailed",
+            Self::OauthProviderDenied => "Auth.OAuthProviderDenied",
         }
     }
 
@@ -116,6 +125,8 @@ impl AuthErrorCode {
             Self::SessionStoreUnavailable => 500,
             Self::AuthFacilityUnavailable => 503,
             Self::PasswordWeak => 422,
+            Self::OauthFailed => 400,
+            Self::OauthProviderDenied => 403,
         }
     }
 }
@@ -185,6 +196,8 @@ mod tests {
         AuthErrorCode::SessionStoreUnavailable,
         AuthErrorCode::AuthFacilityUnavailable,
         AuthErrorCode::PasswordWeak,
+        AuthErrorCode::OauthFailed,
+        AuthErrorCode::OauthProviderDenied,
     ];
 
     /// MUT:error-vocabulary-complete — the fixture IS the vocabulary:
@@ -210,11 +223,13 @@ mod tests {
                 AuthErrorCode::SessionInvalid => "session invalid",
                 AuthErrorCode::SessionStoreUnavailable => "session store unavailable",
                 AuthErrorCode::PasswordWeak => "password weak",
+                AuthErrorCode::OauthFailed => "oauth failed",
+                AuthErrorCode::OauthProviderDenied => "oauth provider denied",
                 AuthErrorCode::AuthFacilityUnavailable => "auth facility unavailable",
             };
             assert!(!label.is_empty(), "{code:?}");
         }
-        assert_eq!(ALL.len(), 17, "the vocabulary has 17 members");
+        assert_eq!(ALL.len(), 19, "the vocabulary has 19 members");
     }
 
     /// MUT:error-path-per-member — every member's path and status is
@@ -276,6 +291,12 @@ mod tests {
                 503,
             ),
             (AuthErrorCode::PasswordWeak, "Auth.PasswordWeak", 422),
+            (AuthErrorCode::OauthFailed, "Auth.OAuthFailed", 400),
+            (
+                AuthErrorCode::OauthProviderDenied,
+                "Auth.OAuthProviderDenied",
+                403,
+            ),
         ];
         assert_eq!(
             expected.len(),
@@ -332,6 +353,8 @@ mod tests {
                 "auth_facility_unavailable",
             ),
             (AuthErrorCode::PasswordWeak, "password_weak"),
+            (AuthErrorCode::OauthFailed, "oauth_failed"),
+            (AuthErrorCode::OauthProviderDenied, "oauth_provider_denied"),
         ];
         assert_eq!(expected.len(), ALL.len());
         for (code, wire) in expected {
