@@ -40,6 +40,7 @@ export type { AuthMethod } from "./generated/AuthMethod";
 export type { LoginMethodDescriptor } from "./generated/LoginMethodDescriptor";
 export type { RelayDirective } from "./generated/RelayDirective";
 export type { LoginPolicy } from "./generated/LoginPolicy";
+export type { LoginPolicyViolation } from "./generated/LoginPolicyViolation";
 export type { IdpCapabilities } from "./generated/IdpCapabilities";
 export type { AuthError } from "./generated/AuthError";
 export type { AuthErrorCode } from "./generated/AuthErrorCode";

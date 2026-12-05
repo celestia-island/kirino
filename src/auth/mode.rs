@@ -350,7 +350,17 @@ pub struct LoginPolicy {
 }
 
 /// A [`LoginPolicy`] that disagrees with itself.
+///
+/// Exported to TypeScript (A9): a webui that builds or edits a policy needs
+/// the same vocabulary the server refuses with, so the panel can name the
+/// disagreement instead of showing a bare error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "packages/web_ts/src/generated/")
+)]
+#[cfg_attr(feature = "ts", ts(rename_all = "snake_case"))]
 pub enum LoginPolicyViolation {
     /// `version` is not [`LOGIN_POLICY_VERSION`].
     #[error("unsupported login policy version {0}")]
