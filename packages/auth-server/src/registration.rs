@@ -96,7 +96,13 @@ pub fn admit(
     })?;
 
     match invitation.status {
-        InvitationStatus::Pending => Ok(Admission::Invited),
+        // Both admissible: `Pending` is an invitation nobody has opened yet
+        // (an Approval-mode link can be accepted without a browser visit),
+        // and `Opened` is the state the store REQUIRES after `open()` — the
+        // 5-minute clock and the IP binding are recorded against it. An
+        // earlier revision refused `Opened`, i.e. refused exactly the
+        // documented flow (R1-a7-a S1).
+        InvitationStatus::Pending | InvitationStatus::Opened => Ok(Admission::Invited),
         InvitationStatus::Accepted => Err(refuse(
             AuthErrorCode::InvitationInvalid,
             "this invitation has already been accepted",
@@ -113,13 +119,11 @@ pub fn admit(
             AuthErrorCode::InvitationInvalid,
             "this invitation has expired",
         )),
-        // InvitationStatus is #[non_exhaustive]: an unknown future state is
-        // refused rather than admitted.
-        _ => Err(refuse(
-            AuthErrorCode::InvitationInvalid,
-            "this invitation cannot be used",
-        )),
     }
+    // NO wildcard arm: `InvitationStatus` is not `#[non_exhaustive]`
+    // (R1-a7-a S2), so every variant is named above and a future one fails
+    // to compile here. The earlier wildcard hid exactly that check and
+    // swallowed `Opened` into it.
 }
 
 /// The account-creation parameters an admitted registration carries.
@@ -148,6 +152,11 @@ impl RegistrationParams {
         client_ua: Option<&str>,
     ) -> Option<AcceptInvitationParams> {
         match self.admission {
+            // An `Open` deployment admits without an invitation, but its
+            // caller has no store call to make: a blank token means "no
+            // invitation to consume", never "consume an empty one"
+            // (R1-a7-a S2).
+            Admission::Invited if token.is_empty() => None,
             Admission::Invited => Some(AcceptInvitationParams {
                 token: token.to_owned(),
                 username: self.username.clone(),
@@ -230,6 +239,12 @@ mod tests {
             admit(policy, &req(false, Some(InvitationStatus::Pending))),
             Ok(Admission::Invited)
         );
+        // The store's OWN required state after `open()` must be admitted —
+        // refusing it refused the documented flow (R1-a7-a S1).
+        assert_eq!(
+            admit(policy, &req(false, Some(InvitationStatus::Opened))),
+            Ok(Admission::Invited)
+        );
         for bad in [
             InvitationStatus::Accepted,
             InvitationStatus::Exhausted,
@@ -275,5 +290,9 @@ mod tests {
             ..invited.clone()
         };
         assert!(first.accept_params("tok", None, None).is_none());
+
+        // An `Open`-policy registration has no invitation to consume, so a
+        // blank token must NOT produce a store call (R1-a7-a S2).
+        assert!(invited.accept_params("", None, None).is_none());
     }
 }
