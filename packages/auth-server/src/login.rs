@@ -13,12 +13,17 @@
 use crate::error::{AuthError, AuthErrorCode};
 use kirino::service::login::pipeline::{LoginError, LoginOutcome};
 
-/// The route constants the endpoint layer answers. `LOGIN` and `LOGIN_STEP`
-/// match the family's compile-time wire (`packages/session/src/auth_surface.rs`
-/// serves `/api/auth/login` and `/api/auth/login/begin`); `CONTINUE_LOGIN`,
-/// `LOGOUT`, `WHOAMI` and `UNLOCK` are this layer's own names under the same
-/// prefix — the surface mirror has no counterpart for them today, and no
-/// test cross-checks the constants against `AUTH_ENDPOINTS` (R17 S2).
+/// The route constants the endpoint layer answers.
+///
+/// `LOGIN` and `LOGIN_STEP` mirror the family's compile-time wire
+/// (`packages/session/src/auth_surface.rs` serves `/api/auth/login` and
+/// `/api/auth/login/begin`); `CONTINUE_LOGIN`, `LOGOUT`, `WHOAMI` and
+/// `UNLOCK` are this layer's own names under the same prefix, and the
+/// surface mirror carries no counterpart for them.
+///
+/// MUT:login-routes-pinned — `the_routes_are_pinned_verbatim` refuses any
+/// drift: changing a single constant reddens it, so a mount can never
+/// quietly answer a path the family wire does not serve.
 pub mod routes {
     /// The password step.
     pub const LOGIN: &str = "/api/auth/login";
