@@ -42,6 +42,17 @@ pub async fn begin(
     binding: &str,
     ttl: chrono::TimeDelta,
 ) -> Result<LoginAttempt, AuthError> {
+    // An EMPTY binding is refused here, not forwarded: the upstream
+    // `begin_with_binding` filters empty to `None`, and `finish` then
+    // skips the comparison entirely — so forwarding `""` would silently
+    // mint an UNBOUND attempt, i.e. reopen the login-CSRF hole this API
+    // exists to close (R1-a5-a S1).
+    if binding.trim().is_empty() {
+        return Err(AuthError::new(
+            AuthErrorCode::OauthFailed,
+            "a federated attempt needs a browser binding",
+        ));
+    }
     begin_with_binding(store, provider, return_to, Some(binding.to_owned()), ttl)
         .await
         .map_err(|_| {
@@ -56,7 +67,17 @@ pub async fn begin(
 /// and where to send the browser next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederatedGrant {
-    /// The provider's stable subject for this identity.
+    /// The provider the identity came from (`github`, `google`, …).
+    pub provider: String,
+    /// The issuer the provider asserted, when it reported one (an
+    /// identity provider that federates may name its own; `None` means
+    /// "the provider itself").
+    pub issuer: Option<String>,
+    /// The provider's subject for this identity — a JOIN KEY only
+    /// together with `provider` and `issuer`: two providers can mint the
+    /// same subject, so the triple is what identifies an account
+    /// (`kirino_session::relay_session::stable_subject_key` builds the
+    /// exact key the session layer uses).
     pub subject: String,
     /// The address the provider asserted (may be absent for some
     /// providers).
@@ -69,6 +90,8 @@ impl FederatedGrant {
     /// The grant a verified relay login implies.
     pub fn from_relay(relay: RelayLogin) -> Self {
         Self {
+            provider: relay.identity.provider.clone(),
+            issuer: relay.identity.issuer.clone(),
             subject: relay.identity.subject.clone(),
             address: relay.profile.email.clone(),
             return_to: relay.return_to.clone(),
@@ -136,6 +159,15 @@ mod tests {
         .await
         .expect("begin");
         assert_eq!(attempt.browser_binding.as_deref(), Some("browser-1"));
+
+        // An EMPTY binding is refused rather than forwarded: forwarding it
+        // would park an UNBOUND attempt and silently drop the CSRF check
+        // (R1-a5-a S1).
+        let unbound = begin(&store, "github", None, "   ", TimeDelta::seconds(300)).await;
+        assert_eq!(
+            unbound.expect_err("an empty binding is refused").code_path,
+            "Auth.OAuthFailed"
+        );
         assert_eq!(attempt.provider, "github");
         assert_eq!(attempt.return_to.as_deref(), Some("/mail"));
         // The state is single-use: the first take answers it, the second
