@@ -14,7 +14,9 @@ import loginResponseSource from "./generated/LoginResponse.ts?raw";
 import indexSource from "./index.ts?raw";
 import authErrorSource from "./generated/AuthError.ts?raw";
 
-// The 19 members include A2's session-lifecycle codes (session_expired,
+// The 19 members include A2's session-lifecycle codes and A5's OAuth pair;
+// the set-equality assertion catches any member that goes missing
+// (session_expired,
 // session_revoked, session_invalid, session_store_unavailable) — added by
 // kirino #263 and pinned here so a TS-side spelling drift reddens the same
 // way a serde-side flip does: MUT:auth-server-wire-spelling catches it,
