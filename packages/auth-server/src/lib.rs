@@ -37,6 +37,7 @@ pub mod login;
 pub mod oauth;
 #[cfg(feature = "passkey")]
 pub mod passkey;
+pub mod registration;
 pub mod session;
 
 pub use error::{AuthError, AuthErrorCode};
