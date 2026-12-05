@@ -21,9 +21,9 @@ use kirino::service::login::pipeline::{LoginError, LoginOutcome};
 /// `UNLOCK` are this layer's own names under the same prefix, and the
 /// surface mirror carries no counterpart for them.
 ///
-/// MUT:login-routes-pinned — `the_routes_are_pinned_verbatim` refuses any
+/// MUT:login-routes-pinned — `the_routes_are_pinned_verbatim` catches any
 /// drift: changing a single constant reddens it, so a mount can never
-/// quietly answer a path the family wire does not serve.
+/// serve a path the family wire does not.
 pub mod routes {
     /// The password step.
     pub const LOGIN: &str = "/api/auth/login";
