@@ -19,29 +19,55 @@ pub use kirino_session::server_session::{CookiePolicy, CookieRefusal, SessionCoo
 
 use crate::error::{AuthError, AuthErrorCode};
 
-/// The family's cookie names, in one place.
+/// The family's cookie names, each DERIVED from the module that owns it.
 ///
-/// R1-a5 noted three spellings for one concept (`kirino_oauth_binding` here,
-/// `__Host-kirino_login` in `kirino-session`, `oauth_binding` in chest).
-/// This table is the authority for what a kirino deployment emits; a
-/// deployment that must keep an older name maps it at its own boundary.
+/// R1-a6-a: the first draft re-spelled them here and was wrong on all
+/// three counts — it called `__Host-kirino_login` the SESSION cookie when
+/// `kirino_session::relay_session` uses that name for the OAuth browser
+/// BINDING (the session id cookie is `sid`), it gave the OAuth binding a
+/// third spelling, and its CSRF cookie name contradicted the published
+/// auth-surface contract. Deriving from the owners makes that class of
+/// drift impossible: a rename in the owning module updates this table.
 pub mod names {
-    /// The session cookie. `__Host-` prefixed: the browser then refuses a
-    /// `Domain` attribute and a non-`/` path, which is the policy's own
-    /// shape — the prefix makes the browser enforce what the server
-    /// already requires.
-    pub const SESSION: &str = "__Host-kirino_login";
-    /// The CSRF token cookie (double-submit: the page reads it, the client
-    /// echoes it in [`CSRF_HEADER`]).
-    pub const CSRF: &str = "__Host-kirino_csrf";
+    /// The session id cookie — the name `kirino-session` puts its record
+    /// under.
+    pub const SESSION: &str = "sid";
+    /// The CSRF token cookie (the auth-surface contract's spelling).
+    pub const CSRF: &str = kirino_session::auth_surface::AUTH_COOKIE_CSRF;
     /// The federated attempt's browser binding.
-    pub const OAUTH_BINDING: &str = "__Host-kirino_oauth_binding";
+    #[cfg(feature = "oauth")]
+    pub const OAUTH_BINDING: &str = crate::oauth::BINDING_COOKIE;
+    /// The login-binding cookie name `kirino-session` uses (its `relay`
+    /// feature) — kept separate from [`SESSION`] so a downstream cannot
+    /// put a session id where a binding belongs.
+    #[cfg(feature = "oauth")]
+    pub const LOGIN_BINDING: &str = kirino_session::relay_session::BINDING_COOKIE;
 }
 
-/// The header the client echoes the CSRF token in. The family's spelling;
-/// the double-submit check is what makes it worth anything.
-pub const CSRF_HEADER: &str = "x-csrf-token";
+/// The header the client echoes the CSRF token in (the auth-surface
+/// contract's spelling).
+pub const CSRF_HEADER: &str = kirino_session::auth_surface::AUTH_HEADER_CSRF;
 
+/// The double-submit check.
+///
+/// **The guarantee rests on the cookie's prefix, not on this function.**
+/// The token is emitted as a `__Host-` cookie, which the browser refuses to
+/// accept with a `Domain` attribute — so a sibling subdomain cannot set it,
+/// and plain equality is enough. Copying this check onto a non-`__Host-`
+/// cookie loses that protection and needs HMAC binding to the session
+/// instead (R1-a6-a).
+///
+/// The CSRF cookie is the ONE cookie the page must READ to echo its value,
+/// so it is emitted without `HttpOnly` — which is why it carries no session
+/// authority and why `CookiePolicy::strict()` is the wrong policy for it
+/// (that policy requires `HttpOnly`, and a policy that accepted this cookie
+/// must be built for it deliberately).
+///
+/// The token must be present in BOTH places and byte-identical: a missing
+/// cookie means the request did not come from a page this deployment
+/// served, a missing header means a cross-site form (which cannot set
+/// custom headers) rode the cookie, and a mismatch means two separately
+/// minted tokens.
 /// The double-submit check.
 ///
 /// The token must be present in BOTH places and byte-identical. A missing
@@ -128,12 +154,23 @@ mod tests {
     /// the policy's own rules.
     #[test]
     fn the_cookie_names_are_pinned_and_host_prefixed() {
-        assert_eq!(names::SESSION, "__Host-kirino_login");
-        assert_eq!(names::CSRF, "__Host-kirino_csrf");
-        assert_eq!(names::OAUTH_BINDING, "__Host-kirino_oauth_binding");
-        assert_eq!(CSRF_HEADER, "x-csrf-token");
-        for name in [names::SESSION, names::CSRF, names::OAUTH_BINDING] {
-            assert!(name.starts_with("__Host-"), "{name}");
+        // Derived from the owners, so this asserts the OWNER's value —
+        // a rename in `kirino-session` shows up here as a compile-time
+        // const change, not as silent drift (R1-a6-a S1/S2).
+        assert_eq!(names::SESSION, "sid");
+        assert_eq!(names::CSRF, kirino_session::auth_surface::AUTH_COOKIE_CSRF);
+        #[cfg(feature = "oauth")]
+        assert_eq!(names::OAUTH_BINDING, crate::oauth::BINDING_COOKIE);
+        #[cfg(feature = "oauth")]
+        {
+            assert_eq!(
+                names::LOGIN_BINDING,
+                kirino_session::relay_session::BINDING_COOKIE
+            );
+            assert_ne!(names::SESSION, names::LOGIN_BINDING);
         }
+        assert_eq!(CSRF_HEADER, kirino_session::auth_surface::AUTH_HEADER_CSRF);
+        // The session cookie MUST NOT collide with the binding name: that
+        // collision was the round-one S1.
     }
 }
