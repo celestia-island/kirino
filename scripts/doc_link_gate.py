@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -76,6 +77,41 @@ def _cleanup_scratch_dirs() -> None:
 SELFTEST_MARKER = Path(tempfile.gettempdir()) / "doc-link-gate-selftest.running"
 
 
+#: How old an abandoned scratch directory must be before a starting run removes
+#: it. An in-flight measurement owns its directory for as long as one `cargo doc`
+#: takes; anything older than this is a corpse.
+_ABANDONED_AFTER_SECONDS = 30 * 60
+
+
+def _reclaim_abandoned_scratch_dirs() -> int:
+    """Remove scratch directories a killed run left behind.
+
+    `SIGKILL` cannot be handled and `SIGINT` is swallowed by `subprocess.run`,
+    so a measurement killed mid-build strands a full target tree - two of them
+    measured at 106 MiB each on this host. Waiting on signal handling would be
+    wishful; what a starting run can do is clean up after the last one.
+    """
+    reclaimed = 0
+    parent = Path(tempfile.gettempdir())
+
+    for candidate in parent.glob("doc-link-gate-*"):
+        if not candidate.is_dir() or candidate == SELFTEST_MARKER:
+            continue
+
+        try:
+            age = time.time() - candidate.stat().st_mtime
+        except OSError:
+            continue
+
+        if age < _ABANDONED_AFTER_SECONDS:
+            continue
+
+        shutil.rmtree(candidate, ignore_errors = True)
+        reclaimed += 1
+
+    return reclaimed
+
+
 def scratch_target_dir() -> Path:
     """A fresh target directory for one measurement, removed by the caller."""
     return Path(tempfile.mkdtemp(prefix = "doc-link-gate-"))
@@ -96,8 +132,8 @@ def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     # what else ran in the same `target`, which is the one input a gate should
     # not have. CI sets no `CARGO_TARGET_DIR` and runs no clean step.
     #
-    # The cost is a full doc build per cell with no cache: ten cells, minutes
-    # rather than seconds.
+    # The cost is a full doc build per cell with no cache: eleven cells, a few
+    # minutes rather than seconds.
     command = [
         "cargo",
         "doc",
@@ -349,6 +385,13 @@ def main(argv: list[str]) -> int:
 
 
 def _run(argv: list[str]) -> int:
+    # Before measuring anything: a run that was killed left its target tree on
+    # disk, and nothing else will ever remove it.
+    reclaimed = _reclaim_abandoned_scratch_dirs()
+
+    if reclaimed:
+        print(f"reclaimed {reclaimed} abandoned scratch dir(s)", file = sys.stderr)
+
     known = {"--selftest", "--print", "--check", "-h", "--help"}
 
     unknown = [argument for argument in argv if argument not in known]
