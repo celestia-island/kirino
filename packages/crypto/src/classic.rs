@@ -450,6 +450,16 @@ impl EcdsaP256Verifier {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct X25519;
 
+/// The key pair for a 32-byte scalar: dalek clamps inside `StaticSecret::from`
+/// and `PublicKey::from(&secret)`, and both [`Kex::generate`] and
+/// [`Kex::generate_with`] go through here so the two cannot clamp differently.
+fn keypair_from_scalar(mut bytes: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let secret = x25519_dalek::StaticSecret::from(bytes);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    bytes.zeroize();
+    Ok((secret.to_bytes().to_vec(), public.to_bytes().to_vec()))
+}
+
 impl Kex for X25519 {
     fn alg(&self) -> AlgId {
         KEX_X25519
@@ -458,10 +468,17 @@ impl Kex for X25519 {
     fn generate(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut bytes = [0u8; 32];
         crate::random::fill(&mut bytes)?;
-        let secret = x25519_dalek::StaticSecret::from(bytes);
-        let public = x25519_dalek::PublicKey::from(&secret);
+        let pair = keypair_from_scalar(bytes);
         bytes.zeroize();
-        Ok((secret.to_bytes().to_vec(), public.to_bytes().to_vec()))
+        pair
+    }
+
+    fn generate_with(&self, rng: &mut dyn crate::alg::Rng) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        let pair = keypair_from_scalar(bytes);
+        bytes.zeroize();
+        pair
     }
 
     fn public_key(&self, secret: &[u8]) -> Result<Vec<u8>> {

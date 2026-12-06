@@ -27,16 +27,16 @@
 //! unambiguous prefix, so a pasted key fails loudly on a typo rather than
 //! decrypting to garbage.
 
-use rand::Rng;
 use std::fmt;
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
+use kirino_crypto::{
+    Aead, Kdf, Kex, Registry, StaticRegistry, AEAD_CHACHA20POLY1305, KDF_HKDF_SHA256, KEX_X25519,
 };
-use hkdf::Hkdf;
-use sha2::Sha256;
-use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+// Only the test module names a hash (to pin the fixture digests); the import
+// lives in the module that uses it, so a non-test build carries no dead one.
+#[cfg(test)]
+use kirino_crypto::HASH_SHA2_256;
+use rand::Rng;
 use zeroize::Zeroize;
 
 /// The protocol domain-separation tag, bound into the HKDF info and the AEAD's
@@ -90,8 +90,19 @@ pub enum EnvelopeError {
 ///
 /// Zeroized on drop. [`fmt::Debug`](fmt::Debug) prints the public key only.
 pub struct Identity {
-    secret: StaticSecret,
-    public: PublicKey,
+    /// The clamped 32-byte scalar. It is kept as bytes and cleared by this
+    /// type's [`Drop`], rather than wrapped in a key type from another crate:
+    /// the key agreement itself goes through the `kirino-crypto` facade, which
+    /// takes bytes on both sides, and every copy this crate makes on the way
+    /// there is cleared too.
+    secret: [u8; 32],
+    public: [u8; 32],
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 impl Identity {
@@ -103,19 +114,28 @@ impl Identity {
         Self::from_bytes(bytes)
     }
 
-    /// From the 32-byte X25519 scalar (clamped by `StaticSecret`).
+    /// From the 32-byte X25519 scalar (clamped by the key-agreement
+    /// implementation, as RFC 7748 requires).
     pub fn from_bytes(mut bytes: [u8; 32]) -> Self {
-        let secret = StaticSecret::from(bytes);
-        let public = PublicKey::from(&secret);
-        // `StaticSecret::from` copies; the caller's scalar is ours to clear.
+        // The facade's X25519 clamps the same way dalek's `StaticSecret` did,
+        // so the public key and every later agreement are unchanged.
+        let public: [u8; 32] = x25519()
+            .public_key(&bytes)
+            .expect("32-byte X25519 scalar")
+            .try_into()
+            .expect("X25519 public keys are 32 bytes");
+        let identity = Self {
+            secret: bytes,
+            public,
+        };
         bytes.zeroize();
-        Self { secret, public }
+        identity
     }
 
-    /// The public key.
+    /// The public key, as the 32 bytes X25519 encodes it in.
     #[must_use]
-    pub fn public(&self) -> &PublicKey {
-        &self.public
+    pub fn public(&self) -> [u8; 32] {
+        self.public
     }
 
     /// The secret as `KIRINO-SECRET-KEY-1…` text.
@@ -126,9 +146,7 @@ impl Identity {
     /// the allocator (review caught both).
     #[must_use]
     pub fn to_secret_text(&self) -> SecretKeyText {
-        let mut scalar = self.secret.to_bytes();
-        let mut payload = scalar.to_vec();
-        scalar.zeroize();
+        let mut payload = self.secret.to_vec();
         let text = bech32::encode::<bech32::Bech32>(hrp(SECRET_HRP), payload.as_slice())
             .expect("valid HRP and payload length");
         payload.zeroize();
@@ -160,25 +178,28 @@ impl Identity {
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
-            .field("public", &self.public())
+            .field("public", &self.public)
             .finish_non_exhaustive()
     }
 }
 
 /// A recipient's public key — the half an operator hands out for sealing.
-pub struct Recipient(PublicKey);
+///
+/// A `[u8; 32]` is the facade's encoding of an X25519 public key (RFC 7748),
+/// so there is no key type to convert to at the boundary.
+pub struct Recipient([u8; 32]);
 
 impl Recipient {
     /// From an identity.
     #[must_use]
     pub fn from_identity(identity: &Identity) -> Self {
-        Self(*identity.public())
+        Self(identity.public())
     }
 
     /// The public key as `KIRINO-PUBLIC-KEY-1…` text.
     #[must_use]
     pub fn to_public_text(&self) -> String {
-        bech32::encode::<bech32::Bech32>(hrp(PUBLIC_HRP), self.0.as_bytes())
+        bech32::encode::<bech32::Bech32>(hrp(PUBLIC_HRP), &self.0)
             .expect("valid HRP and payload length")
     }
 
@@ -192,7 +213,7 @@ impl Recipient {
             .as_slice()
             .try_into()
             .map_err(|_| EnvelopeError::BadKey)?;
-        Ok(Self(PublicKey::from(bytes)))
+        Ok(Self(bytes))
     }
 }
 
@@ -232,23 +253,68 @@ impl fmt::Display for SecretKeyText {
 /// The length of the ephemeral public key prefixed to every seal.
 const EPHEMERAL_LEN: usize = 32;
 
-fn derive_key(
-    shared: &x25519_dalek::SharedSecret,
-    ephemeral: &PublicKey,
-) -> Result<Key, EnvelopeError> {
+// --- the three algorithms, reached through the facade ----------------------
+//
+// Every primitive this crate uses is named by identifier and asked for from
+// the registry, so the construction below reads as "KEX, then KDF, then AEAD"
+// rather than "whatever `x25519-dalek` / `hkdf` / `chacha20poly1305` happen to
+// call their types". A lookup cannot miss in a build with the facade's
+// `classic` feature — the only build this crate declares — so the `expect`
+// messages are statements about the dependency graph, not about input.
+
+fn x25519() -> &'static dyn Kex {
+    StaticRegistry
+        .kex(KEX_X25519)
+        .expect("kirino-envelope depends on kirino-crypto's classic family")
+}
+
+fn hkdf_sha256() -> &'static dyn Kdf {
+    StaticRegistry
+        .kdf(KDF_HKDF_SHA256)
+        .expect("kirino-envelope depends on kirino-crypto's classic family")
+}
+
+fn chacha20poly1305() -> &'static dyn Aead {
+    StaticRegistry
+        .aead(AEAD_CHACHA20POLY1305)
+        .expect("kirino-envelope depends on kirino-crypto's classic family")
+}
+
+/// The AEAD key length, as the AEAD itself reports it.
+fn key_len() -> usize {
+    chacha20poly1305().key_len()
+}
+
+/// The all-zero nonce: safe because the key is fresh per seal, since every
+/// seal draws a new ephemeral and therefore a new ECDH secret.
+fn zero_nonce() -> Vec<u8> {
+    vec![0u8; chacha20poly1305().nonce_len()]
+}
+
+/// Derive the AEAD key: HKDF-SHA256 with no salt over the X25519 shared
+/// secret, bound to `DOMAIN || public_key`.
+///
+/// Every one of those three inputs is what it was before the move onto the
+/// facade, because the bytes of an existing seal depend on them. Which public
+/// key it is, though, differs by SIDE, and that difference is what the golden
+/// fixtures caught: the seal passes the ephemeral key it just generated, the
+/// open passes the ephemeral key it read off the wire. For a well-formed seal
+/// those are the same 32 bytes, so the two sides agree — but only when each
+/// side passes the key its own half of the protocol actually has. A version
+/// that passed the recipient's key on one side and the ephemeral on the other
+/// derives two different keys and nothing opens.
+fn derive_key(shared: &[u8], public_key: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
     let mut info = Vec::with_capacity(DOMAIN.len() + EPHEMERAL_LEN);
     info.extend_from_slice(DOMAIN);
-    info.extend_from_slice(ephemeral.as_bytes());
-    let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
-    let mut key = [0u8; 32];
-    hk.expand(&info, &mut key)
+    info.extend_from_slice(public_key);
+    let mut key = hkdf_sha256()
+        .derive(key_len(), None, shared, &info)
         .map_err(|_| EnvelopeError::Malformed("hkdf expand"))?;
-    // The AEAD key is an owned copy; the stack bytes it was cut from are ours
-    // to clear, not dalek's.
-    let aead_key =
-        Key::try_from(key.as_slice()).map_err(|_| EnvelopeError::Malformed("key length"))?;
+    // The derivations return an owned `Vec`; clearing the copy the caller is
+    // done with is this crate's choice to make, not the facade's.
+    let copy = key.clone();
     key.zeroize();
-    Ok(aead_key)
+    Ok(copy)
 }
 
 /// Seal `plaintext` to `recipient`: `ephemeral_pk || ciphertext`.
@@ -257,16 +323,23 @@ fn derive_key(
 /// a key that is never reused — the construction age's x25519 recipient uses,
 /// and the reason no nonce needs to be transmitted.
 pub fn seal(plaintext: &[u8], recipient: &Recipient) -> Result<Vec<u8>, EnvelopeError> {
-    let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
-    seal_with(plaintext, recipient, ephemeral)
+    let (mut secret, ephemeral_pk) = x25519()
+        .generate()
+        .map_err(|_| EnvelopeError::Malformed("ephemeral key generation"))?;
+    let sealed = seal_with_secret(plaintext, recipient, &secret, &ephemeral_pk);
+    secret.zeroize();
+    sealed
 }
 
 /// Seal with a caller-chosen ephemeral secret (the X25519 scalar).
 ///
 /// Split out of [`seal`] so the golden fixtures can pin bytes: a seal is a
 /// function of `(plaintext, recipient, ephemeral)` and nothing else, so a
-/// seed drawn from a constant reproduces a seal exactly. `rand`'s generator is
-/// the only thing [`seal`] adds on top — the same way `seal` draws its bytes.
+/// scalar drawn from a constant reproduces a seal exactly. `rand`'s generator
+/// is the only thing [`seal`] adds on top — the same way `seal` draws its
+/// bytes. Clamping happens inside the facade, so the public key derived here
+/// is exactly the one a production seal would derive from these bytes.
+///
 /// Test-only — a production caller must never pick its own ephemeral, because
 /// the whole construction rests on it being fresh per seal and never reused.
 #[cfg(test)]
@@ -280,8 +353,8 @@ pub(crate) fn seal_with_ephemeral(
     // the RNG instead: a seedable generator over the seed feeds the same
     // `random_from_rng` production uses, so the fixture runs the production
     // path with a fixed draw rather than a second construction that would have
-    // to be kept in step with it (a split that did diverge was caught this
-    // way: clamping the seed as a public key yields a different ephemeral).
+    // to be kept in step with it. (A split that did diverge was caught this
+    // way: clamping the seed as a public key yields a different ephemeral.)
     //
     // `Xoshiro256PlusPlus` is named explicitly rather than `StdRng`: `rand`
     // reserves the right to change `StdRng`'s algorithm, and a fixture has to
@@ -311,41 +384,33 @@ pub(crate) fn seal_with_ephemeral(
     impl rand::TryCryptoRng for FixtureRng {}
 
     let mut rng = FixtureRng(rand::rngs::Xoshiro256PlusPlus::from_seed(ephemeral_seed));
-    let ephemeral = EphemeralSecret::random_from_rng(&mut rng);
-    seal_with(plaintext, recipient, ephemeral)
+    let (mut secret, ephemeral_pk) = x25519()
+        .generate_with(&mut rng)
+        .map_err(|_| EnvelopeError::Malformed("ephemeral key generation"))?;
+    let sealed = seal_with_secret(plaintext, recipient, &secret, &ephemeral_pk);
+    secret.zeroize();
+    sealed
 }
 
-fn seal_with(
+/// The seal side: agree on the ephemeral secret, derive against the ephemeral
+/// public key that is about to go on the wire, encrypt, prefix.
+fn seal_with_secret(
     plaintext: &[u8],
     recipient: &Recipient,
-    ephemeral: EphemeralSecret,
+    ephemeral_secret: &[u8],
+    ephemeral_pk: &[u8],
 ) -> Result<Vec<u8>, EnvelopeError> {
-    let ephemeral_pk = PublicKey::from(&ephemeral);
-    let shared = ephemeral.diffie_hellman(&recipient.0);
-    seal_with_shared(plaintext, &ephemeral_pk, &shared)
-}
-
-/// The part of a seal after the key exchange: derive, encrypt, prefix.
-fn seal_with_shared(
-    plaintext: &[u8],
-    ephemeral_pk: &PublicKey,
-    shared: &x25519_dalek::SharedSecret,
-) -> Result<Vec<u8>, EnvelopeError> {
-    let mut key = derive_key(shared, ephemeral_pk)?;
-    let cipher = ChaCha20Poly1305::new(&key);
-    // The cipher owns its key schedule from here; the `Key` copy is ours.
-    key.as_mut_slice().zeroize();
-    let ciphertext = cipher
-        .encrypt(
-            &Nonce::from([0u8; 12]),
-            Payload {
-                msg: plaintext,
-                aad: DOMAIN,
-            },
-        )
-        .map_err(|_| EnvelopeError::Malformed("aead encrypt"))?;
+    let mut shared = x25519()
+        .agree(ephemeral_secret, &recipient.0)
+        .map_err(|_| EnvelopeError::Malformed("x25519 agreement"))?;
+    let derived = derive_key(&shared, ephemeral_pk);
+    shared.zeroize();
+    let mut key = derived?;
+    let ciphertext = chacha20poly1305().seal(&key, &zero_nonce(), DOMAIN, plaintext);
+    key.zeroize();
+    let ciphertext = ciphertext.map_err(|_| EnvelopeError::Malformed("aead encrypt"))?;
     let mut out = Vec::with_capacity(EPHEMERAL_LEN + ciphertext.len());
-    out.extend_from_slice(ephemeral_pk.as_bytes());
+    out.extend_from_slice(ephemeral_pk);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
@@ -355,21 +420,18 @@ pub fn open(sealed: &[u8], identity: &Identity) -> Result<Vec<u8>, EnvelopeError
     if sealed.len() <= EPHEMERAL_LEN {
         return Err(EnvelopeError::Malformed("shorter than the ephemeral key"));
     }
-    let (ephemeral_bytes, ciphertext) = sealed.split_at(EPHEMERAL_LEN);
-    let ephemeral_pk = PublicKey::from(<[u8; 32]>::try_from(ephemeral_bytes).expect("32 bytes"));
-    let shared = identity.secret.diffie_hellman(&ephemeral_pk);
-    let mut key = derive_key(&shared, &ephemeral_pk)?;
-    let cipher = ChaCha20Poly1305::new(&key);
-    key.as_mut_slice().zeroize();
-    cipher
-        .decrypt(
-            &Nonce::from([0u8; 12]),
-            Payload {
-                msg: ciphertext,
-                aad: DOMAIN,
-            },
-        )
-        .map_err(|_| EnvelopeError::Decrypt)
+    let (ephemeral_pk, ciphertext) = sealed.split_at(EPHEMERAL_LEN);
+    let mut shared = x25519()
+        .agree(&identity.secret, ephemeral_pk)
+        .map_err(|_| EnvelopeError::Decrypt)?;
+    // The open side derives against the SAME key — the ephemeral one, read
+    // off the wire — because it is the only public key both halves hold.
+    let derived = derive_key(&shared, ephemeral_pk);
+    shared.zeroize();
+    let mut key = derived?;
+    let opened = chacha20poly1305().open(&key, &zero_nonce(), DOMAIN, ciphertext);
+    key.zeroize();
+    opened.map_err(|_| EnvelopeError::Decrypt)
 }
 
 #[cfg(feature = "base64")]
@@ -448,20 +510,56 @@ mod tests {
         Identity::generate()
     }
 
-    /// The AEAD key and cipher state must wipe on drop. This is a
-    /// COMPILE-TIME property: `chacha20poly1305` gates its `ZeroizeOnDrop`
-    /// impls behind a non-default `zeroize` feature, so if the manifest ever
-    /// drops that feature this test stops compiling — which is the point
-    /// (review found the key copies outliving the stack array we clear
-    /// ourselves, by exactly this probe).
+    /// The residual copy of the scalar must not survive `Identity::drop`,
+    /// and this asserts it by READING THE MEMORY, not by describing it: the
+    /// identity is boxed, dropped in place, and the allocation is then read
+    /// back through the same pointer before it is freed. Without the
+    /// `Drop for Identity` impl the scalar is still there and this fails.
+    ///
+    /// MUT:identity-zeroize-removed — the mutant that emptied `Drop`'s body
+    /// left the old version of this test GREEN (measured), which is exactly
+    /// why it now looks at the bytes.
+    ///
+    /// # Safety
+    ///
+    /// `Box::into_raw` followed by `drop_in_place` leaves the allocation
+    /// uninitialised as far as Rust is concerned; reading `[u8; 32]` from it
+    /// is not UB for the bytes themselves (a `u8` slice has no validity
+    /// requirement, and the memory is still ours — it is freed only in
+    /// `from_raw`). This crate is not `forbid(unsafe_code)`; the facade's
+    /// guarantee is untouched (it is the crate that carries that attribute).
+    /// The unsafe block is why this test is marked `unsafe_op_in_unsafe_fn`-
+    /// clean with an explicit safety comment instead of relying on reading.
     #[test]
-    fn the_aead_key_and_cipher_wipe_on_drop() {
-        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-        // The cipher wipes its own key schedule on drop. The `Key` type is NOT
-        // on-drop (hybrid-array's `Zeroize` impl is behind a feature this
-        // graph does not enable), which is why `seal`/`open` clear their copy
-        // by hand through `as_mut_slice` after handing it to the cipher.
-        assert_zeroize_on_drop::<ChaCha20Poly1305>();
+    fn the_residual_scalar_is_cleared_when_the_identity_drops() {
+        let dropped: *mut [u8; 32] = {
+            let identity = Box::new(golden_identity());
+            assert_ne!(identity.secret, [0u8; 32], "the fixture scalar is not zero");
+            let raw = Box::into_raw(identity);
+            // SAFETY: `raw` came from `Box::into_raw` just above and is not
+            // used as a `Box` again before it is freed at the end of this
+            // block; dropping in place runs `Identity`'s own `Drop`.
+            unsafe {
+                let scalar = std::ptr::addr_of_mut!((*raw).secret);
+                std::ptr::drop_in_place(raw);
+                scalar
+            }
+        };
+        // SAFETY: same allocation as above, still owned here; every byte was
+        // written by `Drop` (zeroize writes through the same pointer).
+        let residual = unsafe { std::ptr::read(dropped) };
+        // SAFETY: the allocation was made by `Box::new(Identity)`; freeing it
+        // through the original pointer is the matching `from_raw`.
+        unsafe {
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                dropped as *mut u8,
+                std::mem::size_of::<Identity>(),
+            ) as *mut Identity);
+        }
+        assert_eq!(
+            residual, [0u8; 32],
+            "Identity::drop must zeroize the residual scalar"
+        );
     }
 
     /// The `kx:v1:` wire format, pinned byte for byte.
@@ -537,8 +635,11 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        use sha2::Digest as _;
-        sha2::Sha256::digest(bytes)
+        let digest: &dyn kirino_crypto::Digest = StaticRegistry
+            .digest(HASH_SHA2_256)
+            .expect("classic family");
+        digest
+            .digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
@@ -681,55 +782,48 @@ mod tests {
         assert!(open(&[], &id).is_err());
     }
 
+    /// A fresh ephemeral, as `(secret, public)`: what a genuine seal starts
+    /// from, so the helpers below differ only in the one binding they drop.
+    fn fresh_ephemeral() -> (Vec<u8>, Vec<u8>) {
+        x25519().generate().expect("ephemeral")
+    }
+
     /// Seal with our shape but WITHOUT the domain tag in the HKDF info,
     /// keeping the AAD exactly ours — so the ONLY difference from a genuine
     /// seal is the info binding.
-    fn seal_without_info_binding(plaintext: &[u8], recipient: &PublicKey) -> Vec<u8> {
-        let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
-        let ephemeral_pk = PublicKey::from(&ephemeral);
-        let shared = ephemeral.diffie_hellman(recipient);
-        let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
-        let mut key = [0u8; 32];
-        hk.expand(ephemeral_pk.as_bytes(), &mut key)
-            .expect("expand");
-        let ct = ChaCha20Poly1305::new_from_slice(&key)
-            .expect("key")
-            .encrypt(
-                &Nonce::from([0u8; 12]),
-                Payload {
-                    msg: plaintext,
-                    aad: DOMAIN,
-                },
-            )
+    fn seal_without_info_binding(plaintext: &[u8], recipient: &Recipient) -> Vec<u8> {
+        let (mut secret, ephemeral_pk) = fresh_ephemeral();
+        let mut shared = x25519().agree(&secret, &recipient.0).expect("agreement");
+        secret.zeroize();
+        let key = hkdf_sha256()
+            .derive(key_len(), None, &shared, &ephemeral_pk)
+            .expect("derive");
+        shared.zeroize();
+        let ct = chacha20poly1305()
+            .seal(&key, &zero_nonce(), DOMAIN, plaintext)
             .expect("encrypt");
-        let mut out = ephemeral_pk.as_bytes().to_vec();
+        let mut out = ephemeral_pk;
         out.extend_from_slice(&ct);
         out
     }
 
     /// Seal with our shape but WITHOUT the domain tag in the AAD, keeping the
     /// info exactly ours — isolates the AAD half.
-    fn seal_without_aad_binding(plaintext: &[u8], recipient: &PublicKey) -> Vec<u8> {
-        let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
-        let ephemeral_pk = PublicKey::from(&ephemeral);
-        let shared = ephemeral.diffie_hellman(recipient);
+    fn seal_without_aad_binding(plaintext: &[u8], recipient: &Recipient) -> Vec<u8> {
+        let (mut secret, ephemeral_pk) = fresh_ephemeral();
+        let mut shared = x25519().agree(&secret, &recipient.0).expect("agreement");
+        secret.zeroize();
         let mut info = Vec::with_capacity(DOMAIN.len() + EPHEMERAL_LEN);
         info.extend_from_slice(DOMAIN);
-        info.extend_from_slice(ephemeral_pk.as_bytes());
-        let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
-        let mut key = [0u8; 32];
-        hk.expand(&info, &mut key).expect("expand");
-        let ct = ChaCha20Poly1305::new_from_slice(&key)
-            .expect("key")
-            .encrypt(
-                &Nonce::from([0u8; 12]),
-                Payload {
-                    msg: plaintext,
-                    aad: b"",
-                },
-            )
+        info.extend_from_slice(&ephemeral_pk);
+        let key = hkdf_sha256()
+            .derive(key_len(), None, &shared, &info)
+            .expect("derive");
+        shared.zeroize();
+        let ct = chacha20poly1305()
+            .seal(&key, &zero_nonce(), b"", plaintext)
             .expect("encrypt");
-        let mut out = ephemeral_pk.as_bytes().to_vec();
+        let mut out = ephemeral_pk;
         out.extend_from_slice(&ct);
         out
     }
@@ -742,14 +836,14 @@ mod tests {
     #[test]
     fn a_seal_without_the_info_binding_is_rejected() {
         let id = id();
-        let foreign = seal_without_info_binding(b"x", id.public());
+        let foreign = seal_without_info_binding(b"x", &Recipient::from_identity(&id));
         assert!(matches!(open(&foreign, &id), Err(EnvelopeError::Decrypt)));
     }
 
     #[test]
     fn a_seal_without_the_aad_binding_is_rejected() {
         let id = id();
-        let foreign = seal_without_aad_binding(b"x", id.public());
+        let foreign = seal_without_aad_binding(b"x", &Recipient::from_identity(&id));
         assert!(matches!(open(&foreign, &id), Err(EnvelopeError::Decrypt)));
     }
 

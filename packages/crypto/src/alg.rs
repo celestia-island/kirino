@@ -283,6 +283,18 @@ impl Error {
 /// Result alias for the facade.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The random-number interface a caller hands to
+/// [`Kex::generate_with`], named here so that using it does not require a
+/// `rand_core` dependency of one's own.
+///
+/// It is `rand_core`'s infallible `Rng` from the major the algorithm crates
+/// already resolve (0.10 — the one under `getrandom`, `x25519-dalek`, `sm2`
+/// and `ml-dsa`). The trait is re-exported through `getrandom`, the one
+/// randomness crate this facade depends on unconditionally enough to name it;
+/// a caller implements it over any generator (or asks its own crate for the
+/// impl) and passes `&mut` to `generate_with`.
+pub use getrandom::rand_core::Rng;
+
 // --- traits ---------------------------------------------------------------
 
 /// A hash function.
@@ -439,6 +451,19 @@ pub trait Kex: Send + Sync {
     fn alg(&self) -> AlgId;
     /// Derive a fresh key pair.
     fn generate(&self) -> Result<(Vec<u8>, Vec<u8>)>;
+    /// Derive a key pair from `rng` instead of the OS source.
+    ///
+    /// This exists for reproducible test vectors and for hosts that draw
+    /// their randomness from somewhere else (a DRBG, a HSM). It is the same
+    /// generation step [`generate`](Self::generate) performs, with the draw
+    /// replaced — NOT a second, separately derived construction, which is the
+    /// way two "identical" key generators silently diverge. Clamping and the
+    /// public-key derivation are the implementation's, exactly as in
+    /// `generate`.
+    ///
+    /// A caller must still pass a cryptographic generator: the returned
+    /// secret is only as good as the bytes it came from.
+    fn generate_with(&self, rng: &mut dyn Rng) -> Result<(Vec<u8>, Vec<u8>)>;
     /// The public key for a private key.
     fn public_key(&self, secret: &[u8]) -> Result<Vec<u8>>;
     /// The shared secret from one private key and the peer's public key.

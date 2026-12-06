@@ -327,7 +327,7 @@ pub mod pq_slots {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alg::{Error, KEX_SM2};
+    use crate::alg::{Error, HASH_SHA2_256, KDF_HKDF_SHA256, KEX_SM2};
 
     #[test]
     fn implemented_identifiers_resolve() {
@@ -336,6 +336,32 @@ mod tests {
                 pq_slots::is_implemented(id),
                 "{id} is listed as implemented but resolves to nothing"
             );
+        }
+    }
+
+    /// The two families that could be confused do not answer for each other:
+    /// a KDF is not a hash and a hash is not a KDF, in either direction.
+    /// Naming HKDF after its hash would make exactly this confusion look
+    /// correct, which is why the identifiers are separate.
+    #[test]
+    fn the_kdf_and_hash_families_do_not_answer_for_each_other() {
+        let hash_as_kdf = StaticRegistry.kdf(HASH_SHA2_256);
+        assert!(
+            hash_as_kdf.is_none(),
+            "kdf() must not hand back a derivation for a hash identifier"
+        );
+        let kdf_as_hash = StaticRegistry.digest(KDF_HKDF_SHA256);
+        assert!(
+            kdf_as_hash.is_none(),
+            "digest() must not hand back a hash for a KDF identifier"
+        );
+        #[cfg(feature = "classic")]
+        {
+            let kdf = StaticRegistry.kdf(KDF_HKDF_SHA256).expect("classic family");
+            assert_eq!(kdf.alg(), KDF_HKDF_SHA256);
+            assert_eq!(kdf.alg().family(), "kdf");
+            assert_eq!(KDF_HKDF_SHA256.family(), "kdf");
+            assert_ne!(KDF_HKDF_SHA256, HASH_SHA2_256);
         }
     }
 

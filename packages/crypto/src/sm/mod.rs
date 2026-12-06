@@ -607,6 +607,12 @@ impl Kex for Sm2Kex {
         Err(Error::Unsupported(SM2_KEX_ABSENT))
     }
 
+    /// Absent for the same reason [`generate`](Kex::generate) is: there is no
+    /// key exchange to draw a key for.
+    fn generate_with(&self, _rng: &mut dyn crate::alg::Rng) -> Result<(Vec<u8>, Vec<u8>)> {
+        Err(Error::Unsupported(SM2_KEX_ABSENT))
+    }
+
     fn public_key(&self, _secret: &[u8]) -> Result<Vec<u8>> {
         Err(Error::Unsupported(SM2_KEX_ABSENT))
     }
