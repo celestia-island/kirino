@@ -136,7 +136,8 @@ pub const SIG_ED25519: AlgId = AlgId("sig/ed25519");
 pub const SIG_ECDSA_P256_SHA256: AlgId = AlgId("sig/ecdsa-p256-sha256");
 /// SM2 signatures over SM3 (GB/T 32918.2-2016), with an explicit user id.
 pub const SIG_SM2_SM3: AlgId = AlgId("sig/sm2-sm3");
-/// ML-DSA-65 (FIPS 204). **Declared, not implemented** in this slice.
+/// ML-DSA-65 (FIPS 204). Implemented behind the default-off `pq` feature; see
+/// `pq`.
 pub const SIG_ML_DSA_65: AlgId = AlgId("sig/ml-dsa-65");
 
 // --- key exchange ---------------------------------------------------------
@@ -149,7 +150,8 @@ pub const KEX_SM2: AlgId = AlgId("kex/sm2");
 
 // --- key encapsulation (post-quantum) -------------------------------------
 
-/// ML-KEM-768 (FIPS 203). **Declared, not implemented** in this slice.
+/// ML-KEM-768 (FIPS 203). **Declared, not implemented** — `ml-kem` cannot enter
+/// this workspace yet; see `pq` and `packages/config/Cargo.toml`.
 pub const KEM_ML_KEM_768: AlgId = AlgId("kem/ml-kem-768");
 /// ML-KEM-1024 (FIPS 203). **Declared, not implemented** in this slice.
 pub const KEM_ML_KEM_1024: AlgId = AlgId("kem/ml-kem-1024");
@@ -220,6 +222,24 @@ pub enum Error {
     /// branch on a distinction that leaks information about the key.
     #[error("authentication failed")]
     Authentication,
+    /// A signature is the right length but is not a valid signature over the
+    /// message under this key.
+    ///
+    /// Distinct from [`Authentication`](Error::Authentication), which predates
+    /// any signature-verifying algorithm the family had: Ed25519, ECDSA, and
+    /// SM2 all reused it. The algorithms added later — ML-DSA-65 here — report
+    /// through this variant instead. A caller that must reject on either should
+    /// match both; the older variants are kept rather than migrated in place
+    /// because a silent rename of what existing callers match on is worse than
+    /// a redundant variant.
+    #[error("invalid signature")]
+    InvalidSignature,
+    /// Signing failed inside the primitive, with no more specific cause to
+    /// report. For ML-DSA-65 this covers the rejection-sampling loop AND a
+    /// hedged signature's randomness draw: `ml-dsa` folds both into one error,
+    /// so a caller cannot tell them apart here either.
+    #[error("signing failed")]
+    Signing,
     /// The bytes are not a valid value of their type (a curve point off the
     /// curve, a non-canonical scalar, a malformed DER signature, a PHC string
     /// this crate cannot parse).
@@ -321,6 +341,12 @@ pub trait Signer: Send + Sync {
     fn alg(&self) -> AlgId;
     /// Sign `msg`; the signature is [`sig_len`](Self::sig_len) bytes, or the
     /// length of its DER form when that is what the algorithm emits.
+    ///
+    /// Where the algorithm admits a randomized mode (ML-DSA-65's hedged
+    /// form), this is it: two calls over one message differ. Deterministic
+    /// signing is the algorithm's own extra method, not this one. A keyless
+    /// description of an algorithm answers [`Error::Unsupported`] here; a
+    /// failure inside the primitive answers [`Error::Signing`].
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>>;
     /// The public key in this algorithm's canonical encoding.
     fn public_key(&self) -> Vec<u8>;

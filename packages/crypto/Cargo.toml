@@ -2,10 +2,10 @@
 name = "kirino-crypto"
 # First release. The family's one entry point for "which algorithm turns these
 # bytes into those bytes": classical (SHA-2/SHA-1, HMAC, AES-GCM,
-# ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id) and, behind a
-# default-off feature, the ShangMi set (SM2/SM3/SM4). Post-quantum algorithms
-# have their identifiers and registry slots declared here; the implementations
-# land in a later slice.
+# ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id), behind a
+# default-off feature the ShangMi set (SM2/SM3/SM4), and behind a second
+# default-off feature ML-DSA-65 (FIPS 204). The ML-KEM identifiers are declared
+# with no implementation — `ml-kem` cannot be added to this workspace yet.
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94"
@@ -61,9 +61,31 @@ ghash = { version = "^0.6", optional = true }
 cipher = { version = "^0.5", features = ["alloc"], optional = true }
 subtle = { version = "^2", optional = true }
 
+# --- post-quantum (default off) -------------------------------------------
+# ML-DSA-65 (FIPS 204). Already in the workspace lock through
+# `kirino-session`'s `mldsa` feature, so this adds an edge and no new crate.
+# Declared here with `version` + `optional` rather than taken from
+# `[workspace.dependencies]`: that block holds one crate (the local envelope),
+# while every registry crate in this tree is declared at its use site.
+# `getrandom` is `ml-dsa`'s `rand_core` feature (and does not turn on the
+# crate's own `getrandom` feature), which is what makes the hedged
+# `ExpandedSigningKey::sign_randomized` reachable. That API takes a
+# `rand_core 0.10` RNG, the same major `crypto-common 0.2` already brings —
+# `ml-dsa 0.1.2`'s build.rs rejects a mismatched one.
+# `zeroize` so the crate's own `Drop` really clears the expanded key
+# (~4 KiB); without the feature that `Drop` is a no-op, which would be a step
+# back from `classic`, where aes-gcm and chacha20poly1305 both turn it on.
+ml-dsa = { version = "^0.1", features = ["getrandom", "zeroize"], optional = true }
+
 [dev-dependencies]
 hex = "^0.4"
 cipher = "^0.5"
+# Cross-check dependency only: the `pq` tests prove this crate's ML-DSA-65 and
+# `kirino-session`'s agree byte for byte. At runtime there is NO edge between
+# the two crates either way - `kirino-session` signs with `ml-dsa` directly and
+# does not use this facade - so this dev edge is the whole of their relation,
+# and it must stay under `[dev-dependencies]` to keep it that way.
+kirino-session = { path = "../session", features = ["mldsa"] }
 
 [features]
 default = ["classic"]
@@ -101,7 +123,19 @@ sm = [
     "dep:cipher",
     "dep:subtle",
 ]
-# Post-quantum. Empty on purpose for this slice: the identifiers and the
-# registry slots exist (see `pq_slots`), the implementations do not.
-pq = []
+# ML-DSA-65 (FIPS 204). Default off, like `sm`: a consumer that does not sign
+# post-quantum tokens carries neither the crate nor the 3309-byte signatures,
+# and "which crate opened post-quantum" stays auditable from a manifest.
+# The two ML-KEM identifiers keep answering `None`: `ml-kem` cannot enter this
+# workspace yet (the two consumers that would need it are on different majors;
+# `packages/config/Cargo.toml` records the conflict).
+pq = [
+    "dep:ml-dsa",
+    # ML-DSA-65 zeros its seed on drop and draws fresh randomness per hedged
+    # signature, so the feature carries the two crates those need instead of
+    # borrowing them from `classic`: `--no-default-features --features pq`
+    # must build on its own.
+    "dep:zeroize",
+    "dep:getrandom",
+]
 full = ["classic", "sm", "pq"]

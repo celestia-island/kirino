@@ -8,7 +8,8 @@
 //! |---|---|---|
 //! | classical — SHA-2/SHA-1, HMAC, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
 //! | ShangMi — SM2 (signature + public-key encryption), SM3, SM4 (GCM, CBC-ETM, CTR) | `sm` (off by default) | implemented |
-//! | post-quantum — ML-DSA-65, ML-KEM-768/1024 | `pq` (off by default) | **identifiers only** |
+//! | post-quantum — ML-DSA-65 | `pq` (off by default) | implemented |
+//! | post-quantum — ML-KEM-768/1024 | — | identifiers only |
 //!
 //! # Using it
 //!
@@ -34,14 +35,15 @@
 //!
 //! # Relationship to `kirino-envelope`
 //!
-//! The dependency runs **`kirino-envelope` → `kirino-crypto`**, never the other
-//! way. A sealed envelope is `X25519 + a KDF + an AEAD` — three things this
-//! crate provides — so the envelope belongs on top of the facade. The reverse
-//! would make the primitive layer depend on a wire format, which is the
-//! inversion that makes a facade unmaintainable. Moving `kirino-envelope` onto
-//! this crate is a later, separate change: it is a semantic no-op refactor that
-//! must first pin the existing `kx:v1:` bytes as a fixture, and this release
-//! leaves `packages/envelope` untouched.
+//! Today there is **no edge in either direction**: `kirino-envelope` carries
+//! its own `X25519 + KDF + AEAD` and does not use this crate. The intended
+//! direction is `kirino-envelope` → `kirino-crypto`, never the other way - a
+//! sealed envelope is three things this crate provides, so the envelope belongs
+//! on top of the facade, and the reverse would make the primitive layer depend
+//! on a wire format. Moving it here is a later, separate change: it must first
+//! pin the existing `kx:v1:` bytes as a fixture, since the migration has to be
+//! byte-for-byte. Until then this crate's only in-workspace consumer is its own
+//! test suite.
 //!
 //! # Naming conventions used in the docs
 //!
@@ -56,12 +58,21 @@ pub mod alg;
 pub mod registry;
 
 // OS randomness is only needed by the algorithms that generate keys, salts,
-// or nonces, so the module follows the two families that do.
-#[cfg(any(feature = "classic", feature = "sm"))]
+// or nonces, so the module follows the families that do - `pq` included, for
+// ML-DSA-65's hedged signatures.
+#[cfg(any(feature = "classic", feature = "sm", feature = "pq"))]
 mod random;
 
 #[cfg(feature = "classic")]
 pub mod classic;
+#[cfg(feature = "pq")]
+pub mod pq;
+/// Re-exported so a caller holding the result of
+/// [`pq::MlDsa65Signer::to_seed`] need not depend on `zeroize` itself to name
+/// or deref it. Under the same feature as `pq`: `zeroize` is optional, and a
+/// bare build has nothing to re-export.
+#[cfg(feature = "pq")]
+pub use zeroize;
 #[cfg(feature = "sm")]
 pub mod sm;
 
