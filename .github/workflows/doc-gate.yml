@@ -50,5 +50,7 @@ jobs:
 
       - name: The gate itself refuses a regression
         # A gate that cannot fail is not a gate. This plants one dangling link
-        # in a scratch copy of the crate and expects the checker to notice.
+        # in the working tree, expects the checker to notice, and restores the
+        # file it touched in a `finally` - a crash mid-selftest would leave
+        # that one file dirty, which is why the step runs last.
         run: python3 scripts/doc_link_gate.py --selftest

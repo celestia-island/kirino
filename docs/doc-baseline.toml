@@ -5,15 +5,21 @@
 # turns them into errors), so the count is what the gate compares - the build
 # exits non-zero either way while any link is broken.
 #
-# Every entry here pre-dates the facade's review chain; the `kem`/`pq` work
-# (kirino #276, #281) fixed the ones it introduced and left the rest alone.
-# Lower a number when you fix a link; never raise one without saying why in
-# the PR that does it.
+# What each number is made of: `default`, `no-default-features`, `classic,pq`
+# and `all-features` carry debt that predates the facade's review chain. The
+# `kem`, `pq` and `kem,pq` entries are NOT that debt: `--features kem` measured
+# 0 broken links before ML-KEM landed and 4 after, so those four are new and
+# belong to #281's account. Recording the composition matters because "fewer
+# than the default" reads like a healthy combination and is not one here.
 #
-# Measured on `f930782`, 2026-12-06; the `kem`/`pq`/`kem,pq` entries were
-# ratcheted to 4 by the same measurement - they carry fewer broken links than
-# the default combination, which is why a per-combination baseline is the
-# shape here rather than one number.
+# Lower a number when you fix a link. Raising one is a review-visible diff on
+# purpose: the gate prints a `ratchet` hint when a combination measures under
+# its baseline, and fails only above it - so an increase cannot slip in
+# silently, but it also is not mechanically blocked.
+#
+# Measured on `f930782`, 2026-12-06. The `kem`/`pq`/`kem,pq` numbers are lower
+# than the default's despite being newer debt, which is why the baseline is per
+# combination rather than one number.
 
 [combinations]
 # "" is the crate's own default feature set.

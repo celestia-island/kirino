@@ -33,7 +33,7 @@
 //! does not implement it (its README keeps `SM2KEP` as an unchecked box). This
 //! crate does not carry a half-measure: [`Sm2Kex`] exists only to answer
 //! [`Error::Unsupported`], and [`crate::registry::StaticRegistry`] returns
-//! `None` for [`KEX_SM2`](crate::alg::KEX_SM2). SM2 key exchange is six steps
+//! `None` for [`KEX_SM2`]. SM2 key exchange is six steps
 //! with `ZA`/`ZB` and a cofactor check, so it is also not expressible in the
 //! one-step [`Kex`] trait. Implementing it is its own slice, with GM/T 0003
 //! vectors and cross-validation against another implementation.

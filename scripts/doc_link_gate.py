@@ -26,11 +26,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "docs" / "doc-baseline.toml"
 CRATE = "kirino-crypto"
-UNRESOLVED = re.compile(r"error\[?[\w:]*\]?: unresolved link to `(?P<target>[^`]+)`")
+#: rustdoc's link lints, counted per class: a build can go red on the second or
+#: third while the first is unchanged, and a gate that watched only the first
+#: would wave that through.
+LINT_CLASSES = {
+    "unresolved": re.compile(r"error\[?[\w:]*\]?: unresolved link to `(?P<target>[^`]+)`"),
+    "redundant": re.compile(r"error\[?[\w:]*\]?: redundant explicit link target"),
+    "private": re.compile(r"error\[?[\w:]*\]?: public documentation for `[^`]+` links to private item"),
+}
 
 
-def count_broken_links(features: str) -> tuple[int, list[str]]:
-    """`cargo doc` for one feature combination; return (count, reported targets)."""
+def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
+    """`cargo doc` for one combination; return ({class: count}, unresolved targets, rc)."""
     command = ["cargo", "doc", "-p", CRATE, "--no-deps", "--quiet"]
 
     if features == "no-default-features":
@@ -44,9 +51,13 @@ def count_broken_links(features: str) -> tuple[int, list[str]]:
     # lint), so the output is read regardless of the return code.
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
     output = result.stdout + result.stderr
-    targets = [match.group("target") for match in UNRESOLVED.finditer(output)]
+    counts = {name: len(pattern.findall(output)) for name, pattern in LINT_CLASSES.items()}
+    targets = LINT_CLASSES["unresolved"].findall(output)
 
-    return len(targets), targets
+    # The first class is the one the baseline's numbers are about; the other two
+    # are held at zero, because neither has any instance in this tree and a new
+    # one is always somebody's mistake.
+    return counts, targets, result.returncode
 
 
 def read_baseline() -> dict[str, int]:
@@ -54,19 +65,50 @@ def read_baseline() -> dict[str, int]:
         return tomllib.load(handle)["combinations"]
 
 
+def verdict(measured: int, allowed: int) -> str:
+    """Classify one combination's measurement against its allowance.
+
+    Three answers rather than a boolean: a caller that only needs pass/fail
+    still reads `over`, while `under` is what the ratchet hint is about. This
+    is split out so the selftest can drive it with synthetic pairs - the
+    comparison used to live inline, and an inverted operator there would have
+    waved real regressions through with no test to catch it.
+    """
+    if measured > allowed:
+        return "over"
+
+    if measured < allowed:
+        return "under"
+
+    return "at"
+
+
 def compare() -> int:
     baseline = read_baseline()
     failures: list[str] = []
 
+    if not baseline:
+        print("baseline is empty - the gate would pass anything; refusing", file=sys.stderr)
+        return 1
+
     for features, allowed in baseline.items():
-        measured, targets = count_broken_links(features)
+        counts, targets, _code = count_broken_links(features)
+        measured = counts["unresolved"]
         label = features or "default"
 
-        if measured > allowed:
+        extra = {name: count for name, count in counts.items() if name != "unresolved" and count}
+
+        if extra:
+            failures.append(f"  {label}: rustdoc lint class(es) with no allowance - {extra}")
+            continue
+
+        found = verdict(measured, allowed)
+
+        if found == "over":
             failures.append(f"  {label}: {measured} broken link(s), baseline {allowed} - {sorted(set(targets))}")
             continue
 
-        note = "" if measured == allowed else f" (baseline {allowed} - ratchet docs/doc-baseline.toml down)"
+        note = "" if found == "at" else f" (baseline {allowed} - ratchet docs/doc-baseline.toml down)"
 
         print(f"  {label}: {measured}{note}")
 
@@ -99,18 +141,34 @@ def selftest() -> int:
     )
 
     try:
-        before, _ = count_broken_links("")
+        before, _, _ = count_broken_links("")
+        before = before["unresolved"]
         # Declaring the module is what makes rustdoc look at it.
         declared = ROOT / "packages" / "crypto" / "src" / "lib.rs"
         original = declared.read_text(encoding="utf-8")
         declared.write_text(original + "\n#[cfg(doc)]\npub mod doc_gate_selftest;\n", encoding="utf-8")
 
         try:
-            after, targets = count_broken_links("")
+            after, targets, _ = count_broken_links("")
+            after = after["unresolved"]
         finally:
             declared.write_text(original, encoding="utf-8")
     finally:
         scratch.unlink(missing_ok=True)
+
+    direction = [
+        verdict(6, 5) == "over",
+        verdict(5, 5) == "at",
+        verdict(4, 5) == "under",
+        # The inversion that motivated this check: `measured < allowed` would
+        # call a regression "under" and a clean tree "over".
+        verdict(7, 5) != "under",
+    ]
+
+    if not all(direction):
+        print(f"selftest: FAILED - verdict() is not ordering as it should: {direction}", file=sys.stderr)
+
+        return 1
 
     planted = "this_link_does_not_exist" in " ".join(targets)
 
@@ -125,14 +183,40 @@ def selftest() -> int:
     return 1
 
 
+USAGE = """usage: doc_link_gate.py [--selftest | --print | --check]
+
+  (no argument)  compare every baseline combination against a fresh `cargo doc`
+  --check        the same comparison, named, so a script can say what it means
+  --print        show what each combination measures, without judging
+  --selftest     plant a dangling link and prove the checker notices
+"""
+
+
 def main(argv: list[str]) -> int:
+    known = {"--selftest", "--print", "--check", "-h", "--help"}
+
+    unknown = [argument for argument in argv if argument not in known]
+
+    if unknown:
+        # A typo used to degrade silently into the full comparison and report
+        # green; the peer `enforce_use_groups.py` exits 2 for the same reason.
+        print(f"unknown argument(s): {' '.join(unknown)}\n\n{USAGE}", file=sys.stderr)
+
+        return 2
+
+    if "-h" in argv or "--help" in argv:
+        print(USAGE, end = "")
+
+        return 0
+
     if "--selftest" in argv:
         return selftest()
 
     if "--print" in argv:
         for features in read_baseline():
-            measured, targets = count_broken_links(features)
-            print(f"{features or 'default'}: {measured} {sorted(set(targets))}")
+            counts, targets, _ = count_broken_links(features)
+            print(f"{features or 'default'}: {counts} {sorted(set(targets))}")
+
         return 0
 
     return compare()
