@@ -174,13 +174,28 @@ fn rule_2_same_family_is_not_interchangeable() {
 // =========================================================================
 // Rule 3: unsupported is an Err or None, never a substitute.
 // MUT:registry-falls-back-to-a-default (a fallback reds these tests).
+// MUT:pq-slot-feature-blind (an `is_implemented` that ignores `pq` reds the
+// selector assertion: with `pq` off it wrongly calls ML-DSA implemented).
 // =========================================================================
 
 #[test]
 fn rule_3_unimplemented_identifiers_are_none_from_every_accessor() {
-    // The post-quantum slots, and SM2 key exchange, must be misses — not a
-    // weaker stand-in.
-    for id in pq_slots::DECLARED.iter().copied().chain([KEX_SM2]) {
+    // The ML-KEM slots, SM2 key exchange, and — in a build without `pq` — the
+    // ML-DSA slot, must be misses rather than a weaker stand-in.
+    let unimplemented: Vec<AlgId> = pq_slots::DECLARED
+        .iter()
+        .copied()
+        .filter(|id| !pq_slots::is_implemented(*id))
+        .chain([KEX_SM2])
+        .collect();
+    // The selector itself is load-bearing: with `pq` off ML-DSA must be in the
+    // set above, and with `pq` on it must not be.
+    assert_eq!(
+        unimplemented.contains(&SIG_ML_DSA_65),
+        !cfg!(feature = "pq"),
+        "ML-DSA must count as unimplemented exactly when `pq` is off"
+    );
+    for id in unimplemented {
         assert!(StaticRegistry.digest(id).is_none(), "{id} digest");
         assert!(StaticRegistry.mac(id).is_none(), "{id} mac");
         assert!(StaticRegistry.aead(id).is_none(), "{id} aead");
