@@ -339,8 +339,7 @@ fn sm_accessors_are_none_without_the_sm_feature() {
 fn the_sm2_kex_stub_never_answers() {
     use kirino_crypto::sm::Sm2Kex;
     use kirino_crypto::Kex as _;
-    assert!(matches!(
-        Sm2Kex.generate_with(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng)),
-        Err(_)
-    ));
+    assert!(Sm2Kex
+        .generate_with(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng))
+        .is_err());
 }
