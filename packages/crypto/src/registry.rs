@@ -48,7 +48,7 @@ pub trait Registry {
     /// refuses `sign` with [`Error::Unsupported`]. (SM2's carries the DEFAULT
     /// user id so a caller can see what it would sign as, but holds no secret
     /// key.) A signer that actually signs is built from a key through the
-    /// family module - [`crate::classic`], [`crate::pq`], `crate::sm` - which
+    /// family module - [`crate::classic`], `crate::pq`, `crate::sm` - which
     /// is why `Signer` can stay `Send + Sync` behind a shared borrow.
     fn signer(&self, id: AlgId) -> Option<&dyn Signer>;
     /// A signature verifier. Superset of the signers: verify-only algorithms
@@ -265,9 +265,9 @@ impl Registry for StaticRegistry {
 ///   "can this build sign with it", which is what a capability report or an
 ///   `/api/health` surface wants. The accessors answer with a keyless stand-in:
 ///   a signature needs a key and the registry hands out shared borrows, so the
-///   keyed objects come from [`crate::pq`].
+///   keyed objects come from `crate::pq`.
 /// * the two ML-KEM identifiers answer `None` in every build — that crate
-///   cannot enter this workspace yet (see [`crate::pq`]'s closing note).
+///   cannot enter this workspace yet (see `crate::pq`'s closing note).
 ///
 /// The names themselves are stable — they are what a stored configuration or an
 /// audit record will contain, so changing them later would invalidate data, not

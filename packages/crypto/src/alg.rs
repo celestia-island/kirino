@@ -137,7 +137,7 @@ pub const SIG_ECDSA_P256_SHA256: AlgId = AlgId("sig/ecdsa-p256-sha256");
 /// SM2 signatures over SM3 (GB/T 32918.2-2016), with an explicit user id.
 pub const SIG_SM2_SM3: AlgId = AlgId("sig/sm2-sm3");
 /// ML-DSA-65 (FIPS 204). Implemented behind the default-off `pq` feature; see
-/// [`pq`](crate::pq).
+/// `pq`.
 pub const SIG_ML_DSA_65: AlgId = AlgId("sig/ml-dsa-65");
 
 // --- key exchange ---------------------------------------------------------
@@ -151,7 +151,7 @@ pub const KEX_SM2: AlgId = AlgId("kex/sm2");
 // --- key encapsulation (post-quantum) -------------------------------------
 
 /// ML-KEM-768 (FIPS 203). **Declared, not implemented** — `ml-kem` cannot enter
-/// this workspace yet; see [`pq`](crate::pq) and `packages/config/Cargo.toml`.
+/// this workspace yet; see `pq` and `packages/config/Cargo.toml`.
 pub const KEM_ML_KEM_768: AlgId = AlgId("kem/ml-kem-768");
 /// ML-KEM-1024 (FIPS 203). **Declared, not implemented** in this slice.
 pub const KEM_ML_KEM_1024: AlgId = AlgId("kem/ml-kem-1024");
