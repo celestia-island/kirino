@@ -8,7 +8,8 @@
 //! |---|---|---|
 //! | classical — SHA-2/SHA-1, HMAC, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
 //! | ShangMi — SM2 (signature + public-key encryption), SM3, SM4 (GCM, CBC-ETM, CTR) | `sm` (off by default) | implemented |
-//! | post-quantum — ML-DSA-65, ML-KEM-768/1024 | `pq` (off by default) | **identifiers only** |
+//! | post-quantum — ML-DSA-65 | `pq` (off by default) | implemented |
+//! | post-quantum — ML-KEM-768/1024 | — | identifiers only |
 //!
 //! # Using it
 //!
@@ -62,6 +63,8 @@ mod random;
 
 #[cfg(feature = "classic")]
 pub mod classic;
+#[cfg(feature = "pq")]
+pub mod pq;
 #[cfg(feature = "sm")]
 pub mod sm;
 

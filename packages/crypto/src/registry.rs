@@ -99,6 +99,13 @@ impl StaticRegistry {
                 SIG_SM2_SM3,
             ]);
         }
+        // Listed without a registry accessor: a capability report should name
+        // an algorithm this build can perform, and ML-DSA-65 is performed
+        // through `crate::pq` even though no key-carrying accessor answers.
+        #[cfg(feature = "pq")]
+        {
+            ids.push(SIG_ML_DSA_65);
+        }
         ids
     }
 }
@@ -174,6 +181,16 @@ impl Registry for StaticRegistry {
                 return Some(&*crate::sm::SM2_DEFAULT_SIGNER);
             }
         }
+        #[cfg(feature = "pq")]
+        {
+            if id == SIG_ML_DSA_65 {
+                // Keyless, exactly like `classic::Ed25519Signer`: it reports
+                // the algorithm and the 3309-byte signature shape, and its
+                // `sign` is `Error::Unsupported` because this crate has no
+                // ambient key. The keyed path is `pq::MlDsa65Signer`.
+                return Some(&crate::pq::ML_DSA_65_SIGNER);
+            }
+        }
         let _ = id;
         None
     }
@@ -191,6 +208,14 @@ impl Registry for StaticRegistry {
         {
             if id == SIG_SM2_SM3 {
                 return Some(&*crate::sm::SM2_DEFAULT_VERIFIER);
+            }
+        }
+        #[cfg(feature = "pq")]
+        {
+            if id == SIG_ML_DSA_65 {
+                // Same keyless shape: `verify` without a compiled-in key is
+                // `Error::Unsupported`; `pq::MlDsa65Verifier` is the real one.
+                return Some(&crate::pq::ML_DSA_65_VERIFIER);
             }
         }
         let _ = id;
@@ -220,14 +245,21 @@ impl Registry for StaticRegistry {
     }
 }
 
-/// Post-quantum slots, declared and empty.
+/// Post-quantum slots: one filled, two still empty.
 ///
 /// The three identifiers [`SIG_ML_DSA_65`], [`KEM_ML_KEM_768`], and
 /// [`KEM_ML_KEM_1024`] exist so that a caller can say the algorithm's name, and
 /// so that a configuration file naming one fails a lookup rather than silently
-/// falling back. No [`Registry`] method answers to them in this slice: the
-/// signatures are replaced by `ml-dsa` / `ml-kem` in the second phase, and the
-/// registry arms land at the same time.
+/// falling back.
+///
+/// * `sig/ml-dsa-65` is **implemented** when the `pq` feature is on.
+///   [`is_implemented`](pq_slots::is_implemented) is therefore the answer to
+///   "can this build sign with it", which is what a capability report or an
+///   `/api/health` surface wants. The accessors answer with a keyless stand-in:
+///   a signature needs a key and the registry hands out shared borrows, so the
+///   keyed objects come from [`crate::pq`].
+/// * the two ML-KEM identifiers answer `None` in every build — that crate
+///   cannot enter this workspace yet (see [`crate::pq`]'s closing note).
 ///
 /// The names themselves are stable — they are what a stored configuration or an
 /// audit record will contain, so changing them later would invalidate data, not
@@ -235,8 +267,8 @@ impl Registry for StaticRegistry {
 pub mod pq_slots {
     use super::{AlgId, Registry, StaticRegistry, KEM_ML_KEM_1024, KEM_ML_KEM_768, SIG_ML_DSA_65};
 
-    /// The post-quantum identifiers, whether or not this build implements them
-    /// (it does not).
+    /// The post-quantum identifiers. Whether this build implements them is
+    /// [`is_implemented`]'s question, not this list's.
     pub const DECLARED: [AlgId; 3] = [SIG_ML_DSA_65, KEM_ML_KEM_768, KEM_ML_KEM_1024];
 
     /// True when `id` names a post-quantum algorithm.
@@ -247,8 +279,10 @@ pub mod pq_slots {
 
     /// Whether any implementation for `id` exists in this build.
     ///
-    /// Answers `false` for every post-quantum identifier today, and for every
-    /// other identifier whose feature is not enabled.
+    /// With `pq` off this answers `false` for the ML-DSA identifier as well as
+    /// for the two ML-KEM ones; with `pq` on, `sig/ml-dsa-65` is the one pq
+    /// identifier that answers `true`. The KEMs stay `false` in both
+    /// configurations — no build of this crate can produce one.
     #[must_use]
     pub fn is_implemented(id: AlgId) -> bool {
         let r = StaticRegistry;
@@ -290,18 +324,57 @@ mod tests {
     }
 
     #[test]
-    fn post_quantum_slots_are_declared_and_empty() {
+    fn pq_declarations_hold_and_only_the_signature_is_filled() {
+        // Every declared identifier names a pq algorithm...
         for id in pq_slots::DECLARED {
             assert!(pq_slots::is_pq(id), "{id} should be a pq identifier");
+        }
+        // ...and the family guards hold whichever shape the build has: a pq
+        // identifier asked of the wrong family is a miss, never a substitute.
+        // (Neither a signature nor a KEM would answer to `digest` regardless of
+        // features, so this arm is unconditional.)
+        assert!(StaticRegistry.digest(SIG_ML_DSA_65).is_none());
+        assert!(StaticRegistry.digest(KEM_ML_KEM_1024).is_none());
+
+        // The signature slot is filled exactly when `pq` is compiled in.
+        assert_eq!(
+            pq_slots::is_implemented(SIG_ML_DSA_65),
+            cfg!(feature = "pq"),
+            "sig/ml-dsa-65 implementation must follow the `pq` feature"
+        );
+
+        // The two KEM slots stay empty in every build: no `ml-kem` in the graph.
+        for id in [KEM_ML_KEM_768, KEM_ML_KEM_1024] {
             assert!(
                 !pq_slots::is_implemented(id),
-                "{id} has no implementation in this slice; the slot must stay empty"
+                "{id} must stay unimplemented"
             );
         }
-        // And the family guards still hold for a pq identifier asked of the
-        // wrong family: a miss, not a substitute.
-        assert!(StaticRegistry.digest(SIG_ML_DSA_65).is_none());
-        assert!(StaticRegistry.signer(SIG_ML_DSA_65).is_none());
+
+        // The key-carrying accessors answer exactly when the implementation is
+        // compiled in — a miss without `pq`, a keyless stand-in with it.
+        assert_eq!(
+            StaticRegistry.signer(SIG_ML_DSA_65).is_some(),
+            cfg!(feature = "pq"),
+            "the signer accessor must follow the `pq` feature"
+        );
+        assert_eq!(
+            StaticRegistry.verifier(SIG_ML_DSA_65).is_some(),
+            cfg!(feature = "pq"),
+            "the verifier accessor must follow the `pq` feature"
+        );
+    }
+
+    #[test]
+    fn implemented_ids_follow_the_pq_feature() {
+        // `implemented_ids` is what a capability endpoint enumerates, so a
+        // build that can sign with ML-DSA-65 must say so there too.
+        let ids = StaticRegistry::implemented_ids();
+        assert_eq!(
+            ids.contains(&SIG_ML_DSA_65),
+            cfg!(feature = "pq"),
+            "implemented_ids must list sig/ml-dsa-65 exactly when `pq` is on"
+        );
     }
 
     #[test]
