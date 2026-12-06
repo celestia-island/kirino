@@ -453,13 +453,18 @@ mod zeroize_tests {
     use super::*;
     use zeroize::ZeroizeOnDrop;
 
-    /// The wipe `Drop` runs zeroes the seed - read back through the field
-    /// while the struct is still alive, so no pointer arithmetic is involved.
+    /// The seed wipe zeroes the seed - read back through the field while the
+    /// struct is still alive, so no pointer arithmetic is involved.
     ///
-    /// MUT:drop-forgets-the-seed - make `wipe` a no-op (or `Drop` skip it) and
-    /// this reads the original bytes back.
+    /// This drives `wipe` directly, not `Drop`: a `Drop` that stopped calling
+    /// it would leave this green, and that one-line hop is not worth a pin of
+    /// its own (a `wipe` nothing calls trips `dead_code` anyway). What the
+    /// test covers is the wipe itself.
+    ///
+    /// MUT:wipe-forgets-the-seed - make `wipe` a no-op and this reads the
+    /// original bytes back.
     #[test]
-    fn the_drop_wipe_zeroes_the_seed() {
+    fn the_seed_wipe_zeroes_it() {
         let mut signer = MlDsa65Signer::from_seed(&[0xAB; SEED_LEN]).unwrap();
         assert_eq!(
             signer.seed, [0xAB; SEED_LEN],
