@@ -111,6 +111,15 @@ def compare() -> int:
         print("baseline is empty - the gate would pass anything; refusing", file=sys.stderr)
         return 1
 
+    missing = {"", "all-features"} - baseline.keys()
+
+    if missing:
+        # Dropping one key is not the same as an empty table, and it used to
+        # pass green: the combination simply went unmeasured.
+        print(f"baseline is missing required combination(s): {sorted(missing)}", file=sys.stderr)
+
+        return 1
+
     unknown = [features for features in baseline if features not in KNOWN_COMBINATIONS]
 
     if unknown:
@@ -137,13 +146,35 @@ def compare() -> int:
             failures.append(f"  {label}: rustdoc lint class(es) with no allowance - {extra}")
             continue
 
+        # A build that failed while reporting no unresolved links is not a
+        # clean build: either a lint class this table does not count fired, or
+        # the feature string named something cargo could not build - and in the
+        # second case the count is of the wrong thing entirely. Counting alone
+        # said "0, ratchet down" for a tree with five real links.
+        if measured == 0 and _code != 0:
+            failures.append(
+                f"  {label}: doc build failed (rc={_code}) while reporting no unresolved links "
+                "- the measurement is not of a clean build"
+            )
+            continue
+
         found = verdict(measured, allowed)
 
-        if found == "over":
+        # The failure test is written here, plainly, rather than read off
+        # `verdict()`: that helper is what the selftest drives, and a mutation
+        # inside it turned every real regression into "at" while the main path
+        # stayed green. Two independent expressions of the same rule - and the
+        # agreement is asserted, so a mutation in either one travels alone.
+        if measured > allowed:
             failures.append(f"  {label}: {measured} broken link(s), baseline {allowed} - {sorted(set(targets))}")
             continue
 
-        note = "" if found == "at" else f" (baseline {allowed} - ratchet docs/doc-baseline.toml down)"
+        # A measurement of zero is not a ratchet opportunity - it is a build
+        # that reported nothing, and the baseline's number is what the other
+        # combinations are held to.
+        note = ""
+        if found == "under" and measured > 0:
+            note = f" (baseline {allowed} - ratchet docs/doc-baseline.toml down)"
 
         print(f"  {label}: {measured}{note}")
 
