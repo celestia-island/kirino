@@ -1,5 +1,6 @@
 [site]
 title = "Kirino"
+logo = "https://celestia.world/logos/kirino.webp"
 description = "A customizable, zero-trust authentication and authorization framework with RBAC and dynamic risk assessment."
 
 cname = "kirino.docs.celestia.world"
