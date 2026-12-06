@@ -189,14 +189,6 @@ impl std::fmt::Debug for MlDsa65Signer {
     }
 }
 
-/// Clears the seed; the expanded key is `ml-dsa`'s to clear, which it does
-/// only with its `zeroize` feature on (declared in `Cargo.toml`).
-///
-/// Both are pinned, each the way it can be: the seed is this type's own field,
-/// so a test in this module calls the wipe and reads it back; the expanded
-/// key is `ml-dsa`'s, so a test binds it to `ZeroizeOnDrop`, the trait its own
-/// `Drop` is armed under. Reading the expanded key's bytes would take
-/// `unsafe`, which this crate forbids - the bound is what stands in for it.
 impl MlDsa65Signer {
     /// Zero the seed in place. `Drop` calls this; a test calls it directly so
     /// the wipe can be read back while the struct is still alive.
@@ -205,6 +197,15 @@ impl MlDsa65Signer {
     }
 }
 
+/// Clears the seed; the expanded key is `ml-dsa`'s to clear, which it does
+/// only with its `zeroize` feature on (declared in `Cargo.toml`).
+///
+/// Both are pinned, each the way it can be. The seed is this type's own field,
+/// so a test in this module calls the wipe and reads it back. The expanded key
+/// is `ml-dsa`'s, so a test binds it to `ZeroizeOnDrop` - a trait `ml-dsa`
+/// implements only under that feature, so the bound pins the FEATURE rather
+/// than the wipe itself. Reading the expanded key's bytes would take
+/// `unsafe`, which this crate forbids - the bound is what stands in for it.
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
         self.wipe();
