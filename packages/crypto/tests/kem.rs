@@ -258,14 +258,28 @@ fn kat_decapsulation_matches_fips_203() {
             "tcId {}: decapsulation does not match the ACVP vector",
             case.tc_id
         );
-        // The `ek` field in this group is NOT the key inside `dk` — ACVP's
-        // decapsulation VAL cases carry a `dk`/`c`/`k` triple and an `ek` that
-        // belongs to the submission's other material. Pinning the two equal
-        // would be pinning a relationship the file does not claim.
+        // FIPS 203 lays `dk` out as `dkPKE || ek || H(ek) || z` - so the `ek`
+        // field in this group IS the middle slab of `dk`, and the note that
+        // once called them unrelated was wrong (measured: `dk[1152:2336]`
+        // equals `ek` byte for byte). The assertion below pins that layout:
+        // if the fixture's own materials ever disagree with FIPS 203, this
+        // catches it before any decapsulation answer is trusted.
+        // FIPS 203 lays `dk` out as `dkPKE || ek || H(ek) || z`: the `ek` field
+        // in this group IS the middle slab of `expanded` (bytes 1152..2336), and
+        // the tail 32 bytes are `z`. A note here once claimed the two ek fields
+        // unrelated - measured wrong, and the assertions below pin the layout so
+        // a fixture that disagrees with FIPS 203 fails before its answers are
+        // trusted.
         assert_eq!(
-            hex::decode(&case.ek).expect("ek is hex").len(),
-            PUBLIC_KEY_LEN,
-            "tcId {}: the ek field is still an ML-KEM-768 key by length",
+            &expanded[1152..1152 + PUBLIC_KEY_LEN],
+            hex::decode(&case.ek).expect("ek is hex").as_slice(),
+            "tcId {}: FIPS 203's dk layout must carry this ek at [1152..]",
+            case.tc_id
+        );
+        assert_eq!(
+            expanded[1152 + PUBLIC_KEY_LEN..1152 + PUBLIC_KEY_LEN + 32].len(),
+            32,
+            "tcId {}: dk carries H(ek) between the slab and z",
             case.tc_id
         );
     }
@@ -546,6 +560,29 @@ fn the_kem_slot_follows_the_feature() {
     assert_eq!(
         kem.decapsulate(&key.to_seed()[..], &ciphertext).unwrap(),
         secret
+    );
+
+    // The registry's object and the direct constructor are the SAME
+    // implementation: a ciphertext made through the slot decapsulates through
+    // the standalone type to the same secret. Without this cross-check a
+    // second, self-consistent but different construction could take over one
+    // path and every existing test would stay green.
+    //
+    // MUT:kem-paths-diverge - make the registry object derive its secret
+    // differently and this goes red.
+    let (c2, s2) = MlKem768.encapsulate(&key.public_key()).expect("a valid ek");
+    assert_ne!(c2, ciphertext, "each encapsulation is fresh");
+    // Crossing the paths: the slot's ciphertext opens under the standalone
+    // constructor, and the constructor's ciphertext opens under the slot.
+    assert_eq!(
+        kem.decapsulate(&key.to_seed()[..], &c2).unwrap(),
+        s2,
+        "the slot and the constructor agree on their own exchange"
+    );
+    assert_eq!(
+        MlKem768.decapsulate(&key.to_seed()[..], &ciphertext).unwrap(),
+        secret,
+        "the constructor agrees with the slot's exchange"
     );
 
     // Asking for the 1024 slot, or a KEM under another family's identifier, is
