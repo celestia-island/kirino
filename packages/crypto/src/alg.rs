@@ -234,8 +234,10 @@ pub enum Error {
     /// a redundant variant.
     #[error("invalid signature")]
     InvalidSignature,
-    /// Signing failed in the algorithm itself, with no more specific cause to
-    /// report (FIPS 204's rejection-sampling loop, for example).
+    /// Signing failed inside the primitive, with no more specific cause to
+    /// report. For ML-DSA-65 this covers the rejection-sampling loop AND a
+    /// hedged signature's randomness draw: `ml-dsa` folds both into one error,
+    /// so a caller cannot tell them apart here either.
     #[error("signing failed")]
     Signing,
     /// The bytes are not a valid value of their type (a curve point off the

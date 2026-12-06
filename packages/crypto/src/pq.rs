@@ -162,7 +162,9 @@ impl MlDsa65Signer {
     ///
     /// # Errors
     ///
-    /// [`Error::Signing`] when the rejection-sampling loop fails.
+    /// [`Error::Signing`] when the primitive fails - the rejection-sampling
+    /// loop, or (for the hedged form) the randomness draw; `ml-dsa` reports
+    /// both as one error.
     pub fn sign_deterministic(&self, msg: &[u8]) -> Result<Vec<u8>> {
         let sig: ml_dsa::Signature<MlDsa65> = self
             .signing
@@ -190,17 +192,22 @@ impl std::fmt::Debug for MlDsa65Signer {
 /// Clears the seed; the expanded key is `ml-dsa`'s to clear, which it does
 /// only with its `zeroize` feature on (declared in `Cargo.toml`).
 ///
-/// Neither clearing is observable from a test: reading memory after a `Drop`
-/// takes `unsafe`, and this crate is `#![forbid(unsafe_code)]` - the right
-/// posture for a password facade, kept over a pin. What IS pinned is the
-/// shape that makes the clearing meaningful: `to_seed` hands back a
-/// `Zeroizing` (the compile error on a plain array is the test), and the
-/// dependency carries the feature (a build without it fails to compile the
-/// re-export). The zeroing itself rests on `zeroize`'s and `ml-dsa`'s own
-/// tests, and is listed as unpinned in the ledger.
+/// Both are pinned, each the way it can be: the seed is this type's own field,
+/// so a test in this module calls the wipe and reads it back; the expanded
+/// key is `ml-dsa`'s, so a test binds it to `ZeroizeOnDrop`, the trait its own
+/// `Drop` is armed under. Reading the expanded key's bytes would take
+/// `unsafe`, which this crate forbids - the bound is what stands in for it.
+impl MlDsa65Signer {
+    /// Zero the seed in place. `Drop` calls this; a test calls it directly so
+    /// the wipe can be read back while the struct is still alive.
+    fn wipe(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
-        self.seed.zeroize();
+        self.wipe();
     }
 }
 
@@ -439,3 +446,43 @@ pub fn verifier(id: AlgId) -> Option<&'static MlDsa65Factory> {
 // registry arm; until then the identifier names an algorithm this crate cannot
 // provide, which is exactly what [`crate::registry::pq_slots::is_implemented`]
 // reports.
+
+#[cfg(test)]
+mod zeroize_tests {
+    use super::*;
+    use zeroize::ZeroizeOnDrop;
+
+    /// The wipe `Drop` runs zeroes the seed - read back through the field
+    /// while the struct is still alive, so no pointer arithmetic is involved.
+    ///
+    /// MUT:drop-forgets-the-seed - make `wipe` a no-op (or `Drop` skip it) and
+    /// this reads the original bytes back.
+    #[test]
+    fn the_drop_wipe_zeroes_the_seed() {
+        let mut signer = MlDsa65Signer::from_seed(&[0xAB; SEED_LEN]).unwrap();
+        assert_eq!(
+            signer.seed, [0xAB; SEED_LEN],
+            "the seed is where we think it is"
+        );
+        signer.wipe();
+        assert!(
+            signer.seed.iter().all(|b| *b == 0),
+            "the seed must be zeroed by the wipe, read back as {:02x?}",
+            signer.seed
+        );
+    }
+
+    /// `ml-dsa`'s expanded key clears itself on drop, which it does only with
+    /// its `zeroize` feature on. The bound is the compile-time form of that
+    /// check: drop the feature and the `impl` is gone, and so is this test's
+    /// right to compile.
+    ///
+    /// MUT:ml-dsa-without-zeroize - remove the `zeroize` feature from the
+    /// `ml-dsa` dependency and this fails to compile.
+    #[test]
+    fn the_expanded_key_zeroes_itself_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>(_t: &T) {}
+        let signer = MlDsa65Signer::from_seed(&[0xCD; SEED_LEN]).unwrap();
+        assert_zeroize_on_drop(&signer.signing);
+    }
+}

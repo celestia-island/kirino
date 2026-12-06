@@ -356,9 +356,13 @@ fn a_generated_key_pair_round_trips() {
 /// inside the wrapper the thing a caller gets.
 #[test]
 fn the_seed_leaves_only_in_a_zeroizing_wrapper() {
-    fn assert_zeroizing<T: zeroize::Zeroize>(_t: T) {}
+    // `Zeroize` alone is not enough: a plain array and a `Vec<u8>` both
+    // implement it, and neither wipes itself on drop. `ZeroizeOnDrop` is the
+    // marker for "this type's `Drop` wipes", and it is what `Zeroizing`
+    // carries and `Vec` does not.
+    fn assert_wipes_on_drop<T: zeroize::Zeroize + zeroize::ZeroizeOnDrop>(_t: T) {}
     let signer = MlDsa65Signer::from_seed(&[9u8; 32]).unwrap();
-    assert_zeroizing(signer.to_seed());
+    assert_wipes_on_drop(signer.to_seed());
 }
 
 /// Two generated keys are two different keys.
