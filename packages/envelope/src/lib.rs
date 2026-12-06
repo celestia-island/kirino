@@ -58,7 +58,7 @@ fn hrp(s: &str) -> bech32::Hrp {
 }
 
 /// Errors from sealing, opening, and parsing key text. No variant carries key
-/// material or plaintext; [`fmt::Display`](fmt::Display) is safe to log.
+/// material or plaintext; [`fmt::Display`] is safe to log.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvelopeError {
     /// The input is not a well-formed seal (too short, or not one of ours).
@@ -88,7 +88,7 @@ pub enum EnvelopeError {
 
 /// A secret identity: the X25519 static secret plus its public key.
 ///
-/// Zeroized on drop. [`fmt::Debug`](fmt::Debug) prints the public key only.
+/// Zeroized on drop. [`fmt::Debug`] prints the public key only.
 pub struct Identity {
     /// The clamped 32-byte scalar. It is kept as bytes and cleared by this
     /// type's [`Drop`], rather than wrapped in a key type from another crate:
