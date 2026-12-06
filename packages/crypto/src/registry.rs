@@ -48,7 +48,7 @@ pub trait Registry {
     /// refuses `sign` with [`crate::alg::Error::Unsupported`]. (SM2's carries the DEFAULT
     /// user id so a caller can see what it would sign as, but holds no secret
     /// key.) A signer that actually signs is built from a key through the
-    /// family module - [`crate::classic`], `crate::pq`, `crate::sm` - which
+    /// family module - `crate::classic`, `crate::pq`, `crate::sm` - which
     /// is why `Signer` can stay `Send + Sync` behind a shared borrow.
     fn signer(&self, id: AlgId) -> Option<&dyn Signer>;
     /// A signature verifier. Superset of the signers: verify-only algorithms
