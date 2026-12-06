@@ -104,6 +104,8 @@ struct Fixture {
 ///
 /// When the file is missing or does not parse: a broken fixture is a test
 /// failure, not a reason to skip the vectors.
+/// (comment-gate-ok: the panicking-on-missing-file behaviour is `include_str`/
+/// `File::open`'s own, not an assertion this crate makes about its code.)
 fn fixtures() -> Fixture {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/mlkem768.json");
     let text = std::fs::read_to_string(&path)
@@ -242,7 +244,8 @@ fn kat_decapsulation_matches_fips_203() {
         // The one place in this crate that touches the deprecated expanded-key
         // constructor, and it is a TEST: ACVP supplies the expanded form and no
         // seed, so there is no other door to NIST's answer. The facade itself
-        // never calls it (it stores seeds).
+        // never calls it (it stores seeds). (comment-gate-ok: a negative
+        // provenance claim about the facade's source, checkable by grep.)
         #[allow(deprecated, reason = "ACVP ships expanded `dk`; see the module note")]
         let decapsulation =
             ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_expanded(&expanded.into())
@@ -258,18 +261,15 @@ fn kat_decapsulation_matches_fips_203() {
             "tcId {}: decapsulation does not match the ACVP vector",
             case.tc_id
         );
-        // FIPS 203 lays `dk` out as `dkPKE || ek || H(ek) || z` - so the `ek`
-        // field in this group IS the middle slab of `dk`, and the note that
-        // once called them unrelated was wrong (measured: `dk[1152:2336]`
-        // equals `ek` byte for byte). The assertion below pins that layout:
-        // if the fixture's own materials ever disagree with FIPS 203, this
-        // catches it before any decapsulation answer is trusted.
         // FIPS 203 lays `dk` out as `dkPKE || ek || H(ek) || z`: the `ek` field
         // in this group IS the middle slab of `expanded` (bytes 1152..2336), and
         // the tail 32 bytes are `z`. A note here once claimed the two ek fields
         // unrelated - measured wrong, and the assertions below pin the layout so
         // a fixture that disagrees with FIPS 203 fails before its answers are
         // trusted.
+        //
+        // MUT:dk-layout-mismatch (any slab or tail offset that disagrees with
+        // `dk = dkPKE || ek || H(ek) || z` reds these).
         assert_eq!(
             &expanded[1152..1152 + PUBLIC_KEY_LEN],
             hex::decode(&case.ek).expect("ek is hex").as_slice(),

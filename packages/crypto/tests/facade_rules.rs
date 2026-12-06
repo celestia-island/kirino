@@ -201,7 +201,8 @@ fn rule_3_unimplemented_identifiers_are_none_from_every_accessor() {
         !cfg!(feature = "kem"),
         "ML-KEM-768 must count as unimplemented exactly when `kem` is off"
     );
-    // ML-KEM-1024 has no feature that fills it, so it is always in the set.
+    // MUT:ml-kem-1024-becomes-implemented - an implementation that fills the
+    // 1024 slot empties this set entry and this goes red.
     assert!(
         unimplemented.contains(&KEM_ML_KEM_1024),
         "kem/ml-kem-1024 is declared and never implemented"
