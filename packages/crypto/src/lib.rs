@@ -70,7 +70,7 @@ pub mod kem;
 #[cfg(feature = "pq")]
 pub mod pq;
 /// Re-exported so a caller holding the result of
-/// [`pq::MlDsa65Signer::to_seed`] or [`kem::MlKem768KeyPair::to_seed`] need not
+/// `pq::MlDsa65Signer::to_seed` or `kem::MlKem768KeyPair::to_seed` need not
 /// depend on `zeroize` itself to name or deref it. Under the features that
 /// produce one: `zeroize` is optional, and a build with neither has nothing to
 /// re-export.

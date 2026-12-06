@@ -502,10 +502,13 @@ fn wrong_lengths_are_length_errors() {
 /// An `ek` of the right length that is not a canonical encoding is refused at
 /// encapsulation, and the refusal is `Malformed`, not a length error.
 ///
-/// FIPS 203's modulus check is what `EncapsulationKey::new` performs: the last
-/// 384 bytes of `ek` are re-encoded and compared, so a value that does not
-/// round-trip through the 12-bit packing is rejected rather than silently
-/// reduced. All-`0xFF` is the simplest such value.
+/// FIPS 203's type check is what `EncapsulationKey::new` performs: the
+/// ciphertext-encoding polynomial of `ek` must decode through the 12-bit
+/// packing with every coefficient below `q`, and re-encoding gives the same
+/// bytes. All-`0xFF` has coefficients far above `q`, so it is refused rather
+/// than silently reduced. (For ML-KEM-768 that polynomial is the 1152 bytes
+/// after the 32-byte rho; the check makes the whole 1184-byte key shape
+/// meaningful.)
 ///
 /// MUT:encapsulation-skips-the-modulus-check (accepting any 1184 bytes reds
 /// this).

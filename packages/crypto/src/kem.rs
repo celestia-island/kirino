@@ -54,9 +54,9 @@
 //!
 //! `ml-kem`'s own `encapsulate()` exists only under that crate's `getrandom`
 //! feature. This crate does not turn it on: the facade draws the 32-byte
-//! encapsulation message `m` from its own [`Rng`] and calls
+//! encapsulation message `m` from its own `crate::Rng` and calls
 //! `encapsulate_deterministic`, so the crate's randomness policy stays in one
-//! place ([`crate::classic`] and [`crate::pq`] do the same, through
+//! place (`crate::classic` and `crate::pq` do the same, through
 //! `crate::random`) and [`MlKem768::encapsulate_deterministic`] can reproduce a
 //! ciphertext for a fixture.
 //!
@@ -123,7 +123,7 @@ impl MlKem768KeyPair {
     /// A plain array would be a by-value copy of FIPS 203's `d ‖ z` that
     /// outlives this object's `Drop` and stays readable on the caller's stack;
     /// the wrapper clears it when the caller is done with it. The wrapper is
-    /// the one [`crate::pq::MlDsa65Signer::to_seed`] returns, re-exported at
+    /// the one `crate::pq::MlDsa65Signer::to_seed` returns, re-exported at
     /// the crate root whenever `kem` or `pq` is on.
     #[must_use]
     pub fn to_seed(&self) -> Zeroizing<[u8; SEED_LEN]> {

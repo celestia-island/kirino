@@ -2,7 +2,7 @@
 //!
 //! One implementation lives here: **ML-DSA-65** (FIPS 204), the signature
 //! scheme `kirino-session` already uses for its RFC 9964 token profile. ML-KEM
-//! lives next door in [`crate::kem`], behind the separate `kem` feature.
+//! lives next door in `crate::kem`, behind the separate `kem` feature.
 //!
 //! # Bytes on the wire, not `ml_dsa` types
 //!
@@ -486,7 +486,7 @@ pub fn verifier(id: AlgId) -> Option<&'static MlDsa65Factory> {
 
 // # ML-KEM: not here
 //
-// `KEM_ML_KEM_768` is implemented in [`crate::kem`], behind the `kem` feature —
+// `KEM_ML_KEM_768` is implemented in `crate::kem`, behind the `kem` feature —
 // a separate module and a separate feature because signing and key agreement
 // are different jobs, and the registry's `kem` accessor returns a working
 // implementation rather than this module's keyless stand-in. `KEM_ML_KEM_1024`

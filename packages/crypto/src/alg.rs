@@ -164,11 +164,11 @@ pub const KDF_HKDF_SHA256: AlgId = AlgId("kdf/hkdf-sha256");
 // --- key encapsulation (post-quantum) -------------------------------------
 
 /// ML-KEM-768 (FIPS 203). Implemented behind the default-off `kem` feature; see
-/// [`kem`](crate::kem).
+/// `crate::kem`.
 pub const KEM_ML_KEM_768: AlgId = AlgId("kem/ml-kem-768");
 /// ML-KEM-1024 (FIPS 203). **Declared, not implemented** — `ml-kem 0.3` ships
 /// the parameter set, so this is scope rather than availability; see the note
-/// at the end of [`kem`](crate::kem).
+/// at the end of `crate::kem`.
 pub const KEM_ML_KEM_1024: AlgId = AlgId("kem/ml-kem-1024");
 
 // --- password -------------------------------------------------------------
@@ -476,7 +476,7 @@ pub trait Kex: Send + Sync {
 
 /// A key-encapsulation mechanism (post-quantum).
 ///
-/// One implementation, [`MlKem768`](crate::kem::MlKem768) (FIPS 203, behind the
+/// One implementation, `crate::kem::MlKem768` (FIPS 203, behind the
 /// default-off `kem` feature): [`KEM_ML_KEM_768`] resolves through
 /// [`Registry::kem`](crate::Registry::kem) exactly when that feature is on, and
 /// [`KEM_ML_KEM_1024`] is a miss in every build.
