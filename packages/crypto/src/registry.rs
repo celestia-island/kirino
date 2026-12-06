@@ -311,10 +311,11 @@ impl Registry for StaticRegistry {
 /// * `sig/ml-dsa-65` is **implemented** when the `pq` feature is on.
 ///   [`is_implemented`](pq_slots::is_implemented) is therefore the answer to
 ///   "can this build sign with it", which is what a capability report or an
-///   `/api/health` surface wants. The signature accessors answer with a keyless
-///   stand-in: a signature needs a key and the registry hands out shared
-///   borrows, so the keyed objects come from `crate::pq`. (The `kem` accessor
-///   below is the exception - see its bullet.)
+///   `/api/health` surface wants. Every accessor answers with something usable;
+///   whether that thing holds a secret key is the algorithm's business (the
+///   signature families hand out keyless stand-ins whose keyed constructors
+///   live in the family modules, while the `kem` bullet below is the one
+///   accessor whose object encapsulates outright).
 /// * `kem/ml-kem-768` is **implemented** when the `kem` feature is on, and its
 ///   accessor hands back the working `crate::kem::MlKem768` — a KEM takes its
 ///   key per call, so no stand-in is needed. The two features are independent:

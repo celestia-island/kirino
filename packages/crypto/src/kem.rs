@@ -32,10 +32,12 @@
 //!   the facade does not build on it.
 //!
 //! The consequence is visible in the KAT fixtures: the ACVP *decapsulation*
-//! vectors ship the expanded key, so they cannot be driven from a seed and are
-//! not pinned here. What is pinned instead is the pair that a seed can produce
-//! — key generation `(d, z) → ek` and encapsulation `(ek, m) → (c, K)` — plus
-//! the round trip through this crate's own decapsulation.
+//! vectors ship the expanded key, so they cannot be driven from a seed. The
+//! tests drive them through the deprecated constructor instead — the one place
+//! in this crate that touches it — and pin the answers; the facade's own pins
+//! are the pair a seed can produce — key generation `(d, z) → ek` and
+//! encapsulation `(ek, m) → (c, K)` — plus the round trip through this crate's
+//! own decapsulation.
 //!
 //! # Decapsulation does not fail
 //!

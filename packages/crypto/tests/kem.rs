@@ -520,9 +520,7 @@ fn wrong_lengths_are_length_errors() {
 /// ciphertext-encoding polynomial of `ek` must decode through the 12-bit
 /// packing with every coefficient below `q`, and re-encoding gives the same
 /// bytes. All-`0xFF` has coefficients far above `q`, so it is refused rather
-/// than silently reduced. (For ML-KEM-768 that polynomial is the 1152 bytes
-/// after the 32-byte rho; the check makes the whole 1184-byte key shape
-/// meaningful.)
+/// than silently reduced.
 ///
 /// MUT:encapsulation-skips-the-modulus-check (accepting any 1184 bytes reds
 /// this).
@@ -580,7 +578,9 @@ fn the_kem_slot_follows_the_feature() {
         "the slot and the constructor agree on their own exchange"
     );
     assert_eq!(
-        MlKem768.decapsulate(&key.to_seed()[..], &ciphertext).unwrap(),
+        MlKem768
+            .decapsulate(&key.to_seed()[..], &ciphertext)
+            .unwrap(),
         secret,
         "the constructor agrees with the slot's exchange"
     );
