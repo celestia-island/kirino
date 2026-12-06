@@ -1,0 +1,26 @@
+# Broken intra-doc link counts per `kirino-crypto` feature combination.
+#
+# `cargo doc` reports these as `error[broken_intra_doc_links]` even without
+# `-D warnings` (measured: this crate's `warnings` deny in the root manifest
+# turns them into errors), so the count is what the gate compares - the build
+# exits non-zero either way while any link is broken.
+#
+# Every entry here pre-dates the facade's review chain; the `kem`/`pq` work
+# (kirino #276, #281) fixed the ones it introduced and left the rest alone.
+# Lower a number when you fix a link; never raise one without saying why in
+# the PR that does it.
+#
+# Measured on `f930782`, 2026-12-06; the `kem`/`pq`/`kem,pq` entries were
+# ratcheted to 4 by the same measurement - they carry fewer broken links than
+# the default combination, which is why a per-combination baseline is the
+# shape here rather than one number.
+
+[combinations]
+# "" is the crate's own default feature set.
+"" = 5
+"no-default-features" = 4
+"kem" = 4
+"pq" = 4
+"classic,pq" = 5
+"kem,pq" = 4
+"all-features" = 5
