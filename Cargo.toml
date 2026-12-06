@@ -166,7 +166,7 @@ name = "audit_chain_pg"
 required-features = ["audit-db"]
 
 [workspace.dependencies]
-kirino-envelope = { path = "packages/envelope", version = "0.9" }
+kirino-envelope = { path = "packages/envelope", version = "0.10" }
 
 [workspace.lints.rust]
 warnings = "deny"

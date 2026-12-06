@@ -7,7 +7,7 @@ name = "kirino-envelope"
 # dependency could not be carried through a registry graph at all. This crate
 # is the X25519 + ChaCha20-Poly1305 construction age's x25519 recipient
 # inspired, with its own domain separation and key text, and no ml-kem.
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.94"
 description = "Sealed-value envelope for the kirino family: X25519 + ChaCha20-Poly1305"
