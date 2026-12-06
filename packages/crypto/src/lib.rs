@@ -68,7 +68,9 @@ pub mod classic;
 pub mod pq;
 /// Re-exported so a caller holding the result of
 /// [`pq::MlDsa65Signer::to_seed`] need not depend on `zeroize` itself to name
-/// or deref it.
+/// or deref it. Under the same feature as `pq`: `zeroize` is optional, and a
+/// bare build has nothing to re-export.
+#[cfg(feature = "pq")]
 pub use zeroize;
 #[cfg(feature = "sm")]
 pub mod sm;
