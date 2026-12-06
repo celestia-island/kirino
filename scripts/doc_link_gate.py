@@ -52,23 +52,38 @@ KNOWN_COMBINATIONS = frozenset(
         "kem",
         "classic,pq",
         "sm,pq",
+        "full",
         "kem,pq",
         "all-features",
     },
 )
 
 
+#: Scratch target dirs, removed after every measurement has read its output.
+_SCRATCH_DIRS: list[Path] = []
+
+
+def _cleanup_scratch_dirs() -> None:
+    while _SCRATCH_DIRS:
+        shutil.rmtree(_SCRATCH_DIRS.pop(), ignore_errors = True)
+
+
 def scratch_target_dir() -> Path:
-    """A fresh target directory per invocation, under the system temp dir."""
+    """A fresh target directory for one measurement, removed by the caller."""
     return Path(tempfile.mkdtemp(prefix = "doc-link-gate-"))
 
 
 def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     """`cargo doc` for one combination; return ({class: count}, unresolved targets, rc)."""
-    # A shared `target` reuses stale rustdoc output: measured on this branch, the
-    # same tree reported a clean count once and a failed build the next time,
-    # because the previous run's artifacts were still there. CI has no clean
-    # step and one shared target dir, so the isolation belongs here.
+    # A private target directory per measurement: one review suspected stale
+    # rustdoc output behind a contradictory pair of runs, and four attempts could
+    # not reproduce it - so this is not a fix for a known failure. What it buys
+    # is that the question cannot come back: without it, a verdict depends on
+    # what else ran in the same `target`, which is the one input a gate should
+    # not have. CI sets no `CARGO_TARGET_DIR` and runs no clean step.
+    #
+    # The cost is a full doc build per cell with no cache: ten cells, minutes
+    # rather than seconds.
     command = [
         "cargo",
         "doc",
@@ -97,7 +112,11 @@ def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     # The first class is the one the baseline's numbers are about; the other two
     # are held at zero, because neither has any instance in this tree and a new
     # one is always somebody's mistake.
-    shutil.rmtree(command[command.index("--target-dir") + 1], ignore_errors = True)
+    # Registered now, removed once the whole run has read its output. Deleting
+    # inside the measurement left a window another process could observe: seen
+    # as `--print` and `compare` reporting different counts for one cell, and
+    # once as a link that exists in no source file.
+    _SCRATCH_DIRS.append(Path(command[command.index("--target-dir") + 1]))
 
     return counts, targets, result.returncode
 
@@ -303,6 +322,13 @@ USAGE = """usage: doc_link_gate.py [--selftest | --print | --check]
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return _run(argv)
+    finally:
+        _cleanup_scratch_dirs()
+
+
+def _run(argv: list[str]) -> int:
     known = {"--selftest", "--print", "--check", "-h", "--help"}
 
     unknown = [argument for argument in argv if argument not in known]

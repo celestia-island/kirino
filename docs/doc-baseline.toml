@@ -27,6 +27,8 @@
 "no-default-features" = 4
 "kem" = 4
 "pq" = 4
+# `classic` alone is the default set spelled out - measured separately because a
+# baseline key is a promise that combination is checked, not a claim it differs.
 "classic" = 5
 "classic,pq" = 5
 # `sm` alone is the combination the facade's own redundant target lived in;
@@ -34,4 +36,7 @@
 "sm" = 4
 "kem,pq" = 4
 "sm,pq" = 4
+# `full` is the manifest's own name for `all-features` (`classic + sm + pq + kem`);
+# it gets its own cell because a reader following the manifest would type it.
+"full" = 5
 "all-features" = 5
