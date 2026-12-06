@@ -27,9 +27,11 @@
 "no-default-features" = 4
 "kem" = 4
 "pq" = 4
+"classic" = 5
 "classic,pq" = 5
 # `sm` alone is the combination the facade's own redundant target lived in;
 # without it that class was only caught by `all-features`.
 "sm" = 4
 "kem,pq" = 4
+"sm,pq" = 4
 "all-features" = 5

@@ -18,8 +18,10 @@ number in the same commit; a PR that adds one has to raise it and say why.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -56,9 +58,27 @@ KNOWN_COMBINATIONS = frozenset(
 )
 
 
+def scratch_target_dir() -> Path:
+    """A fresh target directory per invocation, under the system temp dir."""
+    return Path(tempfile.mkdtemp(prefix = "doc-link-gate-"))
+
+
 def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     """`cargo doc` for one combination; return ({class: count}, unresolved targets, rc)."""
-    command = ["cargo", "doc", "-p", CRATE, "--no-deps", "--quiet"]
+    # A shared `target` reuses stale rustdoc output: measured on this branch, the
+    # same tree reported a clean count once and a failed build the next time,
+    # because the previous run's artifacts were still there. CI has no clean
+    # step and one shared target dir, so the isolation belongs here.
+    command = [
+        "cargo",
+        "doc",
+        "-p",
+        CRATE,
+        "--no-deps",
+        "--quiet",
+        "--target-dir",
+        str(scratch_target_dir()),
+    ]
 
     if features == "no-default-features":
         command.append("--no-default-features")
@@ -77,6 +97,8 @@ def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     # The first class is the one the baseline's numbers are about; the other two
     # are held at zero, because neither has any instance in this tree and a new
     # one is always somebody's mistake.
+    shutil.rmtree(command[command.index("--target-dir") + 1], ignore_errors = True)
+
     return counts, targets, result.returncode
 
 
@@ -112,12 +134,15 @@ def compare() -> int:
         print("baseline is empty - the gate would pass anything; refusing", file=sys.stderr)
         return 1
 
-    missing = {"", "all-features"} - baseline.keys()
+    # Every known combination needs a cell. A subset check let a deleted key pass
+    # because another cell's count was larger - the combination simply stopped
+    # being measured while the gate stayed green.
+    missing = KNOWN_COMBINATIONS - baseline.keys()
 
     if missing:
         # Dropping one key is not the same as an empty table, and it used to
         # pass green: the combination simply went unmeasured.
-        print(f"baseline is missing required combination(s): {sorted(missing)}", file=sys.stderr)
+        print(f"baseline has no cell for: {sorted(missing)}", file=sys.stderr)
 
         return 1
 
