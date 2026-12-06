@@ -6,7 +6,7 @@ name = "kirino-crypto"
 # default-off feature the ShangMi set (SM2/SM3/SM4), and behind a second
 # default-off feature ML-DSA-65 (FIPS 204). The ML-KEM identifiers are declared
 # with no implementation — `ml-kem` cannot be added to this workspace yet.
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.94"
 description = "One facade for the kirino family's encryption: classical, ShangMi, and post-quantum algorithms behind identifiers"
