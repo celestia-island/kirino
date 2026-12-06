@@ -184,7 +184,8 @@ impl MlDsa65Signer {
 
 impl std::fmt::Debug for MlDsa65Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print the seed.
+        // Never print the seed: `{:?}` ends up in logs. `debug_never_prints_the_seed`
+        // is what holds this line to that.
         f.debug_struct("MlDsa65Signer").finish_non_exhaustive()
     }
 }
@@ -475,6 +476,33 @@ mod zeroize_tests {
             signer.seed.iter().all(|b| *b == 0),
             "the seed must be zeroed by the wipe, read back as {:02x?}",
             signer.seed
+        );
+    }
+
+    /// `{:?}` on a signer never shows the seed.
+    ///
+    /// A `Debug` that prints the seed puts FIPS 204's `xi` into every log line
+    /// that formats the signer. The seed here is a recognisable pattern so the
+    /// formatted output can be searched for it in both forms a formatter might
+    /// emit - hex pairs and the decimal array.
+    ///
+    /// MUT:debug-prints-the-seed - add `.field("seed", &self.seed)` to the
+    /// `Debug` impl and this finds it.
+    #[test]
+    fn debug_never_prints_the_seed() {
+        let signer = MlDsa65Signer::from_seed(&[0xEE; SEED_LEN]).unwrap();
+        let rendered = format!("{signer:?}");
+        assert!(
+            !rendered.contains("ee"),
+            "hex form of the seed leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("238"),
+            "decimal form of the seed leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("MlDsa65Signer"),
+            "still names the type: {rendered}"
         );
     }
 
