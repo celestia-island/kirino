@@ -1,0 +1,42 @@
+# Broken intra-doc link counts per `kirino-crypto` feature combination.
+#
+# `cargo doc` reports these as `error[broken_intra_doc_links]` even without
+# `-D warnings` (measured: this crate's `warnings` deny in the root manifest
+# turns them into errors), so the count is what the gate compares - the build
+# exits non-zero either way while any link is broken.
+#
+# What each number is made of: `default`, `no-default-features`, `classic,pq`
+# and `all-features` carry debt that predates the facade's review chain. The
+# `kem`, `pq` and `kem,pq` entries are NOT that debt: `--features kem` measured
+# 0 broken links before ML-KEM landed and 4 after, so those four are new and
+# belong to #281's account. Recording the composition matters because "fewer
+# than the default" reads like a healthy combination and is not one here.
+#
+# Lower a number when you fix a link. Raising one is a review-visible diff on
+# purpose: the gate prints a `ratchet` hint when a combination measures under
+# its baseline, and fails only above it - so an increase cannot slip in
+# silently, but it also is not mechanically blocked.
+#
+# Measured on `f930782`, 2026-12-06. The `kem`/`pq`/`kem,pq` numbers are lower
+# than the default's despite being newer debt, which is why the baseline is per
+# combination rather than one number.
+
+[combinations]
+# "" is the crate's own default feature set.
+"" = 5
+"no-default-features" = 4
+"kem" = 4
+"pq" = 4
+# `classic` alone is the default set spelled out - measured separately because a
+# baseline key is a promise that combination is checked, not a claim it differs.
+"classic" = 5
+"classic,pq" = 5
+# `sm` alone is the combination the facade's own redundant target lived in;
+# without it that class was only caught by `all-features`.
+"sm" = 4
+"kem,pq" = 4
+"sm,pq" = 4
+# `full` is the manifest's own name for `all-features` (`classic + sm + pq + kem`);
+# it gets its own cell because a reader following the manifest would type it.
+"full" = 5
+"all-features" = 5

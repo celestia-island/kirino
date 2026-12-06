@@ -1,0 +1,56 @@
+name: Doc gate
+
+# `cargo doc` runs in no gate anywhere in this repo. The cost is measured:
+# every review round of the crypto facade work (kirino #276, #278, #281) found
+# intra-doc links that dangle in at least one feature combination, and each
+# time the fix was one line - `classic` behind a feature, a module that only
+# exists under `kem`, a link to a sibling family. Nothing caught them because
+# `-D warnings` never saw a doc build, and `--all-features` alone hides the
+# combinations that break.
+#
+# Dispatch-only, per the trigger policy: CI does not run on pull requests, and
+# compile-class work is manual (`_ledger/ci-state.md`).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
+
+jobs:
+  doc:
+    name: cargo doc, every feature combination
+    runs-on: [self-hosted, linux, x64, local]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Envelope and config doc build warning-free
+        # These two have no broken links at all, so they are held to zero
+        # rather than to a baseline: a regression here is unambiguous.
+        run: |
+          cargo doc -p kirino-envelope --no-deps
+          cargo doc -p kirino-config --no-deps
+
+      - name: Facade doc build against the recorded baseline
+        # The facade carries pre-existing broken links (HashSha1, Sm4Ctr,
+        # aead_strength and friends), so it is held to the count recorded in
+        # `docs/doc-baseline.toml` per feature combination. Fewer is fine;
+        # more fails. Ratchet the numbers down as the links get fixed.
+        run: python3 scripts/doc_link_gate.py
+
+      - name: The gate itself refuses a regression
+        # A gate that cannot fail is not a gate. This plants one dangling link
+        # in the working tree, expects the checker to notice, and restores the
+        # file it touched in a `finally` - a crash mid-selftest would leave
+        # that one file dirty, which is why the step runs last.
+        run: python3 scripts/doc_link_gate.py --selftest
