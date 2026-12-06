@@ -127,6 +127,13 @@ impl MlDsa65Signer {
 
     /// Generate a fresh key pair from the OS CSPRNG.
     ///
+    /// The scratch seed is zeroed on the way out. That wipe is NOT pinned, for
+    /// the reason [`Drop`]'s is not: the buffer is a local that is gone by the
+    /// time a test could look, and reading freed stack takes `unsafe`, which
+    /// this crate forbids. What IS pinned is that the seed reaches
+    /// [`from_seed`](Self::from_seed) at all - `a_generated_key_is_fresh_each_time`
+    /// shows two calls differ - and that the signer wipes its own copy.
+    ///
     /// # Errors
     ///
     /// [`Error::Random`] when the platform's randomness source fails.
