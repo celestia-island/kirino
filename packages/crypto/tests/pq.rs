@@ -255,6 +255,7 @@ fn a_signature_from_kirino_session_verifies_here() {
         .expect("kirino-crypto must accept a signature made by kirino-session");
 
     // And a signature over one message does not verify against another.
+    // MUT:verify-ignores-the-message
     assert!(matches!(
         verifier.verify(b"other.payload", sig.to_bytes().as_slice()),
         Err(Error::InvalidSignature)
@@ -359,7 +360,7 @@ fn the_seed_leaves_only_in_a_zeroizing_wrapper() {
     // `Zeroize` alone is not enough: a plain array and a `Vec<u8>` both
     // implement it, and neither wipes itself on drop. `ZeroizeOnDrop` is the
     // marker for "this type's `Drop` wipes", and it is what `Zeroizing`
-    // carries and `Vec` does not.
+    // carries and `Vec` does not. MUT:wipes-on-drop-not-required
     fn assert_wipes_on_drop<T: zeroize::Zeroize + zeroize::ZeroizeOnDrop>(_t: T) {}
     let signer = MlDsa65Signer::from_seed(&[9u8; 32]).unwrap();
     assert_wipes_on_drop(signer.to_seed());
