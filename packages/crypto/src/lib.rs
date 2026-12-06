@@ -6,7 +6,7 @@
 //!
 //! | family | feature | status in this release |
 //! |---|---|---|
-//! | classical — SHA-2/SHA-1, HMAC, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
+//! | classical — SHA-2/SHA-1, HMAC, HKDF-SHA256, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
 //! | ShangMi — SM2 (signature + public-key encryption), SM3, SM4 (GCM, CBC-ETM, CTR) | `sm` (off by default) | implemented |
 //! | post-quantum — ML-DSA-65 | `pq` (off by default) | implemented |
 //! | post-quantum — ML-KEM-768/1024 | — | identifiers only |
@@ -77,10 +77,11 @@ pub use zeroize;
 pub mod sm;
 
 pub use alg::{
-    Aead, AeadStrength, AlgId, Digest, Error, Kem, Kex, Mac, PasswordHash, Result, SigEncoding,
-    Signer, Sm2PkeMode, Verifier, AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, AEAD_SM4_CBC_ETM,
-    AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SHA1, HASH_SHA2_256, HASH_SM3, KEM_ML_KEM_1024,
-    KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1, MAC_HMAC_SHA256, PASSWORD_ARGON2ID,
-    SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65, SIG_SM2_SM3,
+    Aead, AeadStrength, AlgId, Digest, Error, Kdf, Kem, Kex, Mac, PasswordHash, Result,
+    SigEncoding, Signer, Sm2PkeMode, Verifier, AEAD_AES256_GCM, AEAD_CHACHA20POLY1305,
+    AEAD_SM4_CBC_ETM, AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SHA1, HASH_SHA2_256, HASH_SM3,
+    KDF_HKDF_SHA256, KEM_ML_KEM_1024, KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1,
+    MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65,
+    SIG_SM2_SM3,
 };
 pub use registry::{pq_slots, Registry, StaticRegistry};

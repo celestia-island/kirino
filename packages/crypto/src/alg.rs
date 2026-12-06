@@ -57,7 +57,7 @@ impl AlgId {
     }
 
     /// The family segment — `hash`, `mac`, `aead`, `sig`, `kex`, `kem`,
-    /// `password` — i.e. which trait to ask the registry for.
+    /// `kdf`, `password` — i.e. which trait to ask the registry for.
     #[must_use]
     pub fn family(self) -> &'static str {
         self.0.split('/').next().unwrap_or(self.0)
@@ -147,6 +147,19 @@ pub const KEX_X25519: AlgId = AlgId("kex/x25519");
 /// SM2 key exchange (GB/T 32918.3-2016). **Not implemented anywhere yet** —
 /// `sm2 0.14` does not provide it; see [`Kex`].
 pub const KEX_SM2: AlgId = AlgId("kex/sm2");
+
+// --- key derivation -------------------------------------------------------
+//
+// HKDF-SHA256 keeps its OWN identifier rather than reusing `hash/sha2-256`.
+// Two things a caller reads off an `AlgId` would then be wrong: `family()`
+// would say `hash` for a key-derivation step, and a registry lookup could not
+// tell which trait the caller wanted — the same string would name both a
+// `digest` and a `derive`, and a typo that reached the wrong accessor would
+// have to be caught at runtime. The identifiers are what an audit record and
+// a stored configuration contain, so "which operation" belongs in the name.
+
+/// HKDF-SHA256 (RFC 5869) over SHA-256 as the extract/expand hash.
+pub const KDF_HKDF_SHA256: AlgId = AlgId("kdf/hkdf-sha256");
 
 // --- key encapsulation (post-quantum) -------------------------------------
 
@@ -330,6 +343,50 @@ pub trait Aead: Send + Sync {
     fn is_authenticated(&self) -> bool;
 }
 
+/// A key-derivation function.
+///
+/// One shape fits every KDF the family uses: an input keying material, an
+/// optional salt, a context string, and a requested output length. It is
+/// deliberately narrower than the RFCs it covers — HKDF-Extract's PRK is an
+/// internal detail of [`KDF_HKDF_SHA256`], not something a caller passes in — and
+/// wider than "hash it": [`derive`](Self::derive) answers a *variable* length,
+/// which is the whole reason a KDF exists next to [`Digest`].
+///
+/// The output length is checked, never padded or truncated silently: an
+/// implementation reports [`Error::InvalidLength`] with the maximum it can
+/// produce, because a caller that asks for 64 bytes from an HKDF with SHA-256
+/// (whose ceiling is 255×32 = 8160) and silently gets 32 would derive a key of
+/// a different size than the one it and its peer agreed on.
+pub trait Kdf: Send + Sync {
+    /// Which algorithm this is.
+    fn alg(&self) -> AlgId;
+    /// Derive `okm_len` bytes from `ikm`, salted with `salt` and bound to
+    /// `info` (the context: a protocol tag, a purpose string, a peer's key).
+    ///
+    /// `salt = None` means "no salt", which RFC 5869 §2.2 defines as a
+    /// HashLen-long zero string. An empty `Some(&[])` is NOT the same thing —
+    /// an empty HMAC key and a zero block are different keys — so the choice
+    /// is the caller's to state rather than a convention to guess at.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`] when `okm_len` exceeds
+    /// [`max_output_len`](Self::max_output_len) and
+    /// [`Error::Unsupported`] for an implementation that draws its output from
+    /// somewhere this interface does not reach.
+    fn derive(
+        &self,
+        okm_len: usize,
+        salt: Option<&[u8]>,
+        ikm: &[u8],
+        info: &[u8],
+    ) -> Result<Vec<u8>>;
+    /// The longest output this implementation can produce in one call.
+    ///
+    /// For HKDF it is `255 × hash_len` (RFC 5869 §2.3): the counter block is
+    /// one octet, so no more than 255 blocks exist.
+    fn max_output_len(&self) -> usize;
+}
+
 /// A digital signature that can be produced.
 ///
 /// Some algorithms can only verify ([`Verifier`] without a `Signer`). The
@@ -484,6 +541,9 @@ mod tests {
             }
             if let Some(k) = StaticRegistry.kex(id) {
                 assert_eq!(k.alg(), id, "kex reported the wrong id");
+            }
+            if let Some(k) = StaticRegistry.kdf(id) {
+                assert_eq!(k.alg(), id, "kdf reported the wrong id");
             }
             if let Some(p) = StaticRegistry.password(id) {
                 assert_eq!(p.alg(), id, "password hasher reported the wrong id");

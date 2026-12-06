@@ -13,15 +13,15 @@
 //!   caller that ignores the miss fails to compile instead of encrypting under
 //!   whatever algorithm happened to be first.
 
-use crate::alg::{Aead, AlgId, Digest, Kex, Mac, PasswordHash, Signer, Verifier};
+use crate::alg::{Aead, AlgId, Digest, Kdf, Kex, Mac, PasswordHash, Signer, Verifier};
 
 // The identifier constants are used by the `match` arms below, which are
 // themselves feature-gated; importing them gated keeps a build without the
 // family free of "unused import" noise.
 #[cfg(feature = "classic")]
 use crate::alg::{
-    AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, HASH_SHA1, HASH_SHA2_256, KEX_X25519, MAC_HMAC_SHA1,
-    MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519,
+    AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, HASH_SHA1, HASH_SHA2_256, KDF_HKDF_SHA256, KEX_X25519,
+    MAC_HMAC_SHA1, MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519,
 };
 #[cfg(feature = "sm")]
 use crate::alg::{AEAD_SM4_CBC_ETM, AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SM3, SIG_SM2_SM3};
@@ -56,6 +56,13 @@ pub trait Registry {
     fn verifier(&self, id: AlgId) -> Option<&dyn Verifier>;
     /// A key-agreement primitive.
     fn kex(&self, id: AlgId) -> Option<&dyn Kex>;
+    /// A key-derivation function.
+    ///
+    /// A KDF is not a [`digest`](Self::digest): asking for `hash/sha2-256` here
+    /// is a miss, and asking for `kdf/hkdf-sha256` there is one too. Keeping
+    /// the two accessors apart is what makes "which operation did this record
+    /// run" answerable from the identifier alone.
+    fn kdf(&self, id: AlgId) -> Option<&dyn Kdf>;
     /// A password hasher.
     fn password(&self, id: AlgId) -> Option<&dyn PasswordHash>;
 }
@@ -94,6 +101,7 @@ impl StaticRegistry {
                 SIG_ED25519,
                 SIG_ECDSA_P256_SHA256,
                 KEX_X25519,
+                KDF_HKDF_SHA256,
                 PASSWORD_ARGON2ID,
             ]);
         }
@@ -241,6 +249,17 @@ impl Registry for StaticRegistry {
         None
     }
 
+    fn kdf(&self, id: AlgId) -> Option<&dyn Kdf> {
+        #[cfg(feature = "classic")]
+        {
+            if id == KDF_HKDF_SHA256 {
+                return Some(&crate::classic::HkdfSha256);
+            }
+        }
+        let _ = id;
+        None
+    }
+
     fn password(&self, id: AlgId) -> Option<&dyn PasswordHash> {
         #[cfg(feature = "classic")]
         {
@@ -300,6 +319,7 @@ pub mod pq_slots {
             || r.signer(id).is_some()
             || r.verifier(id).is_some()
             || r.kex(id).is_some()
+            || r.kdf(id).is_some()
             || r.password(id).is_some()
     }
 }
@@ -328,6 +348,7 @@ mod tests {
         assert!(StaticRegistry.signer(unknown).is_none());
         assert!(StaticRegistry.verifier(unknown).is_none());
         assert!(StaticRegistry.kex(unknown).is_none());
+        assert!(StaticRegistry.kdf(unknown).is_none());
         assert!(StaticRegistry.password(unknown).is_none());
     }
 
