@@ -81,9 +81,10 @@ ml-dsa = { version = "^0.1", features = ["getrandom", "zeroize"], optional = tru
 hex = "^0.4"
 cipher = "^0.5"
 # Cross-check dependency only: the `pq` tests prove this crate's ML-DSA-65 and
-# `kirino-session`'s agree byte for byte. The dependency direction at runtime is
-# session -> crypto (see the note in `lib.rs`), so this must stay under
-# `[dev-dependencies]`.
+# `kirino-session`'s agree byte for byte. At runtime there is NO edge between
+# the two crates either way - `kirino-session` signs with `ml-dsa` directly and
+# does not use this facade - so this dev edge is the whole of their relation,
+# and it must stay under `[dev-dependencies]` to keep it that way.
 kirino-session = { path = "../session", features = ["mldsa"] }
 
 [features]
