@@ -347,6 +347,20 @@ fn a_generated_key_pair_round_trips() {
     assert_eq!(rebuilt.encoded_public_key(), generated.encoded_public_key());
 }
 
+/// The seed leaves the signer only in a zeroizing wrapper.
+///
+/// The clearing itself cannot be observed without `unsafe`, which this crate
+/// forbids - but the TYPE can: this binds `to_seed`'s return to `Zeroize`, so
+/// a plain array in its place fails to compile rather than passing as a
+/// shape. That is the pin available here, and it is what makes the `Drop`
+/// inside the wrapper the thing a caller gets.
+#[test]
+fn the_seed_leaves_only_in_a_zeroizing_wrapper() {
+    fn assert_zeroizing<T: zeroize::Zeroize>(_t: T) {}
+    let signer = MlDsa65Signer::from_seed(&[9u8; 32]).unwrap();
+    assert_zeroizing(signer.to_seed());
+}
+
 /// Two generated keys are two different keys.
 ///
 /// The hedged-signature test proves the RNG feeds `sign`; nothing there says

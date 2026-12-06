@@ -187,6 +187,17 @@ impl std::fmt::Debug for MlDsa65Signer {
     }
 }
 
+/// Clears the seed; the expanded key is `ml-dsa`'s to clear, which it does
+/// only with its `zeroize` feature on (declared in `Cargo.toml`).
+///
+/// Neither clearing is observable from a test: reading memory after a `Drop`
+/// takes `unsafe`, and this crate is `#![forbid(unsafe_code)]` - the right
+/// posture for a password facade, kept over a pin. What IS pinned is the
+/// shape that makes the clearing meaningful: `to_seed` hands back a
+/// `Zeroizing` (the compile error on a plain array is the test), and the
+/// dependency carries the feature (a build without it fails to compile the
+/// re-export). The zeroing itself rests on `zeroize`'s and `ml-dsa`'s own
+/// tests, and is listed as unpinned in the ledger.
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
         self.seed.zeroize();
