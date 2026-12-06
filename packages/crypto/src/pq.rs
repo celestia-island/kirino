@@ -218,8 +218,32 @@ impl MlDsa65Signer {
 /// `unsafe`, which this crate forbids - the bound is what stands in for it.
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
+        #[cfg(test)]
+        WIPE_CALLS.with(|c| c.set(c.get() + 1));
         self.wipe();
+        // Nothing can read this field after the drop, so the invariant that
+        // the wipe held is checked HERE - the only place still running. It
+        // catches a wipe whose effect is thrown away (a write-back, a
+        // partial clear) that no test could see from outside.
+        debug_assert!(
+            self.seed.iter().all(|b| *b == 0),
+            "Drop left the seed intact: {:02x?}",
+            self.seed
+        );
     }
+}
+
+// Counts `Drop`'s route through the wipe, so a test can see that the `Drop`
+// impl actually takes it. A `Drop` that called nothing else would leave the
+// seed readable, and the wipe tests drive `wipe` directly - they would not
+// notice.
+//
+// Thread-local on purpose: the tests run in parallel, and a process-wide
+// counter would be incremented by every other test's drops between a test's
+// two reads.
+#[cfg(test)]
+thread_local! {
+    static WIPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Signer for MlDsa65Signer {
@@ -507,6 +531,22 @@ mod zeroize_tests {
         // `f.alternate()` lets a `Debug` print one thing for `{:?}` and
         // another (multi-line) for `{:#?}`. Both must be the type alone.
         assert_eq!(format!("{signer:#?}"), "MlDsa65Signer { .. }");
+    }
+
+    /// `Drop` reaches the wipe.
+    ///
+    /// The other wipe test calls `wipe` directly, so a `Drop` that stopped
+    /// calling it would leave the seed intact and every test green. This one
+    /// drops a signer and reads the counter.
+    ///
+    /// MUT:drop-skips-the-wipe - empty the `Drop` body's call and this stays
+    /// at zero.
+    #[test]
+    fn drop_routes_through_the_wipe() {
+        let before = super::WIPE_CALLS.with(std::cell::Cell::get);
+        drop(MlDsa65Signer::from_seed(&[0x11; SEED_LEN]).unwrap());
+        let after = super::WIPE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(after, before + 1, "dropping a signer must run the wipe");
     }
 
     /// `ml-dsa`'s expanded key clears itself on drop, which it does only with
