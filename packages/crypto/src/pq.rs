@@ -1,9 +1,8 @@
 //! Post-quantum algorithms.
 //!
 //! One implementation lives here: **ML-DSA-65** (FIPS 204), the signature
-//! scheme `kirino-session` already uses for its RFC 9964 token profile. The
-//! ML-KEM identifiers stay declared-but-unimplemented — see the note at the end
-//! of this file.
+//! scheme `kirino-session` already uses for its RFC 9964 token profile. ML-KEM
+//! lives next door in [`crate::kem`], behind the separate `kem` feature.
 //!
 //! # Bytes on the wire, not `ml_dsa` types
 //!
@@ -485,16 +484,14 @@ pub fn verifier(id: AlgId) -> Option<&'static MlDsa65Factory> {
     (id == SIG_ML_DSA_65).then_some(&ML_DSA_65)
 }
 
-// # ML-KEM: still identifiers only
+// # ML-KEM: not here
 //
-// `KEM_ML_KEM_768` and `KEM_ML_KEM_1024` keep answering `None` everywhere.
-// `ml-kem` cannot be declared in this workspace: `packages/config/Cargo.toml`
-// records that age pins one major of it and the family's consumers another, and
-// two majors of the same crate in one graph is not a facade decision. When that
-// conflict is resolved the implementation goes here and `Kem` gains its
-// registry arm; until then the identifier names an algorithm this crate cannot
-// provide, which is exactly what [`crate::registry::pq_slots::is_implemented`]
-// reports.
+// `KEM_ML_KEM_768` is implemented in [`crate::kem`], behind the `kem` feature —
+// a separate module and a separate feature because signing and key agreement
+// are different jobs, and the registry's `kem` accessor returns a working
+// implementation rather than this module's keyless stand-in. `KEM_ML_KEM_1024`
+// remains declared and unimplemented; see the note at the end of `crate::kem`
+// for why that is now scope rather than availability.
 
 #[cfg(test)]
 mod zeroize_tests {

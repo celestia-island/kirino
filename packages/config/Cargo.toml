@@ -17,9 +17,13 @@ workspace = true
 # Rust with no C bindings, so the same crate tree builds on Linux, macOS and
 # Windows — the cross-platform requirement of the config ruling.
 # The family's own sealed-value envelope (X25519 + ChaCha20-Poly1305), which
-# replaced the `age` dependency: age's published release pins ml-kem 0.2, whose
-# kem requirement collides with any consumer on ml-kem 0.3. Pure Rust, no
-# ml-kem — the cross-platform constraint that first chose age holds here too.
+# replaced the `age` dependency: the `age` releases this migration looked at
+# (0.12.x) pinned ml-kem 0.2, whose `kem 0.3.0-pre.0` requirement collides with
+# the stable `kem 0.3` that ml-kem 0.3 resolves to — and kirino now depends on
+# ml-kem 0.3 itself, for the facade's ML-KEM-768. `age` 0.13.0 has since moved
+# to ml-kem 0.3, so that collision no longer exists on the new line; the crate
+# stays out for the reason that outlived it — pure Rust, no `age`-shaped key
+# text, and a construction this family controls byte for byte.
 kirino-envelope = { workspace = true }
 # Secret wrappers: `Debug` never prints the value, and the buffer is zeroized
 # on drop.
