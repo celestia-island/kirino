@@ -347,8 +347,9 @@ fn the_sm2_kex_stub_never_answers() {
 /// A low-order peer point produces an all-zero shared secret, and `agree`
 /// refuses it: proceeding would hand both sides a secret the attacker knows
 /// (RFC 7748 §6.1's caution). The peer bytes here are the canonical all-zero
-/// public key, which is one of the eight low-order points and the only one an
-/// attacker can pick without knowing the curve.
+/// public key. RFC 7748 names the small-order points; the all-zero key is the
+/// one an attacker can pick without knowing anything about the curve, and it
+/// maps every scalar to the identity.
 ///
 /// MUT:agree-accepts-low-order-peers - delete the all-zero check in `agree`
 /// and this goes red.
