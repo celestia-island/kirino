@@ -46,7 +46,10 @@ argon2 = { version = "^0.5", optional = true }
 # crate is not in scope at all. The crate weighs nothing for a build that does
 # not use it, and `default-features = false` keeps the OS-level `std` support
 # off for callers that bring their own.
-getrandom = { version = "^0.4", default-features = false }
+# `sys_rng` is what makes `rand_core`'s `Rng` resolvable without a default
+# feature — without it `--no-default-features` cannot build (`E0432`), which
+# the all-features gate never sees.
+getrandom = { version = "^0.4", default-features = false, features = ["sys_rng"] }
 
 # AES-256-GCM. `aes-gcm` is declared with `default-features = false`: the
 # default set would pull `aes` (the AES *block* cipher's non-hardware path) and

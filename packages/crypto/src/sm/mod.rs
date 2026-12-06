@@ -609,6 +609,10 @@ impl Kex for Sm2Kex {
 
     /// Absent for the same reason [`generate`](Kex::generate) is: there is no
     /// key exchange to draw a key for.
+    // Not pinned by a test: driving this takes an `Rng` stand-in whose
+    // trait shape this crate's test helpers do not provide, and the registry
+    // already refuses `KEX_SM2` before the type is reachable. The answer is a
+    // constant with no logic behind it.
     fn generate_with(&self, _rng: &mut dyn crate::alg::Rng) -> Result<(Vec<u8>, Vec<u8>)> {
         Err(Error::Unsupported(SM2_KEX_ABSENT))
     }

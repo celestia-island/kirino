@@ -348,22 +348,18 @@ pub(crate) fn seal_with_ephemeral(
     recipient: &Recipient,
     ephemeral_seed: [u8; 32],
 ) -> Result<Vec<u8>, EnvelopeError> {
-    // `EphemeralSecret` has no `From<[u8; 32]>` — deliberately, to make a
-    // secret that is not fresh from the RNG unrepresentable. Reach it through
-    // the RNG instead: a seedable generator over the seed feeds the same
-    // `random_from_rng` production uses, so the fixture runs the production
-    // path with a fixed draw rather than a second construction that would have
-    // to be kept in step with it. (A split that did diverge was caught this
-    // way: clamping the seed as a public key yields a different ephemeral.)
+    // The ephemeral reaches the seal through the facade's `generate_with` —
+    // the same generation step `generate` performs, with the draw replaced by
+    // a seeded generator over this fixture's seed. That is what makes this a
+    // golden fixture rather than a second construction: clamping, the
+    // public-key derivation and the rest of the seal are the production code's.
     //
     // `Xoshiro256PlusPlus` is named explicitly rather than `StdRng`: `rand`
     // reserves the right to change `StdRng`'s algorithm, and a fixture has to
-    // survive a dependency bump. It is not a CSPRNG; `FixtureRng` below
-    // declares it crypto because `EphemeralSecret` insists on one — safe here
-    // because the seed is a constant in a test, never a secret.
+    // survive a dependency bump.
     use rand::SeedableRng as _;
 
-    /// A seeded generator wrapped so `EphemeralSecret` will draw from it.
+    /// A seeded generator wrapped so the facade's KEX will draw from it.
     struct FixtureRng(rand::rngs::Xoshiro256PlusPlus);
 
     impl rand::TryRng for FixtureRng {
