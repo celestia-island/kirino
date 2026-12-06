@@ -70,7 +70,7 @@ jobs:
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 11
+          version: 12
       # The contract test under tests/ is only evidence if something runs it:
       # typecheck (tests included), vitest, then the publish build (which must
       # not ship test files).
