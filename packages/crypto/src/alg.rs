@@ -163,10 +163,12 @@ pub const KDF_HKDF_SHA256: AlgId = AlgId("kdf/hkdf-sha256");
 
 // --- key encapsulation (post-quantum) -------------------------------------
 
-/// ML-KEM-768 (FIPS 203). **Declared, not implemented** — `ml-kem` cannot enter
-/// this workspace yet; see `pq` and `packages/config/Cargo.toml`.
+/// ML-KEM-768 (FIPS 203). Implemented behind the default-off `kem` feature; see
+/// `crate::kem`.
 pub const KEM_ML_KEM_768: AlgId = AlgId("kem/ml-kem-768");
-/// ML-KEM-1024 (FIPS 203). **Declared, not implemented** in this slice.
+/// ML-KEM-1024 (FIPS 203). **Declared, not implemented** — `ml-kem 0.3` ships
+/// the parameter set, so this is scope rather than availability; see the note
+/// at the end of `crate::kem`.
 pub const KEM_ML_KEM_1024: AlgId = AlgId("kem/ml-kem-1024");
 
 // --- password -------------------------------------------------------------
@@ -474,11 +476,22 @@ pub trait Kex: Send + Sync {
 
 /// A key-encapsulation mechanism (post-quantum).
 ///
-/// No implementation exists yet. The trait is here so that a consumer can be
-/// written against the shape, and so that "we have no KEM" is a compile-visible
-/// absence rather than a runtime surprise. The trait is not in [`Registry`]
-/// yet — there is nothing to return — and a request for
-/// [`KEM_ML_KEM_768`] behaves like any other unimplemented identifier.
+/// One implementation, `crate::kem::MlKem768` (FIPS 203, behind the
+/// default-off `kem` feature): [`KEM_ML_KEM_768`] resolves through
+/// [`Registry::kem`](crate::Registry::kem) exactly when that feature is on, and
+/// [`KEM_ML_KEM_1024`] is a miss in every build.
+///
+/// Unlike [`Signer`] and [`Verifier`], a KEM needs no keyless stand-in: both
+/// methods take their key as an argument, so the registry can return the real
+/// implementation and there is no ambient-key problem to paper over.
+///
+/// **`decapsulate` does not authenticate.** FIPS 203 decapsulation is
+/// implicitly rejecting — a ciphertext that does not belong to the key yields a
+/// different shared secret rather than an error — so the only failure this
+/// trait reports is a length mismatch. Confirming the secret is the caller's
+/// step, at the layer that can tell a right key from a wrong one.
+///
+/// [`Registry`]: crate::Registry
 pub trait Kem: Send + Sync {
     /// Which algorithm this is.
     fn alg(&self) -> AlgId;

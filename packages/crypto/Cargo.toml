@@ -3,10 +3,11 @@ name = "kirino-crypto"
 # First release. The family's one entry point for "which algorithm turns these
 # bytes into those bytes": classical (SHA-2/SHA-1, HMAC, AES-GCM,
 # ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id), behind a
-# default-off feature the ShangMi set (SM2/SM3/SM4), and behind a second
-# default-off feature ML-DSA-65 (FIPS 204). The ML-KEM identifiers are declared
-# with no implementation — `ml-kem` cannot be added to this workspace yet.
-version = "0.3.0"
+# default-off feature the ShangMi set (SM2/SM3/SM4), a second default-off
+# feature ML-DSA-65 (FIPS 204), and a third ML-KEM-768 (FIPS 203) — the family's
+# first key-encapsulation mechanism. `kem/ml-kem-1024` stays declared with no
+# implementation.
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.94"
 description = "One facade for the kirino family's encryption: classical, ShangMi, and post-quantum algorithms behind identifiers"
@@ -91,9 +92,29 @@ subtle = { version = "^2", optional = true }
 # back from `classic`, where aes-gcm and chacha20poly1305 both turn it on.
 ml-dsa = { version = "^0.1", features = ["getrandom", "zeroize"], optional = true }
 
+# --- key encapsulation (default off) --------------------------------------
+# ML-KEM-768 (FIPS 203). `kem 0.3` + `ml-kem 0.3` + `sha3 0.12` are the three
+# crates this edge adds to the workspace graph — nothing already in it changes
+# version. `default-features = false` is deliberate: the crate's default
+# `alloc` pulls `module-lattice/alloc` and `pkcs8?/alloc`, which the facade's
+# byte-in/byte-out shape has no use for.
+# `zeroize` so `DecapsulationKey`'s own `Drop` really clears the expanded key;
+# without the feature that `Drop` is a no-op — the same trap `ml-dsa` has.
+# `getrandom` is NOT turned on here: the crate's `encapsulate()` exists only
+# under it, and the facade drives `encapsulate_deterministic` with its own RNG
+# instead, so the choice of randomness stays this crate's (and a fixture can
+# reproduce a ciphertext byte for byte).
+ml-kem = { version = "^0.3", default-features = false, features = ["zeroize"], optional = true }
+
 [dev-dependencies]
 hex = "^0.4"
 cipher = "^0.5"
+# The ACVP-JSON fixtures under `tests/data` are parsed with these, under the
+# same `kem` feature as the code that consumes them: a vendored reader would be
+# one more thing to get wrong in a test whose whole job is to notice wrong
+# bytes. Both are already in the workspace graph through `kirino-session`.
+serde = { version = "^1", features = ["derive"] }
+serde_json = "^1"
 # Cross-check dependency only: the `pq` tests prove this crate's ML-DSA-65 and
 # `kirino-session`'s agree byte for byte. At runtime there is NO edge between
 # the two crates either way - `kirino-session` signs with `ml-dsa` directly and
@@ -140,9 +161,6 @@ sm = [
 # ML-DSA-65 (FIPS 204). Default off, like `sm`: a consumer that does not sign
 # post-quantum tokens carries neither the crate nor the 3309-byte signatures,
 # and "which crate opened post-quantum" stays auditable from a manifest.
-# The two ML-KEM identifiers keep answering `None`: `ml-kem` cannot enter this
-# workspace yet (the two consumers that would need it are on different majors;
-# `packages/config/Cargo.toml` records the conflict).
 pq = [
     "dep:ml-dsa",
     # ML-DSA-65 zeros its seed on drop and draws fresh randomness per hedged
@@ -151,4 +169,9 @@ pq = [
     # must build on its own.
     "dep:zeroize",
 ]
-full = ["classic", "sm", "pq"]
+# ML-KEM-768 (FIPS 203). Default off and separate from `pq` on purpose: signing
+# tokens and agreeing a key are different jobs, and a service that does only one
+# of them should not carry the other crate. `kem/ml-kem-1024` remains declared
+# and unimplemented in every build.
+kem = ["dep:ml-kem", "dep:zeroize"]
+full = ["classic", "sm", "pq", "kem"]

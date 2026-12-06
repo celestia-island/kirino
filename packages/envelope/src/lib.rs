@@ -2,10 +2,13 @@
 //! ChaCha20-Poly1305 payload, with its own key text and domain separation.
 //!
 //! This is the family's replacement for the `age` dependency `kirino-config`
-//! carried. age's published release pins `ml-kem 0.2`, whose `kem 0.3.0-pre.0`
-//! requirement collides with the `kem 0.3` any consumer already on `ml-kem 0.3`
-//! resolves to — so the dependency could not travel through a registry graph at
-//! all. The construction here is the one age's x25519 recipient inspired
+//! carried. At the time of that move the published `age` line (0.12.x) pinned
+//! `ml-kem 0.2`, whose `kem 0.3.0-pre.0` requirement collides with the stable
+//! `kem 0.3` — so the dependency could not travel through a registry graph at
+//! all. `age` 0.13.0 has since moved to `ml-kem 0.3`, which is the same line
+//! `kirino-crypto` now depends on for ML-KEM-768, so that collision no longer
+//! exists; this crate remains because it is not an `age` implementation. The
+//! construction here is the one age's x25519 recipient inspired
 //! (ephemeral Diffie-Hellman, HKDF over the shared secret, an AEAD with a
 //! zero nonce bound to a fresh ephemeral key per seal), with a domain-separation
 //! tag of our own so a ciphertext from one construction is never taken for the

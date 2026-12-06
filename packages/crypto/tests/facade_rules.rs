@@ -180,20 +180,32 @@ fn rule_2_same_family_is_not_interchangeable() {
 
 #[test]
 fn rule_3_unimplemented_identifiers_are_none_from_every_accessor() {
-    // The ML-KEM slots, SM2 key exchange, and — in a build without `pq` — the
-    // ML-DSA slot, must be misses rather than a weaker stand-in.
+    // The ML-KEM-1024 slot, SM2 key exchange, and — in a build without its
+    // feature — the ML-DSA and ML-KEM-768 slots, must be misses rather than a
+    // weaker stand-in.
     let unimplemented: Vec<AlgId> = pq_slots::DECLARED
         .iter()
         .copied()
         .filter(|id| !pq_slots::is_implemented(*id))
         .chain([KEX_SM2])
         .collect();
-    // The selector itself is load-bearing: with `pq` off ML-DSA must be in the
-    // set above, and with `pq` on it must not be.
+    // The selectors themselves are load-bearing: each slot counts as
+    // unimplemented exactly when its own feature is off.
     assert_eq!(
         unimplemented.contains(&SIG_ML_DSA_65),
         !cfg!(feature = "pq"),
         "ML-DSA must count as unimplemented exactly when `pq` is off"
+    );
+    assert_eq!(
+        unimplemented.contains(&KEM_ML_KEM_768),
+        !cfg!(feature = "kem"),
+        "ML-KEM-768 must count as unimplemented exactly when `kem` is off"
+    );
+    // MUT:ml-kem-1024-becomes-implemented - an implementation that fills the
+    // 1024 slot empties this set entry and this goes red.
+    assert!(
+        unimplemented.contains(&KEM_ML_KEM_1024),
+        "kem/ml-kem-1024 is declared and never implemented"
     );
     for id in unimplemented {
         assert!(StaticRegistry.digest(id).is_none(), "{id} digest");
@@ -202,7 +214,50 @@ fn rule_3_unimplemented_identifiers_are_none_from_every_accessor() {
         assert!(StaticRegistry.signer(id).is_none(), "{id} signer");
         assert!(StaticRegistry.verifier(id).is_none(), "{id} verifier");
         assert!(StaticRegistry.kex(id).is_none(), "{id} kex");
+        assert!(StaticRegistry.kem(id).is_none(), "{id} kem");
         assert!(StaticRegistry.password(id).is_none(), "{id} password");
+    }
+}
+
+/// The `kem` accessor follows the `kem` feature, both ways round.
+///
+/// Same shape as the `pq` selector assertions in `registry.rs`: with `kem` on
+/// the slot must resolve to a working implementation, and with it off the
+/// identifier must still exist and still miss — never a weaker stand-in, never
+/// a compile error for a caller that names it.
+///
+/// MUT:kem-accessor-feature-blind (an accessor that ignores `kem` reds one of
+/// the two assertions, whichever way it is wrong).
+#[test]
+fn the_kem_accessor_must_follow_the_kem_feature() {
+    assert_eq!(
+        StaticRegistry.kem(KEM_ML_KEM_768).is_some(),
+        cfg!(feature = "kem"),
+        "the kem accessor must follow the `kem` feature"
+    );
+    assert!(
+        StaticRegistry.kem(KEM_ML_KEM_1024).is_none(),
+        "kem/ml-kem-1024 has no implementation in any build"
+    );
+    // `implemented_ids` is what a capability endpoint enumerates, so it has to
+    // agree with the accessor — a build that can encapsulate must say so.
+    assert_eq!(
+        StaticRegistry::implemented_ids().contains(&KEM_ML_KEM_768),
+        cfg!(feature = "kem"),
+        "implemented_ids must list kem/ml-kem-768 exactly when `kem` is on"
+    );
+    assert!(
+        !StaticRegistry::implemented_ids().contains(&KEM_ML_KEM_1024),
+        "implemented_ids must never list kem/ml-kem-1024"
+    );
+    #[cfg(feature = "kem")]
+    {
+        // Unlike the pq slots, this one hands back a working object: a KEM
+        // takes its key per call, so there is no ambient-key stand-in.
+        let kem = StaticRegistry.kem(KEM_ML_KEM_768).expect("kem feature");
+        assert_eq!(kem.alg(), KEM_ML_KEM_768);
+        assert_eq!(kem.ciphertext_len(), 1088);
+        assert_eq!(kem.shared_secret_len(), 32);
     }
 }
 
@@ -214,6 +269,9 @@ fn rule_3_asking_the_wrong_family_is_a_miss() {
     assert!(StaticRegistry.aead(HASH_SHA2_256).is_none());
     assert!(StaticRegistry.mac(SIG_ED25519).is_none());
     assert!(StaticRegistry.kex(AEAD_AES256_GCM).is_none());
+    assert!(StaticRegistry.kem(AEAD_AES256_GCM).is_none());
+    assert!(StaticRegistry.kex(KEM_ML_KEM_768).is_none());
+    assert!(StaticRegistry.kem(KEX_X25519).is_none());
 }
 
 #[test]

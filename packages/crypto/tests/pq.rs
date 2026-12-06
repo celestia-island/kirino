@@ -171,8 +171,15 @@ fn the_pq_slot_follows_the_feature() {
     // `pq` is compiled in here, so the slot is filled...
     assert!(pq_slots::is_implemented(SIG_ML_DSA_65));
     assert!(StaticRegistry::implemented_ids().contains(&SIG_ML_DSA_65));
-    // ...the two KEMs stay empty, because `ml-kem` is not in the graph...
-    assert!(!pq_slots::is_implemented(KEM_ML_KEM_768));
+    // ...and each KEM slot follows its OWN feature, not this one: ML-KEM-768
+    // tracks `kem` (see `tests/kem.rs`), and the 1024 slot is empty in every
+    // build. `--all-features` turns `kem` on alongside `pq`, so this must be
+    // `cfg!`, not `false`.
+    assert_eq!(
+        pq_slots::is_implemented(KEM_ML_KEM_768),
+        cfg!(feature = "kem"),
+        "kem/ml-kem-768 follows `kem`, never `pq`"
+    );
     assert!(!pq_slots::is_implemented(KEM_ML_KEM_1024));
     // ...and the key-carrying accessors answer with a keyless stand-in: it
     // describes the algorithm and refuses the two calls that need a key.

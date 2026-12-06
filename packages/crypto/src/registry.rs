@@ -13,7 +13,7 @@
 //!   caller that ignores the miss fails to compile instead of encrypting under
 //!   whatever algorithm happened to be first.
 
-use crate::alg::{Aead, AlgId, Digest, Kdf, Kex, Mac, PasswordHash, Signer, Verifier};
+use crate::alg::{Aead, AlgId, Digest, Kdf, Kem, Kex, Mac, PasswordHash, Signer, Verifier};
 
 // The identifier constants are used by the `match` arms below, which are
 // themselves feature-gated; importing them gated keeps a build without the
@@ -56,6 +56,18 @@ pub trait Registry {
     fn verifier(&self, id: AlgId) -> Option<&dyn Verifier>;
     /// A key-agreement primitive.
     fn kex(&self, id: AlgId) -> Option<&dyn Kex>;
+    /// A key-encapsulation mechanism.
+    ///
+    /// Unlike [`signer`](Self::signer) and [`verifier`](Self::verifier), this
+    /// hands back a **fully working** implementation rather than a keyless
+    /// stand-in: a KEM takes its key as an argument
+    /// ([`Kem::encapsulate`] the peer's `ek`, [`Kem::decapsulate`] the local
+    /// 64-byte seed), so nothing has to be carried between calls.
+    ///
+    /// [`kem/ml-kem-768`](crate::alg::KEM_ML_KEM_768) resolves when the `kem`
+    /// feature is compiled in; [`kem/ml-kem-1024`](crate::alg::KEM_ML_KEM_1024)
+    /// is a miss in every build.
+    fn kem(&self, id: AlgId) -> Option<&dyn Kem>;
     /// A key-derivation function.
     ///
     /// A KDF is not a [`digest`](Self::digest): asking for `hash/sha2-256` here
@@ -121,6 +133,12 @@ impl StaticRegistry {
         #[cfg(feature = "pq")]
         {
             ids.push(SIG_ML_DSA_65);
+        }
+        // The first `kem` entry this crate has ever listed, and the first one
+        // whose accessor hands back a working object rather than a stand-in.
+        #[cfg(feature = "kem")]
+        {
+            ids.push(KEM_ML_KEM_768);
         }
         ids
     }
@@ -249,6 +267,17 @@ impl Registry for StaticRegistry {
         None
     }
 
+    fn kem(&self, id: AlgId) -> Option<&dyn Kem> {
+        #[cfg(feature = "kem")]
+        {
+            if id == KEM_ML_KEM_768 {
+                return Some(&crate::kem::MlKem768);
+            }
+        }
+        let _ = id;
+        None
+    }
+
     fn kdf(&self, id: AlgId) -> Option<&dyn Kdf> {
         #[cfg(feature = "classic")]
         {
@@ -272,7 +301,7 @@ impl Registry for StaticRegistry {
     }
 }
 
-/// Post-quantum slots: one filled, two still empty.
+/// Post-quantum slots: two filled under their features, one still empty.
 ///
 /// The three identifiers [`SIG_ML_DSA_65`], [`KEM_ML_KEM_768`], and
 /// [`KEM_ML_KEM_1024`] exist so that a caller can say the algorithm's name, and
@@ -282,11 +311,18 @@ impl Registry for StaticRegistry {
 /// * `sig/ml-dsa-65` is **implemented** when the `pq` feature is on.
 ///   [`is_implemented`](pq_slots::is_implemented) is therefore the answer to
 ///   "can this build sign with it", which is what a capability report or an
-///   `/api/health` surface wants. The accessors answer with a keyless stand-in:
-///   a signature needs a key and the registry hands out shared borrows, so the
-///   keyed objects come from `crate::pq`.
-/// * the two ML-KEM identifiers answer `None` in every build — that crate
-///   cannot enter this workspace yet (see `crate::pq`'s closing note).
+///   `/api/health` surface wants. Every accessor answers with something usable;
+///   whether that thing holds a secret key is the algorithm's business (the
+///   signature families hand out keyless stand-ins whose keyed constructors
+///   live in the family modules, while the `kem` bullet below is the one
+///   accessor whose object encapsulates outright).
+/// * `kem/ml-kem-768` is **implemented** when the `kem` feature is on, and its
+///   accessor hands back the working `crate::kem::MlKem768` — a KEM takes its
+///   key per call, so no stand-in is needed. The two features are independent:
+///   a build can encapsulate without being able to sign.
+/// * `kem/ml-kem-1024` answers `None` in every build. `ml-kem 0.3` does ship
+///   the parameter set; not implementing it is a scope decision, not an
+///   availability one (see the note at the end of `crate::kem`).
 ///
 /// The names themselves are stable — they are what a stored configuration or an
 /// audit record will contain, so changing them later would invalidate data, not
@@ -306,10 +342,9 @@ pub mod pq_slots {
 
     /// Whether any implementation for `id` exists in this build.
     ///
-    /// With `pq` off this answers `false` for the ML-DSA identifier as well as
-    /// for the two ML-KEM ones; with `pq` on, `sig/ml-dsa-65` is the one pq
-    /// identifier that answers `true`. The KEMs stay `false` in both
-    /// configurations — no build of this crate can produce one.
+    /// Each identifier follows its own feature: `sig/ml-dsa-65` answers `true`
+    /// exactly when `pq` is on, `kem/ml-kem-768` exactly when `kem` is on, and
+    /// `kem/ml-kem-1024` is `false` in every configuration.
     #[must_use]
     pub fn is_implemented(id: AlgId) -> bool {
         let r = StaticRegistry;
@@ -319,6 +354,7 @@ pub mod pq_slots {
             || r.signer(id).is_some()
             || r.verifier(id).is_some()
             || r.kex(id).is_some()
+            || r.kem(id).is_some()
             || r.kdf(id).is_some()
             || r.password(id).is_some()
     }
@@ -374,12 +410,13 @@ mod tests {
         assert!(StaticRegistry.signer(unknown).is_none());
         assert!(StaticRegistry.verifier(unknown).is_none());
         assert!(StaticRegistry.kex(unknown).is_none());
+        assert!(StaticRegistry.kem(unknown).is_none());
         assert!(StaticRegistry.kdf(unknown).is_none());
         assert!(StaticRegistry.password(unknown).is_none());
     }
 
     #[test]
-    fn pq_declarations_hold_and_only_the_signature_is_filled() {
+    fn pq_declarations_hold_and_each_filled_slot_follows_its_own_feature() {
         // Every declared identifier names a pq algorithm...
         for id in pq_slots::DECLARED {
             assert!(pq_slots::is_pq(id), "{id} should be a pq identifier");
@@ -390,6 +427,7 @@ mod tests {
         // features, so this arm is unconditional.)
         assert!(StaticRegistry.digest(SIG_ML_DSA_65).is_none());
         assert!(StaticRegistry.digest(KEM_ML_KEM_1024).is_none());
+        assert!(StaticRegistry.kex(KEM_ML_KEM_768).is_none());
 
         // The signature slot is filled exactly when `pq` is compiled in.
         assert_eq!(
@@ -398,13 +436,17 @@ mod tests {
             "sig/ml-dsa-65 implementation must follow the `pq` feature"
         );
 
-        // The two KEM slots stay empty in every build: no `ml-kem` in the graph.
-        for id in [KEM_ML_KEM_768, KEM_ML_KEM_1024] {
-            assert!(
-                !pq_slots::is_implemented(id),
-                "{id} must stay unimplemented"
-            );
-        }
+        // The 768 KEM slot follows `kem`, and the 1024 slot stays empty in
+        // every build.
+        assert_eq!(
+            pq_slots::is_implemented(KEM_ML_KEM_768),
+            cfg!(feature = "kem"),
+            "kem/ml-kem-768 implementation must follow the `kem` feature"
+        );
+        assert!(
+            !pq_slots::is_implemented(KEM_ML_KEM_1024),
+            "kem/ml-kem-1024 must stay unimplemented"
+        );
 
         // The key-carrying accessors answer exactly when the implementation is
         // compiled in — a miss without `pq`, a keyless stand-in with it.
@@ -418,17 +460,37 @@ mod tests {
             cfg!(feature = "pq"),
             "the verifier accessor must follow the `pq` feature"
         );
+        // The KEM accessor follows `kem`, independently of `pq`.
+        assert_eq!(
+            StaticRegistry.kem(KEM_ML_KEM_768).is_some(),
+            cfg!(feature = "kem"),
+            "the kem accessor must follow the `kem` feature"
+        );
+        assert!(
+            StaticRegistry.kem(KEM_ML_KEM_1024).is_none(),
+            "kem/ml-kem-1024 must never resolve"
+        );
     }
 
     #[test]
-    fn implemented_ids_follow_the_pq_feature() {
+    fn implemented_ids_follow_the_feature_that_fills_each_slot() {
         // `implemented_ids` is what a capability endpoint enumerates, so a
-        // build that can sign with ML-DSA-65 must say so there too.
+        // build that can sign with ML-DSA-65 must say so there too — and so
+        // must one that can encapsulate with ML-KEM-768.
         let ids = StaticRegistry::implemented_ids();
         assert_eq!(
             ids.contains(&SIG_ML_DSA_65),
             cfg!(feature = "pq"),
             "implemented_ids must list sig/ml-dsa-65 exactly when `pq` is on"
+        );
+        assert_eq!(
+            ids.contains(&KEM_ML_KEM_768),
+            cfg!(feature = "kem"),
+            "implemented_ids must list kem/ml-kem-768 exactly when `kem` is on"
+        );
+        assert!(
+            !ids.contains(&KEM_ML_KEM_1024),
+            "kem/ml-kem-1024 must never be listed as implemented"
         );
     }
 

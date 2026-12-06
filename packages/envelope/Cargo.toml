@@ -1,12 +1,15 @@
 [package]
 name = "kirino-envelope"
 # First release: the family's own sealed-value envelope, replacing the age
-# dependency kirino-config carried. age's published release pins ml-kem 0.2,
-# whose kem 0.3.0-pre.0 requirement collides with the kem 0.3 any consumer
-# already on ml-kem 0.3 resolves to (evernight's PQ signing), so the
-# dependency could not be carried through a registry graph at all. This crate
-# is the X25519 + ChaCha20-Poly1305 construction age's x25519 recipient
-# inspired, with its own domain separation and key text, and no ml-kem.
+# dependency kirino-config carried. When that move was made, the published age
+# line (0.12.x) pinned ml-kem 0.2, whose kem 0.3.0-pre.0 requirement collided
+# with the kem 0.3 any consumer already on ml-kem 0.3 resolves to, so the
+# dependency could not be carried through a registry graph at all. age 0.13.0
+# has since moved to ml-kem 0.3 — and kirino-crypto now depends on ml-kem 0.3
+# directly for ML-KEM-768 — so the collision is gone; this crate stays because
+# it is not an age implementation. It is the X25519 + ChaCha20-Poly1305
+# construction age's x25519 recipient inspired, with its own domain separation
+# and key text.
 version = "0.10.0"
 edition = "2021"
 rust-version = "1.94"
@@ -30,7 +33,7 @@ workspace = true
 # this crate from pinning its own versions of them (the envelope used to carry
 # a `chacha20poly1305` feature comment of its own to keep the AEAD's zeroize
 # on — that switch now lives in `kirino-crypto`'s manifest, where the AEAD is).
-kirino-crypto = { path = "../crypto", version = "0.3" }
+kirino-crypto = { path = "../crypto", version = "0.4" }
 bech32 = "^0.12"
 rand = "^0.10"
 zeroize = "^1"
