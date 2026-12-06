@@ -329,3 +329,18 @@ fn sm_accessors_are_none_without_the_sm_feature() {
         assert!(StaticRegistry.signer(SIG_SM2_SM3).is_none());
     }
 }
+
+/// The SM2 KEX is a stub that answers `Unsupported` — never a key pair.
+///
+/// MUT:sm2-kex-answers - make `generate_with` return a pair and this goes
+/// red.
+#[cfg(all(feature = "sm", feature = "classic"))]
+#[test]
+fn the_sm2_kex_stub_never_answers() {
+    use kirino_crypto::sm::Sm2Kex;
+    use kirino_crypto::Kex as _;
+    assert!(matches!(
+        Sm2Kex.generate_with(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng)),
+        Err(_)
+    ));
+}
