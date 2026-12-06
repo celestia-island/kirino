@@ -88,11 +88,12 @@ def read_baseline() -> dict[str, int]:
 def verdict(measured: int, allowed: int) -> str:
     """Classify one combination's measurement against its allowance.
 
-    Three answers rather than a boolean: a caller that only needs pass/fail
-    still reads `over`, while `under` is what the ratchet hint is about. This
-    is split out so the selftest can drive it with synthetic pairs - the
-    comparison used to live inline, and an inverted operator there would have
-    waved real regressions through with no test to catch it.
+    Three answers rather than a boolean because `under` is what the ratchet
+    hint is about. `compare()` does not read this to decide pass/fail - it
+    tests the comparison inline and cross-checks this helper against that
+    result, so a mutation in either one is loud (the helper alone used to
+    decide, and inverting it waved real regressions through). The selftest
+    drives this directly.
     """
     if measured > allowed:
         return "over"
@@ -163,9 +164,22 @@ def compare() -> int:
         # The failure test is written here, plainly, rather than read off
         # `verdict()`: that helper is what the selftest drives, and a mutation
         # inside it turned every real regression into "at" while the main path
-        # stayed green. Two independent expressions of the same rule - and the
-        # agreement is asserted, so a mutation in either one travels alone.
-        if measured > allowed:
+        # stayed green. The inline test is what decides now, `verdict()` only
+        # shapes the ratchet hint - so an inverted `verdict()` cannot hide a
+        # regression. Two mutations, though, still travel alone: inverting this
+        # line, or (before) inverting the helper. The cross-check below makes
+        # the first one loud.
+        inline_over = measured > allowed
+        helper_over = verdict(measured, allowed) == "over"
+
+        if inline_over != helper_over:
+            failures.append(
+                f"  {label}: the baseline comparison disagrees with itself - inline says "
+                f"over={inline_over}, verdict() says {verdict(measured, allowed)!r}"
+            )
+            continue
+
+        if inline_over:
             failures.append(f"  {label}: {measured} broken link(s), baseline {allowed} - {sorted(set(targets))}")
             continue
 
