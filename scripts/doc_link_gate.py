@@ -59,6 +59,9 @@ KNOWN_COMBINATIONS = frozenset(
 )
 
 
+#: Set while this process is the one running the selftest.
+_IN_SELFTEST = [False]
+
 #: Scratch target dirs, removed after every measurement has read its output.
 _SCRATCH_DIRS: list[Path] = []
 
@@ -68,6 +71,11 @@ def _cleanup_scratch_dirs() -> None:
         shutil.rmtree(_SCRATCH_DIRS.pop(), ignore_errors = True)
 
 
+#: Dropped by the selftest while it holds a planted link in the tree, so a
+#: measurement started concurrently refuses instead of reporting the plant.
+SELFTEST_MARKER = Path(tempfile.gettempdir()) / "doc-link-gate-selftest.running"
+
+
 def scratch_target_dir() -> Path:
     """A fresh target directory for one measurement, removed by the caller."""
     return Path(tempfile.mkdtemp(prefix = "doc-link-gate-"))
@@ -75,6 +83,12 @@ def scratch_target_dir() -> Path:
 
 def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     """`cargo doc` for one combination; return ({class: count}, unresolved targets, rc)."""
+    if SELFTEST_MARKER.exists() and not _IN_SELFTEST[0]:
+        raise RuntimeError(
+            "a selftest is running and has a planted link in the tree; "
+            "measure again once it finishes"
+        )
+
     # A private target directory per measurement: one review suspected stale
     # rustdoc output behind a contradictory pair of runs, and four attempts could
     # not reproduce it - so this is not a fix for a known failure. What it buys
@@ -272,6 +286,10 @@ def selftest() -> int:
             print("selftest: the tree already carries the planted link - refusing to judge", file=sys.stderr)
 
             return 1
+        # Tell any concurrent measurement that the tree carries the plant.
+        SELFTEST_MARKER.touch()
+        _IN_SELFTEST[0] = True
+
         # Declaring the module is what makes rustdoc look at it.
         declared = ROOT / "packages" / "crypto" / "src" / "lib.rs"
         original = declared.read_text(encoding="utf-8")
@@ -284,6 +302,8 @@ def selftest() -> int:
             declared.write_text(original, encoding="utf-8")
     finally:
         scratch.unlink(missing_ok=True)
+        SELFTEST_MARKER.unlink(missing_ok=True)
+        _IN_SELFTEST[0] = False
 
     direction = [
         verdict(6, 5) == "over",
