@@ -30,7 +30,7 @@ workspace = true
 # this crate from pinning its own versions of them (the envelope used to carry
 # a `chacha20poly1305` feature comment of its own to keep the AEAD's zeroize
 # on — that switch now lives in `kirino-crypto`'s manifest, where the AEAD is).
-kirino-crypto = { path = "../crypto", version = "0.2" }
+kirino-crypto = { path = "../crypto", version = "0.3" }
 bech32 = "^0.12"
 rand = "^0.10"
 zeroize = "^1"
