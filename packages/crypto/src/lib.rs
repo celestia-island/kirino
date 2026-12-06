@@ -66,6 +66,10 @@ mod random;
 pub mod classic;
 #[cfg(feature = "pq")]
 pub mod pq;
+/// Re-exported so a caller holding the result of
+/// [`pq::MlDsa65Signer::to_seed`] need not depend on `zeroize` itself to name
+/// or deref it.
+pub use zeroize;
 #[cfg(feature = "sm")]
 pub mod sm;
 

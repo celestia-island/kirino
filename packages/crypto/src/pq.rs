@@ -50,6 +50,14 @@
 //!   to the keyed constructors, for a caller holding an [`AlgId`] from
 //!   configuration.
 //!
+//! # What leaves the signer
+//!
+//! [`MlDsa65Signer::to_seed`] returns the seed in a `Zeroizing` wrapper, not a
+//! plain array: a plain array would be a by-value copy that outlives the
+//! signer's `Drop` and stays readable on the caller's stack. The wrapper
+//! clears itself when the caller is done with it. [`Signer::public_key`] is a
+//! public key and needs no such care.
+//!
 //! ```
 //! # #[cfg(feature = "pq")] {
 //! use kirino_crypto::{pq, registry::pq_slots, Signer as _, Verifier as _, SIG_ML_DSA_65};

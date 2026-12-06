@@ -41,13 +41,15 @@ pub trait Registry {
     /// An AEAD (or, for `aead/sm4-ctr`, a non-authenticated stream cipher —
     /// check [`Aead::is_authenticated`]).
     fn aead(&self, id: AlgId) -> Option<&dyn Aead>;
-    /// A description of a signature producer, for algorithms that can sign.
+    /// A signature producer this build can describe, keyed or not.
     ///
-    /// Keyless: it answers `alg`, `sig_len` and `sig_encoding`, and refuses
-    /// `sign` with [`Error::Unsupported`]. A signer that actually signs is
-    /// built from a key - for ML-DSA-65 through [`crate::pq`], for Ed25519
-    /// through [`crate::classic`] - so `Some` here means "this build knows
-    /// the algorithm", never "this object holds a key".
+    /// What comes back is one of two things. For Ed25519 and ML-DSA-65 it is
+    /// KEYLESS: it answers `alg`, `sig_len` and `sig_encoding`, and refuses
+    /// `sign` with [`Error::Unsupported`] - a signer that actually signs is
+    /// built from a key ([`crate::classic`], [`crate::pq`]). For SM2 it is a
+    /// signer bound to the DEFAULT user id, which does sign. So `Some` means
+    /// "this build knows the algorithm"; whether the object holds a key is
+    /// the algorithm's business, and [`Signer::sign`] is where that shows.
     fn signer(&self, id: AlgId) -> Option<&dyn Signer>;
     /// A signature verifier. Superset of the signers: verify-only algorithms
     /// appear here and not in [`signer`](Self::signer).
