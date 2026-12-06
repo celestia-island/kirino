@@ -484,22 +484,28 @@ mod zeroize_tests {
     /// A `Debug` that prints the seed puts FIPS 204's `xi` into every log line
     /// that formats the signer. The seed here is a recognisable pattern so the
     /// formatted output can be searched for it in both forms a formatter might
-    /// emit - hex pairs and the decimal array.
+    /// emit - hex pairs and the decimal array - with each probe independent of
+    /// the other.
     ///
     /// MUT:debug-prints-the-seed - add `.field("seed", &self.seed)` to the
     /// `Debug` impl and this finds it.
     #[test]
     fn debug_never_prints_the_seed() {
-        let signer = MlDsa65Signer::from_seed(&[0xEE; SEED_LEN]).unwrap();
+        // `0xA5` so the two probes are independent: its hex is `a5` and its
+        // decimal is `165`, and neither string contains the other. (`0xEE`
+        // would have made the decimal probe the one that always fires first,
+        // since `238` is what a `[u8; 32]` of `0xEE` renders as and the hex
+        // probe never got a chance to prove itself.)
+        let signer = MlDsa65Signer::from_seed(&[0xA5; SEED_LEN]).unwrap();
         // Lower-cased before the search: an upper-case hex formatter emits
-        // `EE`, which neither of the lower-case probes would find.
+        // `A5`, which neither of the lower-case probes would find.
         let rendered = format!("{signer:?}").to_ascii_lowercase();
         assert!(
-            !rendered.contains("ee"),
+            !rendered.contains("a5"),
             "hex form of the seed leaked: {rendered}"
         );
         assert!(
-            !rendered.contains("238"),
+            !rendered.contains("165"),
             "decimal form of the seed leaked: {rendered}"
         );
         assert!(
