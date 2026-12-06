@@ -218,13 +218,18 @@ impl MlDsa65Signer {
 /// `unsafe`, which this crate forbids - the bound is what stands in for it.
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
+        self.wipe();
+        // Counted AFTER the wipe: a counter bumped first would say "Drop ran",
+        // which `dead_code` already guarantees, and say nothing about whether
+        // the wipe was reached.
         #[cfg(test)]
         WIPE_CALLS.with(|c| c.set(c.get() + 1));
-        self.wipe();
         // Nothing can read this field after the drop, so the invariant that
         // the wipe held is checked HERE - the only place still running. It
         // catches a wipe whose effect is thrown away (a write-back, a
-        // partial clear) that no test could see from outside.
+        // partial clear) that no test could see from outside. Compiled out in
+        // release (`debug_assert!`), where the check would cost and no test
+        // is running anyway.
         debug_assert!(
             self.seed.iter().all(|b| *b == 0),
             "Drop left the seed intact: {:02x?}",
@@ -490,10 +495,9 @@ mod zeroize_tests {
     /// The seed wipe zeroes the seed - read back through the field while the
     /// struct is still alive, so no pointer arithmetic is involved.
     ///
-    /// This drives `wipe` directly, not `Drop`: a `Drop` that stopped calling
-    /// it would leave this green, and that one-line hop is not worth a pin of
-    /// its own (a `wipe` nothing calls trips `dead_code` anyway). What the
-    /// test covers is the wipe itself.
+    /// This drives `wipe` directly, not `Drop`; the hop from `Drop` into it is
+    /// pinned by `drop_routes_through_the_wipe` and, for the wipe's RESULT, by
+    /// the assertion inside `Drop` itself. What this test covers is the wipe.
     ///
     /// MUT:wipe-forgets-the-seed - make `wipe` a no-op and this reads the
     /// original bytes back.
