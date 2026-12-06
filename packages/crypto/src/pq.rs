@@ -479,39 +479,21 @@ mod zeroize_tests {
         );
     }
 
-    /// `{:?}` on a signer never shows the seed.
+    /// `{:?}` on a signer is exactly the type name and nothing else.
     ///
     /// A `Debug` that prints the seed puts FIPS 204's `xi` into every log line
-    /// that formats the signer. The seed here is a recognisable pattern so the
-    /// formatted output can be searched for it in both forms a formatter might
-    /// emit - hex pairs and the decimal array - with each probe independent of
-    /// the other.
+    /// that formats the signer. Searching the output for the seed is a
+    /// blacklist, and a formatter can always pick an encoding the probes do
+    /// not list - octal, binary, a u16 pair - so the assertion is a whitelist
+    /// instead: the whole render must equal the one string the impl is allowed
+    /// to produce. Any added field, in any encoding, changes the render.
     ///
-    /// MUT:debug-prints-the-seed - add `.field("seed", &self.seed)` to the
-    /// `Debug` impl and this finds it.
+    /// MUT:debug-prints-the-seed - add any field to the `Debug` impl and the
+    /// render no longer matches.
     #[test]
-    fn debug_never_prints_the_seed() {
-        // `0xA5` so the two probes are independent: its hex is `a5` and its
-        // decimal is `165`, and neither string contains the other. (`0xEE`
-        // would have made the decimal probe the one that always fires first,
-        // since `238` is what a `[u8; 32]` of `0xEE` renders as and the hex
-        // probe never got a chance to prove itself.)
+    fn debug_renders_as_the_type_name_only() {
         let signer = MlDsa65Signer::from_seed(&[0xA5; SEED_LEN]).unwrap();
-        // Lower-cased before the search: an upper-case hex formatter emits
-        // `A5`, which neither of the lower-case probes would find.
-        let rendered = format!("{signer:?}").to_ascii_lowercase();
-        assert!(
-            !rendered.contains("a5"),
-            "hex form of the seed leaked: {rendered}"
-        );
-        assert!(
-            !rendered.contains("165"),
-            "decimal form of the seed leaked: {rendered}"
-        );
-        assert!(
-            rendered.contains("mldsa65signer"),
-            "still names the type: {rendered}"
-        );
+        assert_eq!(format!("{signer:?}"), "MlDsa65Signer { .. }");
     }
 
     /// `ml-dsa`'s expanded key clears itself on drop, which it does only with

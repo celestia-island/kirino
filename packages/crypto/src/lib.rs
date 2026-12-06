@@ -35,14 +35,15 @@
 //!
 //! # Relationship to `kirino-envelope`
 //!
-//! The dependency runs **`kirino-envelope` → `kirino-crypto`**, never the other
-//! way. A sealed envelope is `X25519 + a KDF + an AEAD` — three things this
-//! crate provides — so the envelope belongs on top of the facade. The reverse
-//! would make the primitive layer depend on a wire format, which is the
-//! inversion that makes a facade unmaintainable. Moving `kirino-envelope` onto
-//! this crate is a later, separate change: it is a semantic no-op refactor that
-//! must first pin the existing `kx:v1:` bytes as a fixture, and this release
-//! leaves `packages/envelope` untouched.
+//! Today there is **no edge in either direction**: `kirino-envelope` carries
+//! its own `X25519 + KDF + AEAD` and does not use this crate. The intended
+//! direction is `kirino-envelope` → `kirino-crypto`, never the other way - a
+//! sealed envelope is three things this crate provides, so the envelope belongs
+//! on top of the facade, and the reverse would make the primitive layer depend
+//! on a wire format. Moving it here is a later, separate change: it must first
+//! pin the existing `kx:v1:` bytes as a fixture, since the migration has to be
+//! byte-for-byte. Until then this crate's only in-workspace consumer is its own
+//! test suite.
 //!
 //! # Naming conventions used in the docs
 //!
