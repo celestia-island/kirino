@@ -9,7 +9,8 @@
 //! | classical — SHA-2/SHA-1, HMAC, HKDF-SHA256, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
 //! | ShangMi — SM2 (signature + public-key encryption), SM3, SM4 (GCM, CBC-ETM, CTR) | `sm` (off by default) | implemented |
 //! | post-quantum — ML-DSA-65 | `pq` (off by default) | implemented |
-//! | post-quantum — ML-KEM-768/1024 | — | identifiers only |
+//! | post-quantum — ML-KEM-768 | `kem` (off by default) | implemented |
+//! | post-quantum — ML-KEM-1024 | — | identifier only |
 //!
 //! # Using it
 //!
@@ -58,19 +59,22 @@ pub mod registry;
 
 // OS randomness is only needed by the algorithms that generate keys, salts,
 // or nonces, so the module follows the families that do - `pq` included, for
-// ML-DSA-65's hedged signatures.
-#[cfg(any(feature = "classic", feature = "sm", feature = "pq"))]
+// ML-DSA-65's hedged signatures, `kem` for ML-KEM-768's encapsulation message.
+#[cfg(any(feature = "classic", feature = "sm", feature = "pq", feature = "kem"))]
 mod random;
 
 #[cfg(feature = "classic")]
 pub mod classic;
+#[cfg(feature = "kem")]
+pub mod kem;
 #[cfg(feature = "pq")]
 pub mod pq;
 /// Re-exported so a caller holding the result of
-/// [`pq::MlDsa65Signer::to_seed`] need not depend on `zeroize` itself to name
-/// or deref it. Under the same feature as `pq`: `zeroize` is optional, and a
-/// bare build has nothing to re-export.
-#[cfg(feature = "pq")]
+/// [`pq::MlDsa65Signer::to_seed`] or [`kem::MlKem768KeyPair::to_seed`] need not
+/// depend on `zeroize` itself to name or deref it. Under the features that
+/// produce one: `zeroize` is optional, and a build with neither has nothing to
+/// re-export.
+#[cfg(any(feature = "pq", feature = "kem"))]
 pub use zeroize;
 #[cfg(feature = "sm")]
 pub mod sm;
