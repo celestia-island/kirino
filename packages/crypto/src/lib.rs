@@ -57,8 +57,9 @@ pub mod alg;
 pub mod registry;
 
 // OS randomness is only needed by the algorithms that generate keys, salts,
-// or nonces, so the module follows the two families that do.
-#[cfg(any(feature = "classic", feature = "sm"))]
+// or nonces, so the module follows the families that do - `pq` included, for
+// ML-DSA-65's hedged signatures.
+#[cfg(any(feature = "classic", feature = "sm", feature = "pq"))]
 mod random;
 
 #[cfg(feature = "classic")]

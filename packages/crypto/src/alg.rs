@@ -339,6 +339,12 @@ pub trait Signer: Send + Sync {
     fn alg(&self) -> AlgId;
     /// Sign `msg`; the signature is [`sig_len`](Self::sig_len) bytes, or the
     /// length of its DER form when that is what the algorithm emits.
+    ///
+    /// Where the algorithm admits a randomized mode (ML-DSA-65's hedged
+    /// form), this is it: two calls over one message differ. Deterministic
+    /// signing is the algorithm's own extra method, not this one. A keyless
+    /// description of an algorithm answers [`Error::Unsupported`] here; a
+    /// failure inside the primitive answers [`Error::Signing`].
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>>;
     /// The public key in this algorithm's canonical encoding.
     fn public_key(&self) -> Vec<u8>;

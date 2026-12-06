@@ -125,5 +125,13 @@ sm = [
 # The two ML-KEM identifiers keep answering `None`: `ml-kem` cannot enter this
 # workspace yet (the two consumers that would need it are on different majors;
 # `packages/config/Cargo.toml` records the conflict).
-pq = ["dep:ml-dsa"]
+pq = [
+    "dep:ml-dsa",
+    # ML-DSA-65 zeros its seed on drop and draws fresh randomness per hedged
+    # signature, so the feature carries the two crates those need instead of
+    # borrowing them from `classic`: `--no-default-features --features pq`
+    # must build on its own.
+    "dep:zeroize",
+    "dep:getrandom",
+]
 full = ["classic", "sm", "pq"]

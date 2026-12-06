@@ -41,7 +41,13 @@ pub trait Registry {
     /// An AEAD (or, for `aead/sm4-ctr`, a non-authenticated stream cipher —
     /// check [`Aead::is_authenticated`]).
     fn aead(&self, id: AlgId) -> Option<&dyn Aead>;
-    /// A signature producer, for algorithms that can sign.
+    /// A description of a signature producer, for algorithms that can sign.
+    ///
+    /// Keyless: it answers `alg`, `sig_len` and `sig_encoding`, and refuses
+    /// `sign` with [`Error::Unsupported`]. A signer that actually signs is
+    /// built from a key - for ML-DSA-65 through [`crate::pq`], for Ed25519
+    /// through [`crate::classic`] - so `Some` here means "this build knows
+    /// the algorithm", never "this object holds a key".
     fn signer(&self, id: AlgId) -> Option<&dyn Signer>;
     /// A signature verifier. Superset of the signers: verify-only algorithms
     /// appear here and not in [`signer`](Self::signer).
