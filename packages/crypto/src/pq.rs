@@ -130,10 +130,14 @@ impl MlDsa65Signer {
         signer
     }
 
-    /// The seed this signer was built from.
+    /// The seed this signer was built from, in a zeroizing wrapper.
+    ///
+    /// A plain array would be a by-value copy of FIPS 204's `xi` that outlives
+    /// this object's `Drop` and stays readable on the caller's stack; the
+    /// wrapper clears it when the caller is done with it.
     #[must_use]
-    pub fn to_seed(&self) -> [u8; SEED_LEN] {
-        self.seed
+    pub fn to_seed(&self) -> zeroize::Zeroizing<[u8; SEED_LEN]> {
+        zeroize::Zeroizing::new(self.seed)
     }
 
     /// Sign `msg` with the deterministic variant (FIPS 204 `rnd` = 0).

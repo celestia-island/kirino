@@ -72,7 +72,10 @@ subtle = { version = "^2", optional = true }
 # `ExpandedSigningKey::sign_randomized` reachable. That API takes a
 # `rand_core 0.10` RNG, the same major `crypto-common 0.2` already brings —
 # `ml-dsa 0.1.2`'s build.rs rejects a mismatched one.
-ml-dsa = { version = "^0.1", features = ["getrandom"], optional = true }
+# `zeroize` so the crate's own `Drop` really clears the expanded key
+# (~4 KiB); without the feature that `Drop` is a no-op, which would be a step
+# back from `classic`, where aes-gcm and chacha20poly1305 both turn it on.
+ml-dsa = { version = "^0.1", features = ["getrandom", "zeroize"], optional = true }
 
 [dev-dependencies]
 hex = "^0.4"

@@ -158,7 +158,7 @@ fn reported_sizes_are_fips_204_sizes() {
     assert_eq!(Signer::sig_encoding(&signer), SigEncoding::Raw);
     assert_eq!(Signer::alg(&signer), SIG_ML_DSA_65);
     assert_eq!(signer.public_key().len(), PUBLIC_KEY_LEN);
-    assert_eq!(signer.to_seed(), [7u8; 32]);
+    assert_eq!(&*signer.to_seed(), &[7u8; 32]);
 
     let verifier = verifier_of(&signer);
     assert_eq!(Verifier::sig_len(&verifier), Some(SIGNATURE_LEN));
@@ -343,6 +343,30 @@ fn a_generated_key_pair_round_trips() {
         .unwrap();
 
     // The seed round-trips: rebuilding from it reproduces the public key.
-    let rebuilt = new_signer(&generated.to_seed());
+    let rebuilt = new_signer(&generated.to_seed()[..]);
     assert_eq!(rebuilt.encoded_public_key(), generated.encoded_public_key());
+}
+
+/// Two generated keys are two different keys.
+///
+/// The hedged-signature test proves the RNG feeds `sign`; nothing there says
+/// it feeds `generate`, and a generator wired to a constant would mint the
+/// same key for every account while every other test stayed green.
+///
+/// MUT:generate-rng-constant - make `generate` draw a fixed seed and this
+/// goes red.
+#[test]
+fn a_generated_key_is_fresh_each_time() {
+    let a = MlDsa65Signer::generate().unwrap();
+    let b = MlDsa65Signer::generate().unwrap();
+    assert_ne!(
+        &*a.to_seed(),
+        &*b.to_seed(),
+        "two generates must not share a seed"
+    );
+    assert_ne!(
+        a.encoded_public_key(),
+        b.encoded_public_key(),
+        "and so must not share a public key"
+    );
 }
