@@ -36,6 +36,26 @@ LINT_CLASSES = {
 }
 
 
+#: The combinations this gate knows how to build. A baseline key outside this
+#: set is a typo, not an extension: `cargo` accepts any `--features` name for a
+#: crate that does not declare it, so a misspelling measures a real build of the
+#: wrong thing and compares it against its own key.
+KNOWN_COMBINATIONS = frozenset(
+    {
+        "",
+        "no-default-features",
+        "classic",
+        "sm",
+        "pq",
+        "kem",
+        "classic,pq",
+        "sm,pq",
+        "kem,pq",
+        "all-features",
+    },
+)
+
+
 def count_broken_links(features: str) -> tuple[dict[str, int], list[str], int]:
     """`cargo doc` for one combination; return ({class: count}, unresolved targets, rc)."""
     command = ["cargo", "doc", "-p", CRATE, "--no-deps", "--quiet"]
@@ -91,6 +111,21 @@ def compare() -> int:
         print("baseline is empty - the gate would pass anything; refusing", file=sys.stderr)
         return 1
 
+    unknown = [features for features in baseline if features not in KNOWN_COMBINATIONS]
+
+    if unknown:
+        # A typo ("kem," for "kem") used to run a different combination and
+        # report green: cargo accepts an unknown feature name for a crate that
+        # does not declare it, so the measurement was real but of the wrong
+        # thing, and the baseline key it was compared with was the typo's own.
+        print(
+            f"baseline names combination(s) this gate does not know: {unknown}",
+            file=sys.stderr,
+        )
+        print(f"known: {sorted(KNOWN_COMBINATIONS)}", file=sys.stderr)
+
+        return 1
+
     for features, allowed in baseline.items():
         counts, targets, _code = count_broken_links(features)
         measured = counts["unresolved"]
@@ -141,8 +176,13 @@ def selftest() -> int:
     )
 
     try:
-        before, _, _ = count_broken_links("")
+        before, baseline_targets, _ = count_broken_links("")
         before = before["unresolved"]
+
+        if "this_link_does_not_exist" in baseline_targets:
+            print("selftest: the tree already carries the planted link - refusing to judge", file=sys.stderr)
+
+            return 1
         # Declaring the module is what makes rustdoc look at it.
         declared = ROOT / "packages" / "crypto" / "src" / "lib.rs"
         original = declared.read_text(encoding="utf-8")
