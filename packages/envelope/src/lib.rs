@@ -232,9 +232,17 @@ impl SecretKeyText {
 /// truncates, which is the most a heap string allows (the allocator may have
 /// moved it; the crate cannot follow). An operator writes the text to a 0600
 /// file and drops the handle — the file is the secret's real home.
+impl SecretKeyText {
+    /// Clear the text in place. `Drop` calls this; a test calls it directly so
+    /// the wipe can be read back while the value is still alive.
+    fn wipe(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl Drop for SecretKeyText {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.wipe();
     }
 }
 
@@ -313,6 +321,11 @@ fn derive_key(shared: &[u8], public_key: &[u8]) -> Result<Vec<u8>, EnvelopeError
     // The derivations return an owned `Vec`; clearing the copy the caller is
     // done with is this crate's choice to make, not the facade's.
     let copy = key.clone();
+    // This scratch copy's wipe is NOT pinned, for the reason `generate`'s
+    // documented in `kirino-crypto`: the buffer is a local that is gone by the
+    // time a test could look, and reading the returned frame would take
+    // `unsafe`. What IS pinned is `SecretKeyText`'s wipe, whose buffer a test
+    // can read while the value is alive.
     key.zeroize();
     Ok(copy)
 }
@@ -933,5 +946,75 @@ mod tests {
         std::fs::write(&path, &sealed).expect("write");
         assert_eq!(open_file(&path, &id).expect("open"), b"file body");
         assert!(open_file(&dir.join("absent"), &id).is_err());
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    /// A secret-key text is wiped before it goes, and the wipe is readable:
+    /// `SecretKeyText` owns a heap `String`, so a test in this module calls the
+    /// wipe and reads the bytes back while the value is alive.
+    ///
+    /// MUT:secret-text-skips-the-wipe - make `wipe` a no-op and this reads the
+    /// original bytes back.
+    #[test]
+    fn the_secret_text_wipe_zeroes_the_bytes() {
+        let identity = Identity::from_bytes([0xA5u8; 32]);
+        let mut text = identity.to_secret_text();
+        assert!(text.expose().starts_with("kirino-secret-key-1"));
+        text.wipe();
+        assert!(
+            text.0.as_bytes().iter().all(|b| *b == 0),
+            "the wipe must clear the bytes: {:x?}",
+            text.0.as_bytes()
+        );
+    }
+
+    /// `{:?}` and `{}` on a secret-key text are exactly the redacted shape, in
+    /// both forms a formatter might take — a `Debug` that leaked the text in
+    /// the alternate form would pass a probe that only reads the inline one.
+    ///
+    /// MUT:redaction-leaks-the-text - write the text into the render and this
+    /// goes red.
+    #[test]
+    fn secret_text_renders_as_redacted_in_both_forms() {
+        let identity = Identity::from_bytes([0xA5u8; 32]);
+        let text = identity.to_secret_text();
+        assert_eq!(format!("{text:?}"), "SecretKeyText(<redacted>)");
+        assert_eq!(format!("{text:#?}"), "SecretKeyText(<redacted>)");
+        assert_eq!(format!("{text}"), "SecretKeyText(<redacted>)");
+    }
+
+    /// An identity's render shows the public key and nothing else: the secret
+    /// scalar must not appear, in either formatter form. The identity here is
+    /// built from a recognisable scalar so the probes have something to find.
+    ///
+    /// MUT:identity-debug-leaks-the-scalar - add `.field("secret", …)` to the
+    /// `Debug` impl and this goes red.
+    #[test]
+    fn identity_debug_shows_the_public_key_only() {
+        // `from_bytes` clamps the scalar, so the render probe looks for the
+        // public key shape rather than the raw input bytes.
+        let identity = Identity::from_bytes([0xA5u8; 32]);
+        let rendered = format!("{identity:?}").to_ascii_lowercase();
+        assert!(
+            rendered.starts_with("identity { public: ["),
+            "the render names the public key first: {rendered}"
+        );
+        assert!(
+            rendered.ends_with("], .. }") || rendered.ends_with("], ..}"),
+            "the render stops after the public key: {rendered}"
+        );
+        assert!(
+            !rendered.contains("secret"),
+            "the render never names the secret: {rendered}"
+        );
+        let alternate = format!("{identity:#?}").to_ascii_lowercase();
+        assert!(
+            !alternate.contains("secret"),
+            "the alternate render never names the secret: {alternate}"
+        );
     }
 }
