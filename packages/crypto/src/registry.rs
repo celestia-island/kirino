@@ -45,7 +45,7 @@ pub trait Registry {
     ///
     /// Every signer the registry hands back is keyless - Ed25519, ML-DSA-65
     /// and SM2 alike: it answers `alg`, `sig_len` and `sig_encoding`, and
-    /// refuses `sign` with [`Error::Unsupported`]. (SM2's carries the DEFAULT
+    /// refuses `sign` with [`crate::alg::Error::Unsupported`]. (SM2's carries the DEFAULT
     /// user id so a caller can see what it would sign as, but holds no secret
     /// key.) A signer that actually signs is built from a key through the
     /// family module - [`crate::classic`], `crate::pq`, `crate::sm` - which
