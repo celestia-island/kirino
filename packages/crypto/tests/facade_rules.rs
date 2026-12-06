@@ -343,3 +343,25 @@ fn the_sm2_kex_stub_never_answers() {
         .generate_with(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng))
         .is_err());
 }
+
+/// A low-order peer point produces an all-zero shared secret, and `agree`
+/// refuses it: proceeding would hand both sides a secret the attacker knows
+/// (RFC 7748 §6.1's caution). The peer bytes here are the canonical all-zero
+/// public key, which is one of the eight low-order points and the only one an
+/// attacker can pick without knowing the curve.
+///
+/// MUT:agree-accepts-low-order-peers - delete the all-zero check in `agree`
+/// and this goes red.
+#[test]
+fn agree_refuses_a_low_order_peer_point() {
+    use kirino_crypto::Kex as _;
+    let alice_secret = [0x77u8; 32];
+    let low_order_peer = [0u8; 32];
+    let err = kirino_crypto::classic::X25519
+        .agree(&alice_secret, &low_order_peer)
+        .expect_err("a low-order peer must be refused");
+    assert!(
+        err.to_string().contains("low-order"),
+        "the refusal names the cause: {err}"
+    );
+}
