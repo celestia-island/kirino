@@ -37,7 +37,7 @@
 //!
 //! The dependency runs **`kirino-envelope` → `kirino-crypto`**, never the other
 //! way: the envelope's X25519, HKDF-SHA256 and ChaCha20-Poly1305 all come from
-//! this crate's [`crate::classic`] implementations, behind the [`Kex`], [`Kdf`]
+//! this crate's `crate::classic` implementations, behind the [`Kex`], [`Kdf`]
 //! and [`Aead`] traits. The envelope's own bytes did not change in that move —
 //! `kx:v1:` is pinned byte-for-byte by its golden fixtures. A sealed envelope
 //! is three things this crate provides, so the envelope belongs on top of the
