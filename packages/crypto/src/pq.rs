@@ -216,6 +216,11 @@ impl MlDsa65Signer {
 /// implements only under that feature, so the bound pins the FEATURE rather
 /// than the wipe itself. Reading the expanded key's bytes would take
 /// `unsafe`, which this crate forbids - the bound is what stands in for it.
+///
+/// This `Drop` also asserts the wipe's result in place, and stops asserting
+/// while another panic is unwinding. That assertion is a `debug_assert!`: a
+/// release build compiles it out, because there is no test running to see it
+/// fail.
 impl Drop for MlDsa65Signer {
     fn drop(&mut self) {
         self.wipe();
