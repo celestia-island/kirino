@@ -184,7 +184,7 @@ impl MlDsa65Signer {
 
 impl std::fmt::Debug for MlDsa65Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never print the seed: `{:?}` ends up in logs. `debug_never_prints_the_seed`
+        // Never print the seed: `{:?}` ends up in logs. `debug_renders_as_the_type_name_only`
         // is what holds this line to that.
         f.debug_struct("MlDsa65Signer").finish_non_exhaustive()
     }
@@ -494,6 +494,10 @@ mod zeroize_tests {
     fn debug_renders_as_the_type_name_only() {
         let signer = MlDsa65Signer::from_seed(&[0xA5; SEED_LEN]).unwrap();
         assert_eq!(format!("{signer:?}"), "MlDsa65Signer { .. }");
+        // And the alternate form, which an impl can branch on separately:
+        // `f.alternate()` lets a `Debug` print one thing for `{:?}` and
+        // another (multi-line) for `{:#?}`. Both must be the type alone.
+        assert_eq!(format!("{signer:#?}"), "MlDsa65Signer { .. }");
     }
 
     /// `ml-dsa`'s expanded key clears itself on drop, which it does only with
