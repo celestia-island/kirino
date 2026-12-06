@@ -258,9 +258,80 @@ fn derive_key(
 /// and the reason no nonce needs to be transmitted.
 pub fn seal(plaintext: &[u8], recipient: &Recipient) -> Result<Vec<u8>, EnvelopeError> {
     let ephemeral = EphemeralSecret::random_from_rng(&mut rand::rng());
+    seal_with(plaintext, recipient, ephemeral)
+}
+
+/// Seal with a caller-chosen ephemeral secret (the X25519 scalar).
+///
+/// Split out of [`seal`] so the golden fixtures can pin bytes: a seal is a
+/// function of `(plaintext, recipient, ephemeral)` and nothing else, so a
+/// seed drawn from a constant reproduces a seal exactly. `rand`'s generator is
+/// the only thing [`seal`] adds on top — the same way `seal` draws its bytes.
+/// Test-only — a production caller must never pick its own ephemeral, because
+/// the whole construction rests on it being fresh per seal and never reused.
+#[cfg(test)]
+pub(crate) fn seal_with_ephemeral(
+    plaintext: &[u8],
+    recipient: &Recipient,
+    ephemeral_seed: [u8; 32],
+) -> Result<Vec<u8>, EnvelopeError> {
+    // `EphemeralSecret` has no `From<[u8; 32]>` — deliberately, to make a
+    // secret that is not fresh from the RNG unrepresentable. Reach it through
+    // the RNG instead: a seedable generator over the seed feeds the same
+    // `random_from_rng` production uses, so the fixture runs the production
+    // path with a fixed draw rather than a second construction that would have
+    // to be kept in step with it (a split that did diverge was caught this
+    // way: clamping the seed as a public key yields a different ephemeral).
+    //
+    // `Xoshiro256PlusPlus` is named explicitly rather than `StdRng`: `rand`
+    // reserves the right to change `StdRng`'s algorithm, and a fixture has to
+    // survive a dependency bump. It is not a CSPRNG; `FixtureRng` below
+    // declares it crypto because `EphemeralSecret` insists on one — safe here
+    // because the seed is a constant in a test, never a secret.
+    use rand::SeedableRng as _;
+
+    /// A seeded generator wrapped so `EphemeralSecret` will draw from it.
+    struct FixtureRng(rand::rngs::Xoshiro256PlusPlus);
+
+    impl rand::TryRng for FixtureRng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            rand::TryRng::try_next_u32(&mut self.0)
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            rand::TryRng::try_next_u64(&mut self.0)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            rand::TryRng::try_fill_bytes(&mut self.0, dst)
+        }
+    }
+
+    // Declared explicitly: `rand_core 0.10` blankets `TryCryptoRng` over
+    // `DerefMut` only, so an infallible `TryRng` does not inherit it.
+    impl rand::TryCryptoRng for FixtureRng {}
+
+    let mut rng = FixtureRng(rand::rngs::Xoshiro256PlusPlus::from_seed(ephemeral_seed));
+    let ephemeral = EphemeralSecret::random_from_rng(&mut rng);
+    seal_with(plaintext, recipient, ephemeral)
+}
+
+fn seal_with(
+    plaintext: &[u8],
+    recipient: &Recipient,
+    ephemeral: EphemeralSecret,
+) -> Result<Vec<u8>, EnvelopeError> {
     let ephemeral_pk = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient.0);
-    let mut key = derive_key(&shared, &ephemeral_pk)?;
+    seal_with_shared(plaintext, &ephemeral_pk, &shared)
+}
+
+/// The part of a seal after the key exchange: derive, encrypt, prefix.
+fn seal_with_shared(
+    plaintext: &[u8],
+    ephemeral_pk: &PublicKey,
+    shared: &x25519_dalek::SharedSecret,
+) -> Result<Vec<u8>, EnvelopeError> {
+    let mut key = derive_key(shared, ephemeral_pk)?;
     let cipher = ChaCha20Poly1305::new(&key);
     // The cipher owns its key schedule from here; the `Key` copy is ours.
     key.as_mut_slice().zeroize();
@@ -315,10 +386,16 @@ mod text {
     /// Seal a UTF-8 value to the `kx:v1:` text envelope.
     pub fn seal_text(plaintext: &str, recipient: &Recipient) -> Result<String, EnvelopeError> {
         let binary = seal(plaintext.as_bytes(), recipient)?;
-        Ok(format!(
+        Ok(seal_text_of(&binary))
+    }
+
+    /// The `kx:v1:` text form of an already-sealed binary.
+    #[must_use]
+    pub fn seal_text_of(binary: &[u8]) -> String {
+        format!(
             "{ENVELOPE_PREFIX}{}",
             base64::engine::general_purpose::STANDARD.encode(binary)
-        ))
+        )
     }
 
     /// Open a `kx:v1:` text envelope. A version other than `v1` is
@@ -338,6 +415,18 @@ mod text {
 
 #[cfg(feature = "base64")]
 pub use text::{is_sealed, open_text, seal_text};
+
+/// The `kx:v1:` text form of an already-sealed binary.
+///
+/// The same formatting [`seal_text`] applies, split out so the golden fixtures
+/// can pin the text off a deterministic seal. Public for the same reason:
+/// the text shape is the family's wire format (kirino-config stores it in a
+/// TOML value), not an internal detail of one function.
+#[cfg(feature = "base64")]
+#[must_use]
+pub fn seal_text_of(binary: &[u8]) -> String {
+    text::seal_text_of(binary)
+}
 
 /// Read a whole file that is a binary seal (the `<service>.toml.kx` shape).
 pub fn open_file(path: &std::path::Path, identity: &Identity) -> Result<Vec<u8>, EnvelopeError> {
@@ -373,6 +462,165 @@ mod tests {
         // graph does not enable), which is why `seal`/`open` clear their copy
         // by hand through `as_mut_slice` after handing it to the cipher.
         assert_zeroize_on_drop::<ChaCha20Poly1305>();
+    }
+
+    /// The `kx:v1:` wire format, pinned byte for byte.
+    ///
+    /// Each entry is a [`Golden`]. A seal is a function of `(payload, recipient,
+    /// ephemeral)` and nothing else, so these bytes are reproducible by any
+    /// implementation of the construction — which is the point: this crate is
+    /// moving onto the `kirino-crypto` facade, and the migration must not
+    /// change one byte of what is already on disk in a deployed
+    /// `*.toml.kx` / `kx:v1:` value.
+    ///
+    /// The `cross` column is the group's ordinal, kept in the row so a
+    /// future extension that folds it into the derivation input has it
+    /// pinned. The payload lengths cover the three shapes an AEAD cares
+    /// about: a short payload (one block), the empty payload (tag only), and
+    /// a payload spanning several cipher blocks.
+    ///
+    /// The digest is SHA-256 rather than a hand-copy of the whole seal: the
+    /// fixture stays readable, and a single flipped bit in any of the 48-128
+    /// seal bytes still fails the comparison.
+    /// One pinned row: name, ordinal, ephemeral seed, payload, digest of the
+    /// binary seal, and the `kx:v1:` text.
+    struct Golden {
+        name: &'static str,
+        cross: u8,
+        seed: [u8; 32],
+        payload: &'static [u8],
+        sha256: &'static str,
+        text: &'static str,
+    }
+
+    const GOLDEN: [Golden; 3] = [
+        Golden {
+            name: "short",
+            cross: 0,
+            seed: [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf
+            ],
+            payload: b"hunter2",
+            sha256: "d8414fe16117f8228aad30a7a79950bc850bb01332187274d24110955e301a50",
+            text: "kx:v1:AbPHkBoiIWKYnalBzhpR0edDxEMmmnpeZPDpm0Yzq0JlCIlsbopiADauflK+UL6oAuGfm5VElg==",
+        },
+        Golden {
+            name: "empty",
+            cross: 0,
+            seed: [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf
+            ],
+            payload: b"",
+            sha256: "d2fcba49ffc21a4d7cc0100f82387eb30eda750cf3ee4ada9b0fd0433d08e047",
+            text: "kx:v1:AbPHkBoiIWKYnalBzhpR0edDxEMmmnpeZPDpm0Yzq0Kln/Hur2r7yAti7G7UwebM",
+        },
+        Golden {
+            name: "cross-block",
+            cross: 0,
+            seed: [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf
+            ],
+            payload: b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f",
+            sha256: "e0573e1aadccab00d980b43bfc96ffb1c3e4b46c005ec4193411fe413c6d4bb6",
+            text: "kx:v1:AbPHkBoiIWKYnalBzhpR0edDxEMmmnpeZPDpm0Yzq0INfOUbD/1WrAxx303J4p45Ob8viiXQ/Z9ITU81q9LWRwipsy2V5bsBp8iyGi43grRNlLbb8M/nphFo6xZogK9hw0fLr3i3MjnWPNXe1mTOxU3OehZjCur635K4sLrRWlE=",
+        },
+    ];
+
+    /// The fixture identity: scalar `00 01 02 … 1f`.
+    ///
+    /// The scalar is passed BY VALUE on purpose: `Identity::from_bytes` clears
+    /// the array it was handed, which is the caller's copy — a shared constant
+    /// would be zeroed by the first call.
+    fn golden_identity() -> Identity {
+        let scalar: [u8; 32] = core::array::from_fn(|i| i as u8);
+        Identity::from_bytes(scalar)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The seal bytes, the digest over them, and the `kx:v1:` text must all
+    /// still match after the move onto the facade.
+    #[test]
+    fn the_kx_v1_bytes_are_pinned() {
+        let id = golden_identity();
+        let recipient = Recipient::from_identity(&id);
+        for row in GOLDEN {
+            let Golden {
+                name,
+                cross,
+                seed,
+                payload,
+                sha256: want_sha,
+                text: want_text,
+            } = row;
+            assert_eq!(
+                cross, 0,
+                "{name}: fixture input, kept beside the seed it mirrors"
+            );
+            let sealed = seal_with_ephemeral(payload, &recipient, seed).expect("seal");
+            assert_eq!(
+                sha256_hex(&sealed),
+                want_sha,
+                "{name}: the binary seal changed - kx:v1: on disk would no longer open"
+            );
+            // The bytes really do open, to the payload they were made for.
+            assert_eq!(open(&sealed, &id).expect("open"), payload, "{name}");
+            // ...and their text form is unchanged, both directions (the text
+            // layer is behind `base64`, which this crate may be built without).
+            #[cfg(feature = "base64")]
+            {
+                assert_eq!(
+                    seal_text_of(&sealed),
+                    want_text,
+                    "{name}: the kx:v1: text changed"
+                );
+                let opened = open_text(want_text, &id).expect("open_text");
+                assert_eq!(opened.as_bytes(), payload, "{name}: text round trip");
+            }
+            // `text` is only read under the gate above; silence the unused
+            // binding in a build without the text layer.
+            #[cfg(not(feature = "base64"))]
+            let _ = want_text;
+        }
+    }
+
+    /// The fixtures must distinguish recipients: the SAME fixture ciphertext
+    /// opened by any other identity is a decryption failure, not merely
+    /// different plaintext. Without this, a key-derivation bug that ignored
+    /// the recipient entirely would still pass the byte pin above.
+    #[test]
+    fn the_golden_seals_do_not_open_for_another_identity() {
+        let Golden {
+            seed,
+            payload,
+            sha256: sha,
+            text,
+            ..
+        } = GOLDEN[0];
+        let sealed =
+            seal_with_ephemeral(payload, &Recipient::from_identity(&golden_identity()), seed)
+                .expect("seal");
+        assert_eq!(sha256_hex(&sealed), sha);
+        let stranger = Identity::generate();
+        assert_ne!(stranger.public(), golden_identity().public());
+        assert!(matches!(
+            open(&sealed, &stranger),
+            Err(EnvelopeError::Decrypt)
+        ));
+        #[cfg(feature = "base64")]
+        assert!(matches!(
+            open_text(text, &stranger),
+            Err(EnvelopeError::Decrypt)
+        ));
+        // `text` is only read under the gate above.
+        #[cfg(not(feature = "base64"))]
+        let _ = text;
     }
 
     #[test]
