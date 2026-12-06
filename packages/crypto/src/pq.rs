@@ -491,7 +491,9 @@ mod zeroize_tests {
     #[test]
     fn debug_never_prints_the_seed() {
         let signer = MlDsa65Signer::from_seed(&[0xEE; SEED_LEN]).unwrap();
-        let rendered = format!("{signer:?}");
+        // Lower-cased before the search: an upper-case hex formatter emits
+        // `EE`, which neither of the lower-case probes would find.
+        let rendered = format!("{signer:?}").to_ascii_lowercase();
         assert!(
             !rendered.contains("ee"),
             "hex form of the seed leaked: {rendered}"
@@ -501,7 +503,7 @@ mod zeroize_tests {
             "decimal form of the seed leaked: {rendered}"
         );
         assert!(
-            rendered.contains("MlDsa65Signer"),
+            rendered.contains("mldsa65signer"),
             "still names the type: {rendered}"
         );
     }
