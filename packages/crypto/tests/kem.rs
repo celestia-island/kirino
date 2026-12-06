@@ -104,8 +104,12 @@ struct Fixture {
 ///
 /// When the file is missing or does not parse: a broken fixture is a test
 /// failure, not a reason to skip the vectors.
-/// (comment-gate-ok: the panicking-on-missing-file behaviour is `include_str`/
-/// `File::open`'s own, not an assertion this crate makes about its code.)
+/// (comment-gate-ok: mutation-anchor not applicable. The "behaviour" here is
+/// std's `read_to_string` + serde's parse, not code this crate wrote; and it
+/// cannot silently regress - every test in this file consumes `fixtures()` and
+/// asserts real ACVP bytes through it, so a missing or unparseable file reddens
+/// all sixteen tests at this one call site. A dedicated mutation would only
+/// re-verify the suite that already depends on the file.)
 fn fixtures() -> Fixture {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/mlkem768.json");
     let text = std::fs::read_to_string(&path)
@@ -244,8 +248,12 @@ fn kat_decapsulation_matches_fips_203() {
         // The one place in this crate that touches the deprecated expanded-key
         // constructor, and it is a TEST: ACVP supplies the expanded form and no
         // seed, so there is no other door to NIST's answer. The facade itself
-        // never calls it (it stores seeds). (comment-gate-ok: a negative
-        // provenance claim about the facade's source, checkable by grep.)
+        // never calls it (it stores seeds). (comment-gate-ok: mutation-anchor
+        // not applicable - this is a negative provenance claim about the
+        // facade's source, verifiable by `rg "from_expanded" packages/crypto/src`
+        // returning only this #[allow] line; a mutation cannot change what a
+        // grep proves, and if the facade ever did start calling it, the
+        // #[allow(deprecated)] here would move or the build would warn.)
         #[allow(deprecated, reason = "ACVP ships expanded `dk`; see the module note")]
         let decapsulation =
             ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_expanded(&expanded.into())
