@@ -23,9 +23,9 @@
 use zeroize::Zeroize;
 
 use crate::alg::{
-    Aead, AlgId, Digest, Error, Kex, Mac, PasswordHash, Result, SigEncoding, Signer, Verifier,
-    AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, HASH_SHA1, HASH_SHA2_256, KEX_X25519, MAC_HMAC_SHA1,
-    MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519,
+    Aead, AlgId, Digest, Error, Kdf, Kex, Mac, PasswordHash, Result, SigEncoding, Signer, Verifier,
+    AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, HASH_SHA1, HASH_SHA2_256, KDF_HKDF_SHA256, KEX_X25519,
+    MAC_HMAC_SHA1, MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519,
 };
 
 // --- hash -----------------------------------------------------------------
@@ -450,6 +450,16 @@ impl EcdsaP256Verifier {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct X25519;
 
+/// The key pair for a 32-byte scalar: dalek clamps inside `StaticSecret::from`
+/// and `PublicKey::from(&secret)`, and both [`Kex::generate`] and
+/// [`Kex::generate_with`] go through here so the two cannot clamp differently.
+fn keypair_from_scalar(mut bytes: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let secret = x25519_dalek::StaticSecret::from(bytes);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    bytes.zeroize();
+    Ok((secret.to_bytes().to_vec(), public.to_bytes().to_vec()))
+}
+
 impl Kex for X25519 {
     fn alg(&self) -> AlgId {
         KEX_X25519
@@ -458,10 +468,17 @@ impl Kex for X25519 {
     fn generate(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut bytes = [0u8; 32];
         crate::random::fill(&mut bytes)?;
-        let secret = x25519_dalek::StaticSecret::from(bytes);
-        let public = x25519_dalek::PublicKey::from(&secret);
+        let pair = keypair_from_scalar(bytes);
         bytes.zeroize();
-        Ok((secret.to_bytes().to_vec(), public.to_bytes().to_vec()))
+        pair
+    }
+
+    fn generate_with(&self, rng: &mut dyn crate::alg::Rng) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        let pair = keypair_from_scalar(bytes);
+        bytes.zeroize();
+        pair
     }
 
     fn public_key(&self, secret: &[u8]) -> Result<Vec<u8>> {
@@ -495,6 +512,56 @@ impl Kex for X25519 {
 
     fn key_len(&self) -> usize {
         32
+    }
+}
+
+// --- key derivation -------------------------------------------------------
+
+/// HKDF-SHA256 (RFC 5869).
+///
+/// The two steps are one method here. [`Kdf::derive`] runs extract (salt, IKM
+/// → PRK) and expand (PRK, info → OKM) in one call because that is how every
+/// caller in the family uses it — a PRK that escapes the call is a value the
+/// caller has to decide what to do with, and the answer is always "nothing".
+///
+/// `salt = None` maps to HKDF's "no salt" form, which RFC 5869 §2.2 defines as
+/// a zero-filled string of HashLen bytes — not as an empty salt, which is a
+/// different HMAC key. The distinction is the caller's to state, so it is a
+/// parameter rather than a convention.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkdfSha256;
+
+impl HkdfSha256 {
+    /// The underlying hash's output length: 32.
+    pub const HASH_LEN: usize = 32;
+    /// The most this KDF can produce: 255 blocks of `HASH_LEN` (RFC 5869 §2.3).
+    pub const MAX_OKM_LEN: usize = 255 * Self::HASH_LEN;
+}
+
+impl Kdf for HkdfSha256 {
+    fn alg(&self) -> AlgId {
+        KDF_HKDF_SHA256
+    }
+
+    fn derive(
+        &self,
+        okm_len: usize,
+        salt: Option<&[u8]>,
+        ikm: &[u8],
+        info: &[u8],
+    ) -> Result<Vec<u8>> {
+        if okm_len > Self::MAX_OKM_LEN {
+            return Err(Error::length("HKDF output", Self::MAX_OKM_LEN, okm_len));
+        }
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(salt, ikm);
+        let mut okm = vec![0u8; okm_len];
+        hk.expand(info, &mut okm)
+            .map_err(|_| Error::length("HKDF output", Self::MAX_OKM_LEN, okm_len))?;
+        Ok(okm)
+    }
+
+    fn max_output_len(&self) -> usize {
+        Self::MAX_OKM_LEN
     }
 }
 
@@ -800,6 +867,98 @@ mod tests {
             hex::encode(&s1),
             "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
         );
+    }
+
+    /// RFC 5869 Appendix A.1 (SHA-256, the full basic vector): IKM `0b`×22,
+    /// salt `000102…0c`, info `f0f1…f9`, L = 42. Both the OKM and the
+    /// intermediate PRK are pinned, so extract and expand are each checked —
+    /// an implementation that got expand right but ignored the salt still
+    /// produces *an* OKM, just not this one.
+    #[test]
+    fn hkdf_sha256_rfc5869_a1() {
+        let ikm = [0x0bu8; 22];
+        let salt = hex::decode("000102030405060708090a0b0c").unwrap();
+        let info = hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap();
+
+        let okm = HkdfSha256
+            .derive(42, Some(&salt), &ikm, &info)
+            .expect("derive");
+        assert_eq!(
+            hex::encode(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a\
+             2d2d0a90cf1a5a4c5db02d56ecc4c5bf\
+             34007208d5b887185865"
+        );
+
+        // The PRK is a fact of the construction, not an internal: RFC 5869
+        // publishes it, so it is checked through the same crate the facade
+        // wraps rather than assumed.
+        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&salt), &ikm);
+        assert_eq!(
+            hex::encode(prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+        assert_eq!(HkdfSha256.max_output_len(), 255 * 32);
+    }
+
+    /// RFC 5869 A.2: a long input, so extract has to compress more than one
+    /// block and expand crosses several. A.3 (zero salt) is the `salt = None`
+    /// form — the whole point of the `Option` being in the signature.
+    #[test]
+    fn hkdf_sha256_rfc5869_a2_and_a3() {
+        let ikm: Vec<u8> = (0x00..=0x4f).collect();
+        let salt: Vec<u8> = (0x60..=0xaf).collect();
+        let info: Vec<u8> = (0xb0..=0xff).collect();
+        let okm = HkdfSha256
+            .derive(82, Some(&salt), &ikm, &info)
+            .expect("derive");
+        assert_eq!(
+            hex::encode(&okm),
+            "b11e398dc80327a1c8e7f78c596a4934\
+             4f012eda2d4efad8a050cc4c19afa97c\
+             59045a99cac7827271cb41c65e590e09\
+             da3275600c2f09b8367793a9aca3db71\
+             cc30c58179ec3e87c14c01d5c1f3434f\
+             1d87"
+        );
+
+        // A.3: salt = none, info = none, L = 42 — over the SHORT IKM of A.1,
+        // not A.2's. (RFC 5869 §A.3: IKM is 0b×22.) Using A.2's IKM here
+        // yields a different, equally valid derivation — which is why the
+        // vector is checked rather than reasoned about.
+        let okm = HkdfSha256
+            .derive(42, None, &[0x0bu8; 22], b"")
+            .expect("derive");
+        assert_eq!(
+            hex::encode(&okm),
+            "8da4e775a563c18f715f802a063c5a31\
+             b8a11f5c5ee1879ec3454e5f3c738d2d\
+             9d201395faa4b61a96c8"
+        );
+    }
+
+    /// The length ceiling is enforced, not silently truncated or padded: an
+    /// over-long request must be an error a caller has to handle.
+    #[test]
+    fn hkdf_output_length_is_checked() {
+        assert!(matches!(
+            HkdfSha256.derive(255 * 32 + 1, None, b"ikm", b"info"),
+            Err(Error::InvalidLength {
+                what: "HKDF output",
+                expected: 8160,
+                actual: 8161
+            })
+        ));
+        // The ceiling itself is allowed (255 blocks is the format's limit).
+        assert_eq!(
+            HkdfSha256
+                .derive(255 * 32, None, b"ikm", b"")
+                .unwrap()
+                .len(),
+            8160
+        );
+        // Zero output is a legal (and empty) derivation.
+        assert!(HkdfSha256.derive(0, None, b"ikm", b"").unwrap().is_empty());
     }
 
     /// The family profile: a hash made here verifies with the same parameters

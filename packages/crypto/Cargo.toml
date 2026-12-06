@@ -28,15 +28,29 @@ zeroize = { version = "^1", optional = true }
 sha2 = { version = "^0.11", optional = true }
 sha1 = { version = "^0.11", optional = true }
 hmac = { version = "^0.13", optional = true }
+# HKDF (RFC 5869). Already in the workspace graph: it was the envelope's own
+# dependency, and the envelope now reaches it through this crate instead.
+hkdf = { version = "^0.13", optional = true }
 chacha20poly1305 = { version = "^0.11", features = ["zeroize"], optional = true }
 ed25519-dalek = { version = "^3", optional = true }
 p256 = { version = "^0.14", features = ["ecdsa"], optional = true }
 x25519-dalek = { version = "^3", features = ["static_secrets"], optional = true }
 argon2 = { version = "^0.5", optional = true }
 # OS randomness. `getrandom` is the crate `rand_core` itself is built on,
-# so this adds no new supply chain; the `sys_rng` feature is what exposes the
-# `SysRng` type over `rand_core 0.10` (the line the rest of the tree uses).
-getrandom = { version = "^0.4", features = ["sys_rng"], optional = true }
+# so this adds no new supply chain.
+#
+# NOT optional, on purpose: `alg` names `rand_core::Rng` (re-exported through
+# `getrandom`) as the interface `Kex::generate_with` accepts, and that must
+# hold in every feature combination — including `--no-default-features`, where
+# an `optional` crate is not in scope at all. Non-optionality is what keeps
+# `Rng` resolvable everywhere; a review measured that flipping it back to
+# `optional` breaks the bare build (`E0433`) even with `sys_rng` on. The
+# `sys_rng` feature exposes the `SysRng` type over `rand_core 0.10`, the line
+# the rest of the tree uses — and what the facade-rules tests draw through.
+# (`default-features = false` would keep the OS-level `std` support off for
+# callers that bring their own, though within this workspace another crate's
+# getrandom usually unifies the default back on.)
+getrandom = { version = "^0.4", default-features = false, features = ["sys_rng"] }
 
 # AES-256-GCM. `aes-gcm` is declared with `default-features = false`: the
 # default set would pull `aes` (the AES *block* cipher's non-hardware path) and
@@ -97,12 +111,12 @@ classic = [
     "dep:sha2",
     "dep:sha1",
     "dep:hmac",
+    "dep:hkdf",
     "dep:chacha20poly1305",
     "dep:ed25519-dalek",
     "dep:p256",
     "dep:x25519-dalek",
     "dep:argon2",
-    "dep:getrandom",
     "dep:aes-gcm",
 ]
 # SM2/SM3/SM4. Default off: a consumer that does not need ShangMi carries none
@@ -113,7 +127,6 @@ classic = [
 sm = [
     "dep:zeroize",
     "dep:hmac",
-    "dep:getrandom",
     "dep:sm2",
     "dep:sm3",
     "dep:sm4",
@@ -136,6 +149,5 @@ pq = [
     # borrowing them from `classic`: `--no-default-features --features pq`
     # must build on its own.
     "dep:zeroize",
-    "dep:getrandom",
 ]
 full = ["classic", "sm", "pq"]

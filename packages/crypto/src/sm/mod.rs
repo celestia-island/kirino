@@ -607,6 +607,16 @@ impl Kex for Sm2Kex {
         Err(Error::Unsupported(SM2_KEX_ABSENT))
     }
 
+    /// Absent for the same reason [`generate`](Kex::generate) is: there is no
+    /// key exchange to draw a key for.
+    // Pinned by `the_sm2_kex_stub_never_answers` in the facade rules, which
+    // drives this through a one-line `Rng` stand-in. The registry refuses
+    // `KEX_SM2` before the type is reachable; this is the second layer behind
+    // that refusal.
+    fn generate_with(&self, _rng: &mut dyn crate::alg::Rng) -> Result<(Vec<u8>, Vec<u8>)> {
+        Err(Error::Unsupported(SM2_KEX_ABSENT))
+    }
+
     fn public_key(&self, _secret: &[u8]) -> Result<Vec<u8>> {
         Err(Error::Unsupported(SM2_KEX_ABSENT))
     }

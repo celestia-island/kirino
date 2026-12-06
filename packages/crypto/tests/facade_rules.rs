@@ -329,3 +329,40 @@ fn sm_accessors_are_none_without_the_sm_feature() {
         assert!(StaticRegistry.signer(SIG_SM2_SM3).is_none());
     }
 }
+
+/// The SM2 KEX is a stub that answers `Unsupported` — never a key pair.
+///
+/// MUT:sm2-kex-answers - make `generate_with` return a pair and this goes
+/// red.
+#[cfg(all(feature = "sm", feature = "classic"))]
+#[test]
+fn the_sm2_kex_stub_never_answers() {
+    use kirino_crypto::sm::Sm2Kex;
+    use kirino_crypto::Kex as _;
+    assert!(Sm2Kex
+        .generate_with(&mut getrandom::rand_core::UnwrapErr(getrandom::SysRng))
+        .is_err());
+}
+
+/// A low-order peer point produces an all-zero shared secret, and `agree`
+/// refuses it: proceeding would hand both sides a secret the attacker knows
+/// (RFC 7748 §6.1's caution). The peer bytes here are the canonical all-zero
+/// public key. RFC 7748 names the small-order points; the all-zero key is the
+/// one an attacker can pick without knowing anything about the curve, and it
+/// maps every scalar to the identity.
+///
+/// MUT:agree-accepts-low-order-peers - delete the all-zero check in `agree`
+/// and this goes red.
+#[test]
+fn agree_refuses_a_low_order_peer_point() {
+    use kirino_crypto::Kex as _;
+    let alice_secret = [0x77u8; 32];
+    let low_order_peer = [0u8; 32];
+    let err = kirino_crypto::classic::X25519
+        .agree(&alice_secret, &low_order_peer)
+        .expect_err("a low-order peer must be refused");
+    assert!(
+        err.to_string().contains("low-order"),
+        "the refusal names the cause: {err}"
+    );
+}

@@ -6,7 +6,7 @@
 //!
 //! | family | feature | status in this release |
 //! |---|---|---|
-//! | classical — SHA-2/SHA-1, HMAC, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
+//! | classical — SHA-2/SHA-1, HMAC, HKDF-SHA256, AES-256-GCM, ChaCha20-Poly1305, Ed25519, ECDSA P-256, X25519, Argon2id | `classic` (default) | implemented |
 //! | ShangMi — SM2 (signature + public-key encryption), SM3, SM4 (GCM, CBC-ETM, CTR) | `sm` (off by default) | implemented |
 //! | post-quantum — ML-DSA-65 | `pq` (off by default) | implemented |
 //! | post-quantum — ML-KEM-768/1024 | — | identifiers only |
@@ -35,15 +35,14 @@
 //!
 //! # Relationship to `kirino-envelope`
 //!
-//! Today there is **no edge in either direction**: `kirino-envelope` carries
-//! its own `X25519 + KDF + AEAD` and does not use this crate. The intended
-//! direction is `kirino-envelope` → `kirino-crypto`, never the other way - a
-//! sealed envelope is three things this crate provides, so the envelope belongs
-//! on top of the facade, and the reverse would make the primitive layer depend
-//! on a wire format. Moving it here is a later, separate change: it must first
-//! pin the existing `kx:v1:` bytes as a fixture, since the migration has to be
-//! byte-for-byte. Until then this crate's only in-workspace consumer is its own
-//! test suite.
+//! The dependency runs **`kirino-envelope` → `kirino-crypto`**, never the other
+//! way: the envelope's X25519, HKDF-SHA256 and ChaCha20-Poly1305 all come from
+//! this crate's `crate::classic` implementations, behind the [`Kex`], [`Kdf`]
+//! and [`Aead`] traits. The envelope's own bytes did not change in that move —
+//! `kx:v1:` is pinned byte-for-byte by its golden fixtures. A sealed envelope
+//! is three things this crate provides, so the envelope belongs on top of the
+//! facade; the reverse would make the primitive layer depend on a wire format,
+//! which is the inversion that makes a facade unmaintainable.
 //!
 //! # Naming conventions used in the docs
 //!
@@ -77,10 +76,11 @@ pub use zeroize;
 pub mod sm;
 
 pub use alg::{
-    Aead, AeadStrength, AlgId, Digest, Error, Kem, Kex, Mac, PasswordHash, Result, SigEncoding,
-    Signer, Sm2PkeMode, Verifier, AEAD_AES256_GCM, AEAD_CHACHA20POLY1305, AEAD_SM4_CBC_ETM,
-    AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SHA1, HASH_SHA2_256, HASH_SM3, KEM_ML_KEM_1024,
-    KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1, MAC_HMAC_SHA256, PASSWORD_ARGON2ID,
-    SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65, SIG_SM2_SM3,
+    Aead, AeadStrength, AlgId, Digest, Error, Kdf, Kem, Kex, Mac, PasswordHash, Result,
+    SigEncoding, Signer, Sm2PkeMode, Verifier, AEAD_AES256_GCM, AEAD_CHACHA20POLY1305,
+    AEAD_SM4_CBC_ETM, AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SHA1, HASH_SHA2_256, HASH_SM3,
+    KDF_HKDF_SHA256, KEM_ML_KEM_1024, KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1,
+    MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65,
+    SIG_SM2_SM3,
 };
 pub use registry::{pq_slots, Registry, StaticRegistry};
