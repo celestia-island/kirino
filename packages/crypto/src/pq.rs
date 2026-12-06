@@ -230,8 +230,12 @@ impl Drop for MlDsa65Signer {
         // partial clear) that no test could see from outside. Compiled out in
         // release (`debug_assert!`), where the check would cost and no test
         // is running anyway.
+        // Guarded on `panicking` because this runs inside a destructor: a
+        // second panic while one is already unwinding aborts the process
+        // instead of failing a test, which would take the whole binary's
+        // remaining tests with it and hide the failure being reported.
         debug_assert!(
-            self.seed.iter().all(|b| *b == 0),
+            std::thread::panicking() || self.seed.iter().all(|b| *b == 0),
             "Drop left the seed intact: {:02x?}",
             self.seed
         );
