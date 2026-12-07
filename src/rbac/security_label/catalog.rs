@@ -138,7 +138,7 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
         "workspace.grant",
         DataLabel::Restricted,
         MANAGED_BY,
-        "业务组/工作区管理",
+        "业务组成员的角色授出",
     ),
     (
         // The one object that is both: an API key is data whose disclosure is
@@ -163,16 +163,16 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
 /// migration moves the NAME, never the protection.
 const MIGRATION_ROWS: [(&str, DataLabel, CapabilityTier, &str); 2] = [
     (
-        // Hosts that still gate the group-membership write by this name keep
-        // their protection until slice E re-gates them onto `workspace.grant`.
+        // Keeps this key in the table while hosts still spell it: dropping the
+        // row would let `label_of_path` answer unmarked for a name the
+        // security-label model still tracks.
         "workspace.manage",
         DataLabel::Restricted,
         MANAGED_BY,
-        "迁移期：组管理（原替代行）",
+        "迁移期：组成员管理（原替代叶）",
     ),
     (
-        // Hosts that still gate the provider write by this name keep their
-        // protection until slice E re-gates them onto `provider.api_key`.
+        // Same: keeps the key in the table while hosts still spell it.
         "provider.update",
         DataLabel::Restricted,
         KEY_MATERIAL,

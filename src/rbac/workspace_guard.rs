@@ -271,19 +271,21 @@ where
 ///
 /// # Why the workspace points are matched exactly, not by prefix
 ///
-/// This used to exclude Operator on `starts_with("workspace.manage")`. A
-/// prefix was safe only while `workspace.manage` was the last leaf in its
-/// domain; a *sibling* leaf — `workspace.grant`, giving a group member a
-/// role — does not start with that prefix, so the prefix form would have
-/// silently handed the role-granting authority to every Operator. Granting
-/// a role is the authority the workspace role model exists to fence off, so
-/// the exclusion is now an exact-match list of Owner-only points, and the
-/// tests `operator_cannot_manage`, `operator_cannot_grant_roles` and
-/// `owner_only_points_are_not_reachable_by_operator` pin it.
+/// Operator is excluded from an exact-match list of Owner-only workspace
+/// points: `workspace.manage` (administering the group) and `workspace.grant`
+/// (giving a member a role — the authority the workspace role model exists to
+/// fence off). An earlier form excluded Operator by the prefix
+/// `starts_with("workspace.manage")`, which was safe only while that was the
+/// last leaf in its domain; a sibling leaf does not start with that prefix, so
+/// the prefix form would have handed the role-granting authority to every
+/// Operator. The tests `operator_cannot_manage`, `operator_cannot_grant_roles`
+/// and `owner_only_points_are_not_reachable_by_operator` pin the list.
 ///
-/// The exact name lists above and their basis are to be confirmed with
-/// security review -- they are the deciding factor for every workspace
-/// check, and they are not derived from any registry the crate ships.
+/// `workspace.create` is deliberately not excluded: creating a workspace is
+/// not an escalation. The exact name lists above and their basis are to be
+/// confirmed with security review -- they are the deciding factor for every
+/// workspace check, and they are not derived from any registry the crate
+/// ships.
 fn role_can<P: ScopedPermission>(role: WorkspaceRole, perm: &P) -> bool {
     /// The workspace points reserved to `Owner`.
     ///
