@@ -30,38 +30,34 @@
 //! the first is the designed default and must never deny a route the platform
 //! has not marked, and the second is a defect and must never permit one.
 //!
-//! # Two of the three objects are substitutes
+//! # Each row is the decision's own name
 //!
-//! The decision named "the business-group role write" and "the
-//! `provider.api_key` write". The closed vocabulary (`Permission` in
-//! `permission.rs`) has `Workspace(List, Create, Manage)` and
-//! `Provider(List, Create, Update, Delete, Use)` and no leaf named for
-//! either object. The table uses the nearest leaf each vocabulary offers, and
-//! says what the substitute stands for:
+//! The three objects are marked under the names the decision gave them, and
+//! each of those names is a leaf of the closed vocabulary (`Permission` in
+//! `permission.rs`):
 //!
-//! | decision's object | row | what the row is |
+//! | decision's object | row |
 //! |---|---|---|
-//! | the business-group role write | `workspace.manage` | the membership write - it decides which members a group's roles apply to, which is the authority the decision is about |
-//! | the `provider.api_key` write | `provider.update` | the provider-management write. The vocabulary has no leaf carrying "key" as an object, and a provider's key is written on its row - which permission gates that write is unverified here, and the row is the nearest leaf rather than a demonstrated mapping |
+//! | the role-granting write | `rbac.manage` |
+//! | the business-group role write | `workspace.grant` |
+//! | the `provider.api_key` write | `provider.api_key` |
 //!
-//! The label values are the decision's; only the names are the vocabulary's.
-//! When a leaf named for the object itself appears, the row moves to it.
-//!
-//! The rows are the right-hand column. `provider.api_key` in this table is the
-//! decision's *name for the object*, not a route this table resolves - spelled
-//! as a path it is unknown here on purpose, and [`label_of_path`] answers
-//! `Err` for it.
+//! `workspace.grant` and `provider.api_key` are newer leaves than the table
+//! that marks them: the domains used to expose no leaf named for either
+//! object, and the two rows stood in with the nearest neighbouring leaf
+//! (`workspace.manage`, the membership write, and `provider.update`, the
+//! provider-management write) until the leaves existed. Nothing about the
+//! labels changed when the rows moved - the label values were always the
+//! decision's. The names are now the decision's too, which is what lets a host
+//! spell the route the way the decision does and have [`label_of_path`]
+//! resolve it instead of rejecting it.
 //!
 //! Through [`label_of`] `Unclassified` is unreachable: the enum is the
 //! vocabulary, and every variant has a row or the unmarked default. Through
 //! [`label_of_path`] it is reachable with any name outside the vocabulary -
-//! and that is not a hypothetical host shape. The two objects the decision
-//! named that have no leaf of their own (above) are reached by *string* in the
-//! host, because the string is where the substitution lives; a host that
-//! spells the route `provider.api_key` rather than `provider.update` lands in
-//! this branch, which is the right answer for a route the table does not
-//! know. `Unclassified` is not a dead arm here - it is what a mis-keyed route
-//! gets.
+//! and that is the intended behaviour for a mis-keyed route, not a hole.
+//! `Unclassified` is not a dead arm here: it is what a route the table cannot
+//! name gets, and it must never be read as "unmarked therefore open".
 
 use std::sync::LazyLock;
 
@@ -136,9 +132,10 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
         "角色授权管理",
     ),
     (
-        // Writing a workspace's membership decides who the workspace's other
-        // authority applies to; it is the group-role write the decision named.
-        "workspace.manage",
+        // Giving a business group's member a role is handing out authority
+        // inside that group - the decision's own leaf for the write, not a
+        // neighbouring management route.
+        "workspace.grant",
         DataLabel::Restricted,
         MANAGED_BY,
         "业务组/工作区管理",
@@ -149,7 +146,7 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
         // its users' behalf (capability axis). Marked on both axes, which is
         // exactly what makes a *read* of it consult the capability axis too —
         // the stricter-of-two rule, expressed as data.
-        "provider.update",
+        "provider.api_key",
         DataLabel::Restricted,
         KEY_MATERIAL,
         "模型提供方密钥写入",
