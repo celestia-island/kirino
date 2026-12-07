@@ -42,7 +42,7 @@
 //! | decision's object | row | what the row is |
 //! |---|---|---|
 //! | the business-group role write | `workspace.manage` | the membership write - it decides which members a group's roles apply to, which is the authority the decision is about |
-//! | the `provider.api_key` write | `provider.update` | the provider-management write. The vocabulary has no leaf carrying "key" as an object, and a provider's key is written on its row - the row is the nearest leaf rather than a demonstrated mapping |
+//! | the `provider.api_key` write | `provider.update` | the provider-management write. The vocabulary has no leaf carrying "key" as an object, and a provider's key is written on its row - which permission gates that write is unverified here, and the row is the nearest leaf rather than a demonstrated mapping |
 //!
 //! The label values are the decision's; only the names are the vocabulary's.
 //! When a leaf named for the object itself appears, the row moves to it.

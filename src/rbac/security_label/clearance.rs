@@ -88,13 +88,13 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 /// token has **no `amr` field at all**, *because nothing was authenticated in
 /// the user sense* (`src/auth/provider/client_auth.rs`) - is close but not the
 /// same: this function takes `&[String]`, so a token with no field has nothing
-/// to pass and cannot reach this branch; what reaches it is an empty list,
+/// to pass and cannot see this shape; what reaches it is an empty list,
 /// and an empty list is read as a password session.
 ///
 /// The tension is kept, deliberately, for soft landing: the common case for an
-/// empty list is a password-only sign-in from a host that predates the claim,
-/// and reading it as anonymous would deny every management route the day this
-/// lands. It is safe by construction here - `clearance_for` takes `&[String]`,
+/// empty list is a pipeline that did not write `amr` (not observed in this
+/// repo, where every login path writes it), and reading it as anonymous would
+/// deny every management route the day this lands. It is safe by construction here - `clearance_for` takes `&[String]`,
 /// and a token with no field has nothing to pass - but not by policy. Slice C
 /// must decide before the gate can refuse, and the options are ordered: a
 /// token with no `amr` field is `client_credentials`; an empty list is a

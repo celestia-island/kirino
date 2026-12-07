@@ -886,8 +886,8 @@ fn the_decisions_own_object_name_is_unclassified_not_allowed() {
 
 /// A hardware-key subject whose *clearance* is below the object's data label is
 /// refused on the data axis — the login proof does not buy reads. This is the
-/// cell the data-axis-only pin above cannot reach: it only walks clearances at
-/// or above the label, where the data and capability rules agree.
+/// cell the data-axis-only pin above cannot reach (it only walks objects whose
+/// capability is above the floor, where the data and capability rules agree).
 ///
 /// MUT:proof-buys-reads (making `judge` skip the data axis for a strong-proof
 /// subject reds this).
