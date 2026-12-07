@@ -80,8 +80,10 @@ use crate::rbac::permission::Permission;
 /// # `Unclassified`
 ///
 /// An object whose label cannot be established yields
-/// [`MacVerdict::Unclassified`] regardless of the clearance, the operation and
-/// the permission's mark: a gate that cannot judge does not permit. With
+/// [`MacVerdict::Unclassified`], which permits nothing: a gate that cannot
+/// judge does not allow. [`can_access`] itself never returns it - its input is
+/// a [`Permission`] from the closed vocabulary; the arm exists for
+/// [`can_access_path`], where the object is named by string. With
 /// [`Permission`] as the input the label is always establishable (see
 /// [`super::catalog::label_of_path`] for the string form that is not).
 #[must_use]

@@ -85,10 +85,11 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 ///
 /// Treated as a password session ([`CapabilityTier::Password`]), never as
 /// [`CapabilityTier::Anonymous`]. A related shape - a `client_credentials`
-/// token has **no `amr` field at all** *because nothing was authenticated in
-/// the user sense* (`src/auth/provider/client_auth.rs`) - is not the case
-/// here: the list exists and is empty, so the reading is by construction
-/// "a session that proved the password", not "nothing proved".
+/// token has **no `amr` field at all**, *because nothing was authenticated in
+/// the user sense* (`src/auth/provider/client_auth.rs`) - is close but not the
+/// same: this function takes `&[String]`, so a token with no field has nothing
+/// to pass and cannot reach this branch; what reaches it is an empty list,
+/// and an empty list is read as a password session.
 ///
 /// The tension is kept, deliberately, for soft landing: the common case for an
 /// empty list is a password-only sign-in from a host that predates the claim,

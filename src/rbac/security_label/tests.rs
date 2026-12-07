@@ -883,3 +883,23 @@ fn the_decisions_own_object_name_is_unclassified_not_allowed() {
         );
     }
 }
+
+/// A hardware-key subject whose *clearance* is below the object's data label is
+/// refused on the data axis — the login proof does not buy reads. This is the
+/// cell the data-axis-only pin above cannot reach: it only walks clearances at
+/// or above the label, where the data and capability rules agree.
+///
+/// MUT:proof-buys-reads (making `judge` skip the data axis for a strong-proof
+/// subject reds this).
+#[test]
+fn a_strong_proof_does_not_buy_reads_above_the_clearance() {
+    let strong_proof_weak_clearance =
+        Clearance::new(DataLabel::Internal, CapabilityTier::HardwareKey);
+    let data_only = ObjectLabel::new(DataLabel::Restricted, CapabilityTier::Anonymous);
+
+    let verdict = judge(strong_proof_weak_clearance, data_only, Op::Read);
+    let denial = verdict
+        .denial()
+        .expect("an Internal clearance cannot read Restricted");
+    assert_eq!(denial.axis, Axis::Data);
+}
