@@ -498,14 +498,32 @@ fn public_controls_are_explicitly_unmarked() {
 fn closed_table_holds_the_three_important_objects_and_no_duplicates() {
     let important: Vec<Permission> = important_objects().map(|e| e.permission).collect();
     assert_eq!(
-        important,
+        important[..3],
         [
             path("rbac.manage"),
             path("workspace.grant"),
             path("provider.api_key")
         ],
-        "the three important objects, in table order"
+        "the three decision objects, in table order"
     );
+    // The migration rows (the names the decision's objects USED to be
+    // substitutes for) stay marked until slice E re-gates the hosts onto the
+    // new leaves: dropping them would leave still-gated routes unmarked, which
+    // reads as Allow in observation mode.
+    for name in ["workspace.manage", "provider.update"] {
+        assert!(
+            important.contains(&path(name)),
+            "the migration row for {name} must stay marked until slice E re-gates it"
+        );
+    }
+    // And the name→leaf cross-pin: every decision row's path is a real leaf
+    // that the label-path resolver knows.
+    for name in ["rbac.manage", "workspace.grant", "provider.api_key"] {
+        assert!(
+            Permission::SECURITY_LABEL_PATHS.contains(&name),
+            "{name} must stay in SECURITY_LABEL_PATHS (slice B added the leaves)"
+        );
+    }
     for entry in important_objects() {
         assert!(entry.label.data >= DataLabel::Restricted);
         assert!(entry.label.capability >= CapabilityTier::SecondFactor);

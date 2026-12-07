@@ -153,6 +153,33 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
     ),
 ];
 
+/// The routes the two decision objects USED to be substitutes for, kept
+/// marked for as long as any host still gates them by these names. Slice E
+/// moves the hosts' gates onto `workspace.grant` / `provider.api_key`; when
+/// every host has moved, these rows go (and with them the reason this table
+/// carries five marked rows for three objects).
+///
+/// The labels are the same as the rows they protected before the rename: the
+/// migration moves the NAME, never the protection.
+const MIGRATION_ROWS: [(&str, DataLabel, CapabilityTier, &str); 2] = [
+    (
+        // Hosts that still gate the group-membership write by this name keep
+        // their protection until slice E re-gates them onto `workspace.grant`.
+        "workspace.manage",
+        DataLabel::Restricted,
+        MANAGED_BY,
+        "迁移期：组管理（原替代行）",
+    ),
+    (
+        // Hosts that still gate the provider write by this name keep their
+        // protection until slice E re-gates them onto `provider.api_key`.
+        "provider.update",
+        DataLabel::Restricted,
+        KEY_MATERIAL,
+        "迁移期：提供方管理（原替代行）",
+    ),
+];
+
 /// The `Public` controls: objects that are deliberately *unmarked*.
 ///
 /// They exist so the table has a contrast row — a reader (and the assessment
@@ -194,6 +221,7 @@ const CONTROL_ROWS: [(&str, DataLabel, CapabilityTier, &str); 2] = [
 pub static CLOSED_TABLE: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
     IMPORTANT_ROWS
         .iter()
+        .chain(MIGRATION_ROWS.iter())
         .chain(CONTROL_ROWS.iter())
         .map(|(path, data, capability, name_zh)| CatalogEntry {
             permission: resolve(path),
