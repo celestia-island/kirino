@@ -63,11 +63,6 @@ impl Parse for HierarchicalPermission {
     }
 }
 
-/// Lower-camel-case or upper-camel-case to snake-case, treating **every**
-/// capital letter as a word boundary (`ApiKey` → `api_key`, `URL` → `u_r_l`).
-/// The per-capital split is what lets a multi-word action like `ApiKey` produce
-/// the decision's own name rather than a flattened one.
-
 /// `PascalCase` → `snake_case`: an underscore goes before every uppercase
 /// letter that is not the first character.
 ///
