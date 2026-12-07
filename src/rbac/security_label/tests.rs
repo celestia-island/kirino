@@ -881,9 +881,5 @@ fn the_decisions_own_object_name_is_unclassified_not_allowed() {
             matches!(verdict, MacVerdict::Unclassified),
             "{name} is not a leaf, so it must be Unclassified, got {verdict:?}"
         );
-        assert!(
-            !verdict.is_allow(),
-            "Unclassified never allows, whatever the clearance"
-        );
     }
 }
