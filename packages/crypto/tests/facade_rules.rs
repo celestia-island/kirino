@@ -446,6 +446,7 @@ fn agree_refuses_a_low_order_peer_point() {
 /// `chacha20poly1305 0.11.0`'s `impl ZeroizeOnDrop for ChaChaPoly1305<C, N>`,
 /// each behind `#[cfg(feature = "zeroize")]`. It is deliberately **not** on a
 /// `Key` type: measured, `Key<Aes256Gcm>` and `chacha20poly1305::Key` both fail
+/// MUT:key-bound-instead-of-cipher (swapping the bound to `Key` reds this).
 /// the bound with `E0277` (`the trait bound 'u8: ZeroizeOnDrop' is not
 /// satisfied`) even with the feature on, because `hybrid-array`'s
 /// `ZeroizeOnDrop for Array` is gated on `crypto-common`'s `zeroize` feature,
@@ -530,6 +531,7 @@ fn kdf_and_kex_answer_only_for_their_own_family() {
 
         // `kex` answers for kex identifiers only, and only implemented ones.
         // `KEX_SM2` is the own-family miss: declared, never implemented.
+        // MUT:kex-answers-for-sm2 (it would red the assertion below).
         let kex_resolved = StaticRegistry.kex(id).is_some();
         assert!(
             !kex_resolved || family == "kex",
@@ -548,6 +550,7 @@ fn kdf_and_kex_answer_only_for_their_own_family() {
     // its own because `KDF_HKDF_SHA256` is deliberately absent from `ALL_IDS`
     // (that list is the cross-family sweep's material, not a roster of every
     // identifier), so the sweep alone never exercises kdf's positive side.
+    // MUT:kdf-arm-answers-nothing (reds the control just above).
     assert!(
         StaticRegistry.kex(KEX_X25519).is_some(),
         "the sweep must not be passable by a registry that answers nothing (kex)"

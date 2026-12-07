@@ -267,7 +267,9 @@ fn a_missing_sealed_file_is_a_read_error_not_a_decrypt_error() {
 /// `match` written in `kirino-envelope` itself compiles with every variant
 /// spelled out and no wildcard, so a test in that crate cannot observe the
 /// attribute at all (measured: an exhaustive in-crate `match` over all six
-/// variants compiles while the attribute is present). It *is* enforced here,
+/// variants compiles while the attribute is present).
+/// MUT:attribute-dropped (removing it here turns the `_` arm unreachable).
+/// It *is* enforced here,
 /// because this is a different crate, which makes this the regression pin.
 ///
 /// The pin is a **compile-time** one, and it works from this side because
@@ -298,6 +300,7 @@ fn the_envelope_error_maps_to_a_config_error_for_every_variant() {
             E::NotUtf8 => "notutf8",
             // `kirino-config` takes the envelope with its default features,
             // so the `base64` variant is always present on this side.
+    // MUT:base64-feature-off (the variant is behind it; see the note above).
             E::Base64 => "base64",
             E::Read(_) => "read",
             // Reachable only if a future `EnvelopeError` variant lands; the
