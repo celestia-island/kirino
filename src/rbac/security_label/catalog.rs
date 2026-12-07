@@ -42,10 +42,15 @@
 //! | decision's object | row | what the row is |
 //! |---|---|---|
 //! | the business-group role write | `workspace.manage` | the membership write - it decides which members a group's roles apply to, which is the authority the decision is about |
-//! | the `provider.api_key` write | `provider.update` | the write that carries an `api_key` in its body (the one consumer, arona's `upsert_provider`, writes exactly that) |
+//! | the `provider.api_key` write | `provider.update` | the provider-management write - the vocabulary has no leaf carrying "key" as an object, and a key is written by updating a provider |
 //!
 //! The label values are the decision's; only the names are the vocabulary's.
 //! When a leaf named for the object itself appears, the row moves to it.
+//!
+//! The rows are the right-hand column. `provider.api_key` in this table is the
+//! decision's *name for the object*, not a route this table resolves - spelled
+//! as a path it is unknown here on purpose, and [`label_of_path`] answers
+//! `Err` for it.
 //!
 //! Through [`label_of`] `Unclassified` is unreachable: the enum is the
 //! vocabulary, and every variant has a row or the unmarked default. Through

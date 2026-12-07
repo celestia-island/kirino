@@ -814,10 +814,9 @@ fn every_recognised_amr_name_is_pinned_individually() {
 /// `Axis::Data` and the demanded label - for an object no table row produces.
 /// It is not the only guard on the data axis for writes: the table's own
 /// capability-bound rows already refuse a weak-data write through the same
-/// first check in `judge`. A mutation that drops the capability bound for
-/// `Write`/`Admin` altogether is equivalent everywhere (the capability floor
-/// is `Anonymous`, which nothing is below), so no pin can reach it - that one
-/// is recorded, not closed.
+/// first check in `judge`, and `write_consults_the_capability_axis` holds the
+/// other direction (a write does consult the capability axis, for both
+/// `Write` and `Admin`).
 ///
 /// MUT:write-skips-the-data-axis (removing the data-axis check in `judge`
 /// reds this, and five others).
