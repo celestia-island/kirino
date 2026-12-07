@@ -13,11 +13,11 @@ hierarchical_permission!(
         Container(Read, Write),
         System(Read, Write),
         Deploy(Read, Execute),
-        Provider(List, Create, Update, Delete, Use),
+        Provider(List, Create, Update, Delete, Use, ApiKey),
         Mcp(List, Create, Update, Delete, Use),
         Channel(List, Create, Update, Delete, Use),
         Yolo(Use),
-        Workspace(List, Create, Manage),
+        Workspace(List, Create, Manage, Grant),
         Device(List, Connect),
         Rbac(Manage),
         Oauth(Read, Write),
@@ -49,6 +49,38 @@ impl Permission {
         "plugin.publish",
         "plugin.manage",
     ];
+
+    /// The permission points the security-label table names by path — the
+    /// three "important objects" GB/T 22239-2019 8.1.4.2 g asks the platform
+    /// to mark.
+    ///
+    /// Two of the three got a leaf of their own in slice B, and the doc on
+    /// each says why it sits where it does in its domain:
+    ///
+    /// - `workspace.grant` — **giving a member of a business group a role**.
+    ///   It reads *after* `workspace.manage`: managing a group (adding and
+    ///   removing members) is the coarser authority, and granting a role is the
+    ///   sharper write that is only meaningful once membership can be managed
+    ///   at all. The domain reads
+    ///   `list → create → manage → grant` — read, write, administer, then the
+    ///   narrowest and most dangerous step last, which is the order the rest of
+    ///   this vocabulary already follows.
+    /// - `provider.api_key` — **writing a model provider's key fields**. It
+    ///   reads *after* `provider.use` because it narrows `provider.update`
+    ///   rather than extending the `CRUD → use` axis: the existing points all
+    ///   answer "may this subject touch the provider record", and
+    ///   `provider.update` already covers that record broadly. The key is the
+    ///   one field on it whose write is a credential operation with a higher
+    ///   bar than the record write, so it is the *specialisation*, and a
+    ///   specialisation is stated after the general point it refines — putting
+    ///   it before `use` would wedge a narrower write between the CRUD block
+    ///   and the capability point and make the axis read inconsistently.
+    ///
+    /// This list is the vocabulary side of the table; the labels stay only in
+    /// `rbac::security_label::catalog`. It exists so a host can name a marked
+    /// route from a compiled constant instead of re-typing the string.
+    pub const SECURITY_LABEL_PATHS: [&'static str; 3] =
+        ["rbac.manage", "workspace.grant", "provider.api_key"];
 }
 
 impl std::fmt::Display for Permission {
@@ -110,6 +142,103 @@ mod tests {
             assert!(
                 Permission::from_path(bad).is_none(),
                 "{bad} must not resolve"
+            );
+        }
+    }
+
+    /// The two leaves slice B added resolve under exactly the names the
+    /// security-label decision uses for its objects.
+    ///
+    /// `provider.api_key` is the one leaf whose path has a word boundary inside
+    /// an `action` name, so this also pins that the macro derives the path
+    /// segment by splitting `PascalCase` rather than flattening it — the
+    /// flattening form would be `provider.apikey`, which a host that followed
+    /// the decision would never spell.
+    #[test]
+    fn security_label_paths_resolve_to_the_decisions_own_names() {
+        for path in Permission::SECURITY_LABEL_PATHS {
+            let parsed = Permission::from_path(path)
+                .unwrap_or_else(|| panic!("{path} must resolve to a leaf"));
+            assert_eq!(parsed.name(), path, "{path} must round-trip");
+        }
+        assert_eq!(
+            Permission::from_path("provider.api_key").map(|p| p.name()),
+            Some("provider.api_key"),
+            "a multi-word action must keep its underscore"
+        );
+        // The flattened spelling is NOT the path: minting both would give the
+        // same object two names, and only one of them can be in the table.
+        assert!(
+            Permission::from_path("provider.apikey").is_none(),
+            "the flattened spelling must not resolve"
+        );
+    }
+
+    /// The two new leaves sit at the end of their domains, in the order
+    /// `SECURITY_LABEL_PATHS`' doc argues for, and `expand_domain` agrees.
+    #[test]
+    fn new_leaves_are_appended_to_their_domains() {
+        let workspace: Vec<&str> = Permission::expand_domain("workspace")
+            .iter()
+            .map(Permission::name)
+            .collect();
+        assert_eq!(
+            workspace,
+            [
+                "workspace.list",
+                "workspace.create",
+                "workspace.manage",
+                "workspace.grant"
+            ],
+            "grant is the sharpest step, so it is last"
+        );
+
+        let provider: Vec<&str> = Permission::expand_domain("provider")
+            .iter()
+            .map(Permission::name)
+            .collect();
+        assert_eq!(
+            provider,
+            [
+                "provider.list",
+                "provider.create",
+                "provider.update",
+                "provider.delete",
+                "provider.use",
+                "provider.api_key"
+            ],
+            "api_key narrows update, so it is stated after the axis it refines"
+        );
+    }
+
+    /// Every other domain kept its size: an added leaf must not shift a
+    /// neighbour.
+    #[test]
+    fn adding_the_two_leaves_left_other_domains_alone() {
+        for domain in Permission::all_domains() {
+            let expected = match domain {
+                "workspace" => 4,
+                "provider" => 6,
+                "rbac" => 1,
+                "yolo" => 1,
+                "device" => 2,
+                "plugin" => 4,
+                "agent" => 3,
+                "deploy" => 2,
+                "mcp" | "channel" => 5,
+                // config, knowledge, container, system, oauth
+                _ => {
+                    assert!(
+                        ["config", "knowledge", "container", "system", "oauth"].contains(&domain),
+                        "unexpected domain {domain} — update this pin deliberately"
+                    );
+                    2
+                }
+            };
+            assert_eq!(
+                Permission::expand_domain(domain).len(),
+                expected,
+                "{domain}"
             );
         }
     }

@@ -52,11 +52,11 @@ pub enum WorkspaceRole {
     /// in `.list` or `.read`, plus names starting with `device.list`.
     Viewer,
     /// Day-to-day operation. Everything is permitted except names
-    /// starting with `workspace.manage` or `rbac.`, which stay
-    /// Owner-only.
+    /// starting with `rbac.` and the Owner-only workspace points
+    /// (`workspace.manage`, `workspace.grant`), which stay Owner-only.
     Operator,
-    /// Full control of the workspace, including `workspace.manage*` and
-    /// `rbac.*`.
+    /// Full control of the workspace, including `rbac.*`,
+    /// `workspace.manage` and `workspace.grant`.
     Owner,
 }
 
@@ -262,21 +262,42 @@ where
 /// registry: Viewer is an allow-list (only `.list` / `.read` suffixes
 /// and the `device.list` prefix), while Operator and Owner are
 /// deny-lists (Owner allows everything; Operator allows everything that
-/// does not start with `workspace.manage` or `rbac.`). The asymmetry is
+/// does not start with `rbac.` and is not one of the Owner-only
+/// workspace points). The asymmetry is
 /// fail-open for Operator/Owner: a newly introduced permission name is
 /// allowed to those two roles unless it happens to match an excluded
 /// prefix, and it is allowed to Viewer only if it happens to match an
 /// included suffix.
 ///
-/// The exact name lists above and their basis are to be confirmed with
-/// security review -- they are the deciding factor for every workspace
-/// check, and they are not derived from any registry the crate ships.
+/// # Why the workspace points are matched exactly, not by prefix
+///
+/// Operator is excluded from an exact-match list of Owner-only workspace
+/// points: `workspace.manage` (administering the group) and `workspace.grant`
+/// (giving a member a role — the authority the workspace role model exists to
+/// fence off). An earlier form excluded Operator by the prefix
+/// `starts_with("workspace.manage")`, which was safe only while that was the
+/// last leaf in its domain; a sibling leaf does not start with that prefix, so
+/// the prefix form would have handed the role-granting authority to every
+/// Operator. The tests `operator_cannot_manage`, `operator_cannot_grant_roles`
+/// and `owner_only_points_are_not_reachable_by_operator` pin the list.
+///
+/// `workspace.create` is deliberately not excluded: creating a workspace is
+/// not an escalation. The exact name lists above and their basis are to be
+/// confirmed with security review -- they are the deciding factor for every
+/// workspace check, and they are not derived from any registry the crate
+/// ships.
 fn role_can<P: ScopedPermission>(role: WorkspaceRole, perm: &P) -> bool {
+    /// The workspace points reserved to `Owner`.
+    ///
+    /// A list rather than a prefix: see the doc comment above for why a prefix
+    /// would grow a hole as soon as a sibling leaf appears.
+    const OWNER_ONLY: [&str; 2] = ["workspace.manage", "workspace.grant"];
+
     match role {
         WorkspaceRole::Owner => true,
         WorkspaceRole::Operator => {
             let name = perm.name();
-            !name.starts_with("workspace.manage") && !name.starts_with("rbac.")
+            !name.starts_with("rbac.") && !OWNER_ONLY.contains(&name)
         }
         WorkspaceRole::Viewer => {
             let name = perm.name();
@@ -415,6 +436,8 @@ mod tests {
         AgentList,
         AgentCreate,
         WorkspaceManage,
+        WorkspaceGrant,
+        RbacManage,
     }
 
     impl ScopedPermission for TestPerm {
@@ -423,6 +446,8 @@ mod tests {
                 TestPerm::AgentList => "agent.list",
                 TestPerm::AgentCreate => "agent.create",
                 TestPerm::WorkspaceManage => "workspace.manage",
+                TestPerm::WorkspaceGrant => "workspace.grant",
+                TestPerm::RbacManage => "rbac.manage",
             }
         }
     }
@@ -444,6 +469,54 @@ mod tests {
             WorkspaceRole::Operator,
             &TestPerm::WorkspaceManage
         ));
+    }
+
+    /// Granting a role inside a workspace is Owner-only, like managing the
+    /// workspace itself.
+    ///
+    /// `workspace.grant` is a *sibling* of `workspace.manage`, not a child:
+    /// a `starts_with("workspace.manage")` exclusion — which this guard used
+    /// to use — does not match it, so an Operator would have been handed the
+    /// authority to grant roles. This test is that regression's pin.
+    ///
+    /// MUT:operator-prefix-exclusion (restoring the `starts_with` form reds
+    /// the Operator half while the Owner half stays green).
+    #[test]
+    fn operator_cannot_grant_roles() {
+        assert!(role_can(WorkspaceRole::Owner, &TestPerm::WorkspaceGrant));
+        assert!(
+            !role_can(WorkspaceRole::Operator, &TestPerm::WorkspaceGrant),
+            "an Operator must not hand out roles"
+        );
+        assert!(!role_can(WorkspaceRole::Viewer, &TestPerm::WorkspaceGrant));
+    }
+
+    /// Every point the guard reserves to `Owner` is refused to the two weaker
+    /// roles, whatever spelling the point has, and ordinary points are still
+    /// allowed to an Operator — so the exclusion is not simply "deny
+    /// everything".
+    #[test]
+    fn owner_only_points_are_not_reachable_by_operator() {
+        for perm in [
+            TestPerm::WorkspaceManage,
+            TestPerm::WorkspaceGrant,
+            TestPerm::RbacManage,
+        ] {
+            assert!(
+                role_can(WorkspaceRole::Owner, &perm),
+                "Owner holds {:?}",
+                perm
+            );
+            assert!(
+                !role_can(WorkspaceRole::Operator, &perm),
+                "Operator must not hold {:?}",
+                perm
+            );
+        }
+        // The control: an ordinary workspace point stays available, so the
+        // test above cannot pass by the Operator branch denying everything.
+        assert!(role_can(WorkspaceRole::Operator, &TestPerm::AgentCreate));
+        assert!(role_can(WorkspaceRole::Operator, &TestPerm::AgentList));
     }
 
     #[test]

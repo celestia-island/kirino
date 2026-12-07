@@ -3047,8 +3047,10 @@ mod tests {
 
     #[test]
     fn test_permission_all_count() {
-        // 37 points through kirino 0.7.7; +4 plugin.* fabric points (A2).
-        assert_eq!(crate::rbac::permission::Permission::all().len(), 41);
+        // 37 points through kirino 0.7.7; +4 plugin.* fabric points (A2);
+        // +2 security-label leaves (workspace.grant, provider.api_key) so the
+        // marked table could name the decision's own objects.
+        assert_eq!(crate::rbac::permission::Permission::all().len(), 43);
     }
 
     #[test]

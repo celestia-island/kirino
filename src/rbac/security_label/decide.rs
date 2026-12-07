@@ -65,7 +65,7 @@ use crate::rbac::permission::Permission;
 /// | `Admin` role, password-only `amr` | `rbac.manage` | `Write` | `WouldDeny` (capability) |
 /// | `Admin` role, `fido` `amr` | `rbac.manage` | `Write` | `Allow` |
 /// | `Member` role, `fido` `amr` | `rbac.manage` | `Write` | `WouldDeny` (data: the route reads `Restricted`) |
-/// | `Operator`, `otp` | `provider.update` | `Read` | `WouldDeny` (capability: `HardwareKey`) |
+/// | `Operator`, `otp` | `provider.api_key` | `Read` | `WouldDeny` (capability: `HardwareKey`) |
 ///
 /// The first row is the orthogonality pin: the administrator's role buys the
 /// data axis and buys nothing on the capability axis.
