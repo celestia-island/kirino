@@ -63,7 +63,16 @@ impl Parse for HierarchicalPermission {
     }
 }
 
-fn domain_snake(name: &Ident) -> String {
+/// `PascalCase` → `snake_case`: an underscore goes before every uppercase
+/// letter that is not the first character.
+///
+/// Used for both domain and action names, so a multi-word leaf reads the same
+/// on both sides of the dot: `Provider(ApiKey)` is `provider.api_key`, not
+/// `provider.apikey`. Flattening an action with a bare `to_lowercase()` would
+/// make the path segments and the word `PascalCase` break in a way a host
+/// cannot predict — a permission path is a wire contract (grant rows and
+/// `from_path` literals spell it), so it must be derived, not memorised.
+fn camel_to_snake(name: &Ident) -> String {
     let s = name.to_string();
     let mut result = String::with_capacity(s.len() + 4);
     for (i, ch) in s.char_indices() {
@@ -77,10 +86,6 @@ fn domain_snake(name: &Ident) -> String {
         }
     }
     result
-}
-
-fn action_snake(name: &Ident) -> String {
-    name.to_string().to_lowercase()
 }
 
 struct LeafData {
@@ -113,7 +118,7 @@ pub fn hierarchical_permission(input: TokenStream) -> TokenStream {
 
     for domain in &domains {
         let domain_ident = &domain.name;
-        let domain_snake_str = domain_snake(domain_ident);
+        let domain_snake_str = camel_to_snake(domain_ident);
 
         let action_variants: Vec<&Ident> = domain.actions.iter().collect();
         let inner_enum_def = quote! {
@@ -136,7 +141,7 @@ pub fn hierarchical_permission(input: TokenStream) -> TokenStream {
 
         for action in &domain.actions {
             let action_ident = action;
-            let action_snake_str = action_snake(action_ident);
+            let action_snake_str = camel_to_snake(action_ident);
             let leaf_name = format!("{}.{}", domain_snake_str, action_snake_str);
 
             let all_leaf = quote! {
@@ -204,7 +209,7 @@ pub fn hierarchical_permission(input: TokenStream) -> TokenStream {
         .iter()
         .map(|domain| {
             let domain_ident = &domain.name;
-            let domain_snake_str = domain_snake(domain_ident);
+            let domain_snake_str = camel_to_snake(domain_ident);
             let action_tokens: Vec<TokenStream2> = domain
                 .actions
                 .iter()
