@@ -30,6 +30,23 @@
 //! the first is the designed default and must never deny a route the platform
 //! has not marked, and the second is a defect and must never permit one.
 //!
+//! # Two of the three objects are substitutes
+//!
+//! The decision named "the business-group role write" and "the
+//! `provider.api_key` write". The closed vocabulary (`Permission` in
+//! `permission.rs`) has `Workspace(List, Create, Manage)` and
+//! `Provider(List, Create, Update, Delete, Use)` and no leaf named for
+//! either object. The table uses the nearest leaf each vocabulary offers, and
+//! says what the substitute stands for:
+//!
+//! | decision's object | row | what the row is |
+//! |---|---|---|
+//! | the business-group role write | `workspace.manage` | the membership write - it decides which members a group's roles apply to, which is the authority the decision is about |
+//! | the `provider.api_key` write | `provider.update` | the write that carries an `api_key` in its body (the one consumer, arona's `upsert_provider`, writes exactly that) |
+//!
+//! The label values are the decision's; only the names are the vocabulary's.
+//! When a leaf named for the object itself appears, the row moves to it.
+//!
 //! Through [`label_of`] `Unclassified` is unreachable: the enum is the
 //! vocabulary, and every variant has a row or the unmarked default. Through
 //! [`label_of_path`] it is reachable with any name outside the vocabulary -

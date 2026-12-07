@@ -81,21 +81,26 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 /// host may legitimately use the data axis to show the subject their own
 /// account context while they rotate the password.
 ///
-/// # `amr` that is missing entirely
+/// # An empty `amr` list
 ///
 /// Treated as a password session ([`CapabilityTier::Password`]), never as
-/// [`CapabilityTier::Anonymous`]. **This contradicts the session crate's own
-/// reading of the same shape**: `client_credentials` sessions carry no `amr`
-/// *because nothing was authenticated in the user sense*
-/// (`src/auth/provider/client_auth.rs`), and a host that treated absence as
-/// "no proof" would be reading it correctly. The contradiction is kept
-/// deliberate for one reason - soft landing: a password-only sign-in that
-/// predates the claim is the common case, and reading absence as anonymous
-/// would deny every management route the day this lands. Slice C must resolve
-/// it before the gate can refuse: either the login pipeline always writes
-/// `amr` (making absence mean `client_credentials`), or the gate takes the
-/// grant kind alongside. Until then observation mode makes the choice
-/// harmless, and this note is what keeps it from being read as settled.
+/// [`CapabilityTier::Anonymous`]. **This is in tension with the session
+/// crate's own reading of a related shape**: a `client_credentials` token has
+/// **no `amr` field at all** - the key is absent, not empty - *because nothing
+/// was authenticated in the user sense* (`src/auth/provider/client_auth.rs`).
+/// A host that passed such a token's (non-existent) list through as `&[]`
+/// would be reading a machine credential as a password session.
+///
+/// The tension is kept, deliberately, for soft landing: the common case for an
+/// empty list is a password-only sign-in from a host that predates the claim,
+/// and reading it as anonymous would deny every management route the day this
+/// lands. It is safe by construction here - `clearance_for` takes `&[String]`,
+/// and a token with no field has nothing to pass - but not by policy. Slice C
+/// must decide before the gate can refuse, and the options are ordered: a
+/// token with no `amr` field is `client_credentials`; an empty list is a
+/// host that predates the claim; the pipeline writing `amr` on every path
+/// would collapse the second into the first. Until then observation mode
+/// makes the choice harmless, and this note keeps it from reading as settled.
 #[must_use]
 pub fn clearance_for(
     role: SystemRole,

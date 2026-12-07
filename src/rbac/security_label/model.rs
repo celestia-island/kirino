@@ -17,8 +17,10 @@ use std::fmt;
 /// # External names
 ///
 /// The code names are English and stable; the Chinese operator-facing names
-/// live in [`DataLabel::display_name_zh`] and the i18n keys hikari resolves in
-/// [`DataLabel::label_key`]. A display name is never parsed back into a label.
+/// live in [`DataLabel::display_name_zh`], and [`DataLabel::label_key`] is the
+/// key a UI resolves through. This slice ships the keys and the Chinese names
+/// only - the nine-language side is hikari's and is not delivered here. A
+/// display name is never parsed back into a label.
 ///
 /// # Not a permission
 ///
@@ -178,7 +180,7 @@ impl CapabilityTier {
     /// than trusted: it cannot raise the tier, matching the step-up module's
     /// rule that an unknown value is the weakest, never the strongest. That
     /// includes `recovery`, which the login pipeline does write
-    /// (`journey::amr_of` for `Presented::Recovery`): a recovery code proves
+    /// (`src/auth/mfa/journey.rs` pushes it onto the journey's `amr`): a recovery code proves
     /// possession of a fallback, not a second factor, and a session opened with
     /// one is deliberately a password-tier session. The set below is the whole
     /// recognition table - a name not in it never raises the tier.
@@ -356,7 +358,7 @@ impl ObjectLabel {
 /// the variant decides, and an object that is *both* sensitivity and capability
 /// declares itself with both axes above the floor, which makes its read side
 /// consult the capability too. See [`super::catalog::important_objects`] for
-/// `provider.api_key`: its `Write` is key material, so the object is marked on
+/// the key-material object: its `Write` is key material, so the object is marked on
 /// both axes and a read of it is judged against the capability as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

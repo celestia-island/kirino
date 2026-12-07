@@ -45,7 +45,7 @@ use crate::rbac::permission::Permission;
 ///   modification follows login proof, the capability-style reading that the
 ///   platform's high-risk surface needs;
 /// - **and both whenever the object is marked on both axes.** That is what
-///   makes `provider.api_key` strict in both directions: its write is key
+///   makes the key-material object strict in both directions: its write is key
 ///   material (`HardwareKey`), so the object's capability axis is above the
 ///   floor, and therefore a *read* of it is judged against the capability as
 ///   well as against the data label. Written as a rule rather than as a

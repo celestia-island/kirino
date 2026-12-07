@@ -291,10 +291,13 @@ fn management_route_read_also_consults_the_capability_axis() {
         !verdict.is_allow(),
         "a capability-bound object is capability-bound for reads as well"
     );
+    let denial = verdict.denial().expect("a refusal carries its reason");
     assert_eq!(
-        verdict.denial().and_then(|d| d.needed_capability),
-        Some(CapabilityTier::SecondFactor)
+        denial.axis,
+        Axis::Capability,
+        "the capability axis is the one that refuses - the data axis passes"
     );
+    assert_eq!(denial.needed_capability, Some(CapabilityTier::SecondFactor));
 
     let second_factor = clearance_for(SystemRole::Admin, None, &amr(&PWD_OTP), false);
     assert!(can_access(second_factor, path("rbac.manage"), None, Op::Read).is_allow());
@@ -347,7 +350,8 @@ fn management_write_needs_both_axes() {
     assert!(can_access(both, path("rbac.manage"), None, Op::Write).is_allow());
 }
 
-/// `provider.api_key` is strict in both directions: its *read* consults the
+/// The key-material object (the decision's "`provider.api_key`"; the row is
+/// `provider.update`) is strict in both directions: its *read* consults the
 /// capability axis too, because the object is marked on both axes.
 #[test]
 fn key_material_read_is_judged_on_both_axes() {
@@ -801,14 +805,22 @@ fn every_recognised_amr_name_is_pinned_individually() {
     }
 }
 
-/// A write of a high-data-label object with a floor capability consults the
-/// data axis: the capability bound is for capability-bound objects, and a
-/// data-only object's write is still a data judgement. (The catalog has no
-/// such object yet, so this constructs one - the public `judge` promises the
-/// rule for every object, not only the three in the table.)
+/// A write of a high-data-label, floor-capability object refuses on the **data
+/// axis**, and the refusal says so. The catalog has no such object yet, so this
+/// constructs one: the public `judge` promises the rule for every object, not
+/// only the three in the table.
 ///
-/// MUT:write-skips-the-data-axis (making `Op::Write` ignore the data label
-/// reds this).
+/// What this pin adds is the **attribution** - that the refusal names
+/// `Axis::Data` and the demanded label - for an object no table row produces.
+/// It is not the only guard on the data axis for writes: the table's own
+/// capability-bound rows already refuse a weak-data write through the same
+/// first check in `judge`. A mutation that drops the capability bound for
+/// `Write`/`Admin` altogether is equivalent everywhere (the capability floor
+/// is `Anonymous`, which nothing is below), so no pin can reach it - that one
+/// is recorded, not closed.
+///
+/// MUT:write-skips-the-data-axis (removing the data-axis check in `judge`
+/// reds this, and five others).
 #[test]
 fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
     let weak_reader = Clearance {
@@ -835,5 +847,26 @@ fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
         denial.needed,
         DataLabel::Secret,
         "naming the label the object demanded"
+    );
+}
+
+/// The decision's own name for the key-material object has no leaf, so a host
+/// that spells it as written lands in `Unclassified` - and that is the right
+/// answer, not a hole: the table does not know the route, and "cannot judge"
+/// must never read as "allow".
+///
+/// MUT:unclassified-absorbs-the-decisions-name (making `label_of_path` fall
+/// back to the unmarked default for an unknown name reds this).
+#[test]
+fn the_decisions_own_object_name_is_unclassified_not_allowed() {
+    let anyone = clearance_for(SystemRole::Admin, None, &amr(&FIDO), false);
+    let verdict = can_access_path(anyone, "provider.api_key", Op::Read);
+    assert!(
+        matches!(verdict, MacVerdict::Unclassified),
+        "a route the table does not know must be Unclassified, got {verdict:?}"
+    );
+    assert!(
+        !verdict.is_allow(),
+        "Unclassified never allows, whatever the clearance"
     );
 }
