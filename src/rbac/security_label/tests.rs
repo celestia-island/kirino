@@ -325,7 +325,7 @@ fn write_consults_the_capability_axis() {
     let top_data = DataLabel::Secret;
     for op in [Op::Write, Op::Admin] {
         let password_only = Clearance::new(top_data, CapabilityTier::Password);
-        let verdict = can_access(password_only, path("workspace.manage"), None, op);
+        let verdict = can_access(password_only, path("workspace.grant"), None, op);
         assert!(
             !verdict.is_allow(),
             "a password-only session must not write a management route ({op:?})"
@@ -334,7 +334,7 @@ fn write_consults_the_capability_axis() {
 
         let second_factor = Clearance::new(top_data, CapabilityTier::SecondFactor);
         assert!(
-            can_access(second_factor, path("workspace.manage"), None, op).is_allow(),
+            can_access(second_factor, path("workspace.grant"), None, op).is_allow(),
             "a second-factor session with the top clearance may write ({op:?})"
         );
     }
@@ -364,8 +364,7 @@ fn management_write_needs_both_axes() {
     assert!(can_access(both, path("rbac.manage"), None, Op::Write).is_allow());
 }
 
-/// The key-material object (the decision's "`provider.api_key`"; the row is
-/// `provider.update`) is strict in both directions: its *read* consults the
+/// The key-material object (`provider.api_key`) is strict in both directions: its *read* consults the
 /// capability axis too, because the object is marked on both axes.
 #[test]
 fn key_material_read_is_judged_on_both_axes() {
@@ -373,7 +372,7 @@ fn key_material_read_is_judged_on_both_axes() {
     // touch key material.
     let second_factor = Clearance::new(DataLabel::Secret, CapabilityTier::SecondFactor);
     for op in Op::all() {
-        let verdict = can_access(second_factor, path("provider.update"), None, op);
+        let verdict = can_access(second_factor, path("provider.api_key"), None, op);
         assert!(
             !verdict.is_allow(),
             "a second-factor session must not reach key material ({op:?})"
@@ -385,7 +384,7 @@ fn key_material_read_is_judged_on_both_axes() {
     let password_with_clearance = Clearance::new(DataLabel::Secret, CapabilityTier::Password);
     let verdict = can_access(
         password_with_clearance,
-        path("provider.update"),
+        path("provider.api_key"),
         None,
         Op::Read,
     );
@@ -406,7 +405,7 @@ fn key_material_read_is_judged_on_both_axes() {
     let hardware = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
     for op in Op::all() {
         assert!(
-            can_access(hardware, path("provider.update"), None, op).is_allow(),
+            can_access(hardware, path("provider.api_key"), None, op).is_allow(),
             "a hardware-key session with Secret clearance may reach key material ({op:?})"
         );
     }
@@ -418,7 +417,7 @@ fn key_material_read_is_judged_on_both_axes() {
 #[test]
 fn denials_are_structured_and_name_the_refusing_axis() {
     let low = Clearance::least();
-    let verdict = can_access(low, path("workspace.manage"), None, Op::Write);
+    let verdict = can_access(low, path("workspace.grant"), None, Op::Write);
     assert_eq!(
         verdict,
         MacVerdict::WouldDeny(Denial::data(DataLabel::Restricted, DataLabel::Public))
@@ -431,7 +430,7 @@ fn denials_are_structured_and_name_the_refusing_axis() {
 
     let capability_denial = can_access(
         Clearance::new(DataLabel::Secret, CapabilityTier::Password),
-        path("workspace.manage"),
+        path("workspace.grant"),
         None,
         Op::Admin,
     )
@@ -502,8 +501,8 @@ fn closed_table_holds_the_three_important_objects_and_no_duplicates() {
         important,
         [
             path("rbac.manage"),
-            path("workspace.manage"),
-            path("provider.update")
+            path("workspace.grant"),
+            path("provider.api_key")
         ],
         "the three important objects, in table order"
     );
@@ -563,7 +562,7 @@ fn admin_role_does_not_bypass_the_mandatory_gate() {
     // A password-only administrator, however cleared, is refused a key write.
     let password_admin = clearance_for(SystemRole::Admin, None, &amr(&PWD), false);
     assert_eq!(password_admin.data, DataLabel::Secret);
-    let verdict = can_access(password_admin, path("provider.update"), None, Op::Write);
+    let verdict = can_access(password_admin, path("provider.api_key"), None, Op::Write);
     assert!(
         !verdict.is_allow(),
         "an administrator's role must not buy a login proof"
@@ -631,7 +630,7 @@ fn top_clearance_alone_does_not_open_a_both_axes_object() {
 /// here it fixes that the mandatory term is not vacuous.)
 #[test]
 fn least_clearance_is_refused_a_marked_read() {
-    let verdict = can_access(Clearance::least(), path("provider.update"), None, Op::Read);
+    let verdict = can_access(Clearance::least(), path("provider.api_key"), None, Op::Read);
     assert!(!verdict.is_allow());
     assert_eq!(verdict.denial().map(|d| d.axis), Some(Axis::Data));
 }
@@ -863,23 +862,61 @@ fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
     );
 }
 
-/// The decision's own name for the key-material object has no leaf, so a host
-/// that spells it as written lands in `Unclassified` - and that is the right
-/// answer, not a hole: the table does not know the route, and "cannot judge"
-/// must never read as "allow".
+/// The decision's own names for its two objects are now **real rows**, so a
+/// host that spells the route the way the decision does gets a judged verdict
+/// instead of `Unclassified`.
+///
+/// This pins the slice-B flip: `provider.api_key` and `workspace.grant` used
+/// to be names the vocabulary did not have, and the table marked the nearest
+/// neighbouring leaf instead. Both are leaves now and both are marked, so a
+/// path that used to land in the "cannot judge" arm must land in a judged one
+/// — and, because both objects are marked, that verdict is a `WouldDeny` for a
+/// weak subject rather than an unmarked `Allow`.
+///
+/// The unknown-name pin is kept alongside, on a name that is not a leaf, so
+/// the two branches stay distinguishable: a typo is still `Unclassified`, and
+/// it is `Unclassified` *because* the name is not in the vocabulary, not
+/// because the table is missing something.
 ///
 /// MUT:unclassified-absorbs-the-decisions-name (making `label_of_path` fall
-/// back to the unmarked default for an unknown name reds this).
+/// back to the unmarked default for an unknown name reds the unknown-name
+/// half); MUT:decision-name-stays-unclassified (removing either new leaf, or
+/// leaving the row on the old substitute leaf, reds the first half).
 #[test]
-fn the_decisions_own_object_name_is_unclassified_not_allowed() {
-    let anyone = clearance_for(SystemRole::Admin, None, &amr(&FIDO), false);
+fn the_decisions_own_object_names_resolve_to_their_marked_rows() {
+    // A subject that passes one axis and not the other: the point here is
+    // "judged", not "allowed". A password-only Admin clears the data axis of
+    // both rows but not their capability tier, so a real judgement appears as
+    // `WouldDeny` — never as `Unclassified`, and never as a bare `Allow`.
+    let judged = Clearance::new(DataLabel::Secret, CapabilityTier::Password);
 
-    // Both of the decision's own names, neither of which is a leaf.
-    for name in ["provider.api_key", "workspace.role"] {
-        let verdict = can_access_path(anyone, name, Op::Read);
+    for name in ["provider.api_key", "workspace.grant"] {
+        let label =
+            label_of_path(name).unwrap_or_else(|_| panic!("{name} must be a leaf after slice B"));
         assert!(
-            matches!(verdict, MacVerdict::Unclassified),
-            "{name} is not a leaf, so it must be Unclassified, got {verdict:?}"
+            label.is_marked(),
+            "{name} must be a marked row, got {label:?}"
+        );
+        let verdict = can_access_path(judged, name, Op::Write);
+        assert!(
+            !matches!(verdict, MacVerdict::Unclassified),
+            "{name} is a leaf with a row, so it must be judged, got {verdict:?}"
+        );
+        assert!(
+            matches!(verdict, MacVerdict::WouldDeny(_)),
+            "{name} is marked, so a password-only subject must be refused, not allowed: \
+             {verdict:?}"
+        );
+    }
+
+    // The same two names ARE distinguished from a name the vocabulary has
+    // never had — that one stays unjudgeable.
+    for name in ["not.a.permission", "provider.apikey", "workspace.role"] {
+        assert!(label_of_path(name).is_err(), "{name} must not be a leaf");
+        assert_eq!(
+            can_access_path(judged, name, Op::Read),
+            MacVerdict::Unclassified,
+            "{name} is outside the vocabulary, so it must stay Unclassified"
         );
     }
 }
