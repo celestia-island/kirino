@@ -84,12 +84,11 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 /// # An empty `amr` list
 ///
 /// Treated as a password session ([`CapabilityTier::Password`]), never as
-/// [`CapabilityTier::Anonymous`]. **This is in tension with the session
-/// crate's own reading of a related shape**: a `client_credentials` token has
-/// **no `amr` field at all** - the key is absent, not empty - *because nothing
-/// was authenticated in the user sense* (`src/auth/provider/client_auth.rs`).
-/// A host that passed such a token's (non-existent) list through as `&[]`
-/// would be reading a machine credential as a password session.
+/// [`CapabilityTier::Anonymous`]. A related shape - a `client_credentials`
+/// token has **no `amr` field at all** *because nothing was authenticated in
+/// the user sense* (`src/auth/provider/client_auth.rs`) - is not the case
+/// here: the list exists and is empty, so the reading is by construction
+/// "a session that proved the password", not "nothing proved".
 ///
 /// The tension is kept, deliberately, for soft landing: the common case for an
 /// empty list is a password-only sign-in from a host that predates the claim,
