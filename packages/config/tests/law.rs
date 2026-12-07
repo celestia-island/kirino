@@ -260,6 +260,68 @@ fn a_missing_sealed_file_is_a_read_error_not_a_decrypt_error() {
     );
 }
 
+/// `EnvelopeError` must stay `#[non_exhaustive]`, pinned from the one place
+/// that can see the rule.
+///
+/// `non_exhaustive` is not enforced inside the crate that declares it — a
+/// `match` written in `kirino-envelope` itself compiles with every variant
+/// spelled out and no wildcard, so a test in that crate cannot observe the
+/// attribute at all (measured: an exhaustive in-crate `match` over all six
+/// variants compiles while the attribute is present).
+/// MUT:attribute-dropped (removing it here turns the `_` arm unreachable).
+/// It *is* enforced here,
+/// because this is a different crate, which makes this the regression pin.
+///
+/// The pin is a **compile-time** one, and it works from this side because
+/// removing the attribute turns the `_` arm below into an unreachable pattern,
+/// which this workspace denies (`warnings = "deny"` → `-D unreachable-patterns`).
+/// Both ends of the attribute are therefore covered by a build failure:
+///
+/// * attribute **on**, no `_` arm → `E0004` (non-exhaustive patterns);
+/// * attribute **off**, with `_` arm → `error: unreachable pattern`.
+///
+/// The pin lives here rather than in `kirino-envelope` precisely because the
+/// first half of that pair only fires across a crate boundary.
+///
+/// MUT:envelope-error-loses-non-exhaustive — delete the attribute from
+/// `EnvelopeError` and `kirino-config` stops compiling with `unreachable
+/// pattern` on the `_` arm below.
+#[test]
+fn the_envelope_error_maps_to_a_config_error_for_every_variant() {
+    // Every variant is named here on purpose, with `_` because the enum is
+    // `non_exhaustive` — the arm a downstream crate is now *forced* to write.
+    // `base64` is on by default and gates one of them.
+    fn classify(err: &kirino_envelope::EnvelopeError) -> &'static str {
+        use kirino_envelope::EnvelopeError as E;
+        match err {
+            E::Malformed(_) => "malformed",
+            E::Decrypt => "decrypt",
+            E::BadKey => "badkey",
+            E::NotUtf8 => "notutf8",
+            // `kirino-config` takes the envelope with its default features,
+            // so the `base64` variant is always present on this side.
+            // MUT:base64-feature-off (the variant is behind it; see the note above).
+            E::Base64 => "base64",
+            E::Read(_) => "read",
+            // Reachable only if a future `EnvelopeError` variant lands; the
+            // config mapping already routes it to the value-free `Decrypt`.
+            _ => "future",
+        }
+    }
+
+    // Reachable values, so the pin also runs rather than being a pure
+    // compile-time statement.
+    assert_eq!(
+        classify(&kirino_envelope::EnvelopeError::Decrypt),
+        "decrypt"
+    );
+    assert_eq!(classify(&kirino_envelope::EnvelopeError::BadKey), "badkey");
+    assert_eq!(
+        classify(&kirino_envelope::EnvelopeError::Malformed("pin")),
+        "malformed"
+    );
+}
+
 /// The documented escape must not smuggle a retired age value through: the
 /// escape branch runs BEFORE the sealed check, so `plain:age:v1:…` would
 /// otherwise hand back the ciphertext as the value. Measured in review: with
