@@ -297,6 +297,20 @@ fn management_route_read_also_consults_the_capability_axis() {
         Axis::Capability,
         "the capability axis is the one that refuses - the data axis passes"
     );
+
+    // "The data axis passes" is asserted against the route's own label, and as
+    // a strict relation: equality would pass the gate by a hair and make the
+    // capability axis look like the only guard when in fact the data axis is
+    // one step from refusing too. The headroom is the invariant this test
+    // depends on, so it is asserted rather than assumed.
+    let route_label = catalog::label_of_permission(path("rbac.manage"));
+    assert!(
+        password_admin.data > route_label.data,
+        "an Admin's data ceiling must clear the management route's label, not merely reach it \
+         (ceiling {:?}, route {:?})",
+        password_admin.data,
+        route_label.data
+    );
     assert_eq!(denial.needed_capability, Some(CapabilityTier::SecondFactor));
 
     let second_factor = clearance_for(SystemRole::Admin, None, &amr(&PWD_OTP), false);
@@ -859,13 +873,17 @@ fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
 #[test]
 fn the_decisions_own_object_name_is_unclassified_not_allowed() {
     let anyone = clearance_for(SystemRole::Admin, None, &amr(&FIDO), false);
-    let verdict = can_access_path(anyone, "provider.api_key", Op::Read);
-    assert!(
-        matches!(verdict, MacVerdict::Unclassified),
-        "a route the table does not know must be Unclassified, got {verdict:?}"
-    );
-    assert!(
-        !verdict.is_allow(),
-        "Unclassified never allows, whatever the clearance"
-    );
+
+    // Both of the decision's own names, neither of which is a leaf.
+    for name in ["provider.api_key", "workspace.role"] {
+        let verdict = can_access_path(anyone, name, Op::Read);
+        assert!(
+            matches!(verdict, MacVerdict::Unclassified),
+            "{name} is not a leaf, so it must be Unclassified, got {verdict:?}"
+        );
+        assert!(
+            !verdict.is_allow(),
+            "Unclassified never allows, whatever the clearance"
+        );
+    }
 }
