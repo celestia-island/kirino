@@ -10,8 +10,9 @@
 use kirino_crypto::{
     registry::pq_slots, AlgId, Error, Registry, SigEncoding, StaticRegistry, AEAD_AES256_GCM,
     AEAD_CHACHA20POLY1305, AEAD_SM4_CBC_ETM, AEAD_SM4_CTR, AEAD_SM4_GCM, HASH_SHA1, HASH_SHA2_256,
-    HASH_SM3, KEM_ML_KEM_1024, KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1, MAC_HMAC_SHA256,
-    PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65, SIG_SM2_SM3,
+    HASH_SM3, KDF_HKDF_SHA256, KEM_ML_KEM_1024, KEM_ML_KEM_768, KEX_SM2, KEX_X25519, MAC_HMAC_SHA1,
+    MAC_HMAC_SHA256, PASSWORD_ARGON2ID, SIG_ECDSA_P256_SHA256, SIG_ED25519, SIG_ML_DSA_65,
+    SIG_SM2_SM3,
 };
 
 /// Every identifier this crate names, implemented or not.
@@ -423,4 +424,165 @@ fn agree_refuses_a_low_order_peer_point() {
         err.to_string().contains("low-order"),
         "the refusal names the cause: {err}"
     );
+}
+
+// =========================================================================
+// Key material wipes on drop (the AEAD zeroize probe, F-I3-1).
+// =========================================================================
+
+/// The two classical AEADs wipe their key schedule when dropped.
+///
+/// This is a **compile-time** probe, not a runtime assertion: `assert_zeroize_on_drop`
+/// has no body, so the whole test is the trait bound it forces the compiler to
+/// check. It lives here because moving the envelope onto this facade deleted
+/// the envelope's own copy (`the_aead_key_and_cipher_wipe_on_drop`) and nothing
+/// replaced it — the AEAD's zeroize behaviour became an unstated property of
+/// this crate's manifest, one feature flag away from being off.
+///
+/// # What the bound is on, and what it is not
+///
+/// The bound is on the **cipher type**, which is what owns the expanded key
+/// schedule: `aes-gcm 0.11.1`'s `impl ZeroizeOnDrop for AesGcm<Aes, ..>` and
+/// `chacha20poly1305 0.11.0`'s `impl ZeroizeOnDrop for ChaChaPoly1305<C, N>`,
+/// each behind `#[cfg(feature = "zeroize")]`. It is deliberately **not** on a
+/// `Key` type: measured, `Key<Aes256Gcm>` and `chacha20poly1305::Key` both fail
+/// the bound with `E0277` (`the trait bound 'u8: ZeroizeOnDrop' is not
+/// satisfied`) even with the feature on, because `hybrid-array`'s
+/// `ZeroizeOnDrop for Array` is gated on `crypto-common`'s `zeroize` feature,
+/// which nothing in this workspace turns on. `seal`/`open` therefore clear
+/// their key copy by hand through `as_mut_slice()` — a boundary this probe
+/// cannot reach, and the reason it names the cipher rather than the key.
+///
+/// # What it proves
+///
+/// That this crate's declared features really do turn the upstream wipe on:
+/// `"zeroize"` in the `aes-gcm` and `chacha20poly1305` feature lists in
+/// `packages/crypto/Cargo.toml`. Drop either and the cipher stops implementing
+/// `ZeroizeOnDrop`, and this test stops compiling:
+///
+/// ```text
+/// error[E0277]: the trait bound `AesGcm<Aes256, ...>: ZeroizeOnDrop` is not satisfied
+/// error[E0277]: the trait bound `ChaChaPoly1305<StreamCipherCoreWrapper<_>>: ZeroizeOnDrop` is not satisfied
+/// ```
+///
+/// MUT:aead-zeroize-feature-dropped — remove `"zeroize"` from either
+/// dependency's `features` in `packages/crypto/Cargo.toml` and this test fails
+/// to compile.
+#[test]
+fn the_aead_ciphers_wipe_their_key_schedule_on_drop() {
+    /// The whole assertion: this bound has to be satisfiable. The empty body is
+    /// deliberate — the compiler is the test.
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_t: &T) {}
+
+    use aes_gcm::aead::KeyInit as _;
+
+    // Real values, so the bound is checked on the types this crate builds.
+    // Fixed all-zero keys: nothing here is a real secret, and `Drop` is the
+    // property under test rather than any cipher output.
+    let aes: aes_gcm::Aes256Gcm =
+        aes_gcm::Aes256Gcm::new_from_slice(&[0u8; 32]).expect("32-byte AES key");
+    let chacha: chacha20poly1305::ChaCha20Poly1305 =
+        chacha20poly1305::ChaCha20Poly1305::new_from_slice(&[0u8; 32]).expect("32-byte key");
+    assert_zeroize_on_drop(&aes);
+    assert_zeroize_on_drop(&chacha);
+}
+
+// =========================================================================
+// The reverse direction of the family miss: each accessor answers None for
+// every identifier that belongs to another family.
+// MUT:cross-family-answering (an accessor that resolves any identifier in
+// ALL_IDS reds one of these).
+// =========================================================================
+
+/// `kdf(id)` must miss on every kex/aead/sign identifier, and `kex(id)` must
+/// miss on every kdf/hash identifier.
+///
+/// `rule_3_asking_the_wrong_family_is_a_miss` above pins a handful of those
+/// pairs one by one. This is the reverse sweep over the whole declared set: a
+/// single `kdf`/`kex` that resolved "anything, as long as the family string is
+/// close enough" — or that fell through to a default — would still satisfy the
+/// spot checks if the spot-checked identifier happened to be the one it got
+/// right, and fails here.
+///
+/// MUT:kdf-answers-for-kex-or-aead-or-sig — make `StaticRegistry::kdf` return
+/// `HkdfSha256` for any `kex/*`, `aead/*`, or `sig/*` identifier and this goes red.
+/// MUT:kex-answers-for-kdf-or-hash — make `StaticRegistry::kex` return `X25519`
+/// for any `kdf/*` or `hash/*` identifier and this goes red.
+#[test]
+fn kdf_and_kex_answer_only_for_their_own_family() {
+    // `KDF_HKDF_SHA256` is deliberately not in `ALL_IDS` (that list predates
+    // HKDF), so it is added here: without it the `kdf` half of this sweep
+    // would never see a kdf identifier and could not catch a `kdf()` that
+    // answered for its own family's neighbours and not its own member.
+    let sweep: Vec<AlgId> = ALL_IDS.iter().copied().chain([KDF_HKDF_SHA256]).collect();
+
+    for &id in &sweep {
+        let family = id.family();
+        // `kdf` answers for exactly one identifier, so anything else — every
+        // kex/aead/sig/hash/mac/kem/password id, and even another kdf id —
+        // must be a miss.
+        let kdf_resolved = StaticRegistry.kdf(id).is_some();
+        assert_eq!(
+            kdf_resolved,
+            id == KDF_HKDF_SHA256 && cfg!(feature = "classic"),
+            "kdf() must resolve only kdf/hkdf-sha256, not {id} (family {family})"
+        );
+
+        // `kex` answers for kex identifiers only, and only implemented ones.
+        // `KEX_SM2` is the own-family miss: declared, never implemented.
+        let kex_resolved = StaticRegistry.kex(id).is_some();
+        assert!(
+            !kex_resolved || family == "kex",
+            "kex() answered for {id}, which is a {family} identifier"
+        );
+        if family == "kdf" || family == "hash" {
+            assert!(
+                !kex_resolved,
+                "kex() must not answer for the {family} identifier {id}"
+            );
+        }
+    }
+
+    // The positive control, so a registry that answered `None` everywhere does
+    // not pass the sweep: the one implemented KEX still resolves.
+    assert!(
+        StaticRegistry.kex(KEX_X25519).is_some(),
+        "the sweep must not be passable by a registry that answers nothing"
+    );
+}
+
+// =========================================================================
+// Identifier strings are wire format.
+// =========================================================================
+
+/// `KDF_HKDF_SHA256`'s identifier is the literal string `"kdf/hkdf-sha256"`.
+///
+/// `every_implementation_reports_its_own_identifier` only checks that an
+/// implementation hands back the identifier it was asked for — it passes
+/// whatever the string happens to be. That string is not an internal detail:
+/// it is what an audit record stores, what a config file names, and what a
+/// lookup matches on, so a silent rename would not break a single test and
+/// would still invalidate every stored value.
+///
+/// The spelling is load-bearing for one more reason: the whole point of
+/// `kdf/hkdf-sha256` existing separately from `hash/sha2-256` is that the
+/// family segment names the *operation*. A rename to `hash/hkdf-sha256` would
+/// make `family()` lie about what the identifier does and would let a typo
+/// reach the digest accessor, which is exactly the confusion
+/// `the_kdf_and_hash_families_do_not_answer_for_each_other` exists to prevent.
+///
+/// MUT:kdf-hkdf-sha256-identifier-renamed — change the constant's string in
+/// `packages/crypto/src/alg.rs` and this goes red.
+#[test]
+fn the_hkdf_identifier_is_pinned_as_a_string() {
+    assert_eq!(
+        KDF_HKDF_SHA256.0, "kdf/hkdf-sha256",
+        "the HKDF identifier is wire format: stored in audit records and config files"
+    );
+    // The field and the accessor must agree, so a `Display`/`as_str` that
+    // started diverging from the tuple field is caught too.
+    assert_eq!(KDF_HKDF_SHA256.as_str(), "kdf/hkdf-sha256");
+    assert_eq!(KDF_HKDF_SHA256.to_string(), "kdf/hkdf-sha256");
+    // The family segment is the operation, not the hash it is built on.
+    assert_eq!(KDF_HKDF_SHA256.family(), "kdf");
 }
