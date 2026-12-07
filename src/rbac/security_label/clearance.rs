@@ -84,10 +84,18 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 /// # `amr` that is missing entirely
 ///
 /// Treated as a password session ([`CapabilityTier::Password`]), never as
-/// [`CapabilityTier::Anonymous`]: a session with no `amr` claim is a host that
-/// predates the claim or a password-only sign-in, and treating it as anonymous
-/// would deny every management route on the day this lands — the opposite of
-/// the soft landing observation mode exists for.
+/// [`CapabilityTier::Anonymous`]. **This contradicts the session crate's own
+/// reading of the same shape**: `client_credentials` sessions carry no `amr`
+/// *because nothing was authenticated in the user sense*
+/// (`src/auth/provider/client_auth.rs`), and a host that treated absence as
+/// "no proof" would be reading it correctly. The contradiction is kept
+/// deliberate for one reason - soft landing: a password-only sign-in that
+/// predates the claim is the common case, and reading absence as anonymous
+/// would deny every management route the day this lands. Slice C must resolve
+/// it before the gate can refuse: either the login pipeline always writes
+/// `amr` (making absence mean `client_credentials`), or the gate takes the
+/// grant kind alongside. Until then observation mode makes the choice
+/// harmless, and this note is what keeps it from being read as settled.
 #[must_use]
 pub fn clearance_for(
     role: SystemRole,

@@ -274,10 +274,15 @@ fn read_consults_only_the_data_axis_on_a_data_only_object() {
     }
 }
 
-/// A read of a management route is capability-bound too: the object is marked
-/// on the capability axis, and the stricter of the two axes governs every
-/// operation on it — so a password-only `Admin` cannot even read the route's
-/// mark, and a second-factor `Secret` subject can.
+/// A read of a management route is capability-bound too. The object is marked
+/// on both axes, and a capability-bound object consults the capability axis
+/// for every operation - so this is the stricter-of-two rule at work, not a
+/// special case for reads. Note what does *not* stop the password-only `Admin`
+/// here: the data axis. `rbac.manage` is `Restricted` and an `Admin`'s data
+/// ceiling is `Secret`, so the data axis passes; the refusal comes from the
+/// capability axis alone. That is the half the decision's "a password-only
+/// member and an FIDO member must judge differently" needs, and the assertion
+/// below names it.
 #[test]
 fn management_route_read_also_consults_the_capability_axis() {
     let password_admin = clearance_for(SystemRole::Admin, None, &amr(&PWD), false);
@@ -764,4 +769,71 @@ fn write_and_admin_are_capability_bound_read_is_not() {
     assert!(Op::Write.is_capability_bound());
     assert!(Op::Admin.is_capability_bound());
     assert_eq!(Op::all(), [Op::Read, Op::Write, Op::Admin]);
+}
+
+/// The recognition table, name by name. Each name is pinned on its own so
+/// removing a match arm cannot pass as "an unrecognised name".
+///
+/// MUT:recognition-table-shrinks (dropping any arm below reds its line).
+#[test]
+fn every_recognised_amr_name_is_pinned_individually() {
+    let names = [
+        ("fido", CapabilityTier::HardwareKey),
+        ("otp", CapabilityTier::SecondFactor),
+        ("mfa", CapabilityTier::SecondFactor),
+    ];
+
+    for (name, expected) in names {
+        assert_eq!(
+            CapabilityTier::for_amr(&[name.to_owned()]),
+            expected,
+            "{name} must map to {expected:?}"
+        );
+    }
+
+    // And the names the pipeline writes that are deliberately NOT factors.
+    for name in ["recovery", "pwd", "", "webauthn"] {
+        assert_eq!(
+            CapabilityTier::for_amr(&[name.to_owned()]),
+            CapabilityTier::Password,
+            "{name:?} must not raise the tier"
+        );
+    }
+}
+
+/// A write of a high-data-label object with a floor capability consults the
+/// data axis: the capability bound is for capability-bound objects, and a
+/// data-only object's write is still a data judgement. (The catalog has no
+/// such object yet, so this constructs one - the public `judge` promises the
+/// rule for every object, not only the three in the table.)
+///
+/// MUT:write-skips-the-data-axis (making `Op::Write` ignore the data label
+/// reds this).
+#[test]
+fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
+    let weak_reader = Clearance {
+        data: DataLabel::Internal,
+        capability: CapabilityTier::HardwareKey,
+    };
+    let secret_data_only = ObjectLabel {
+        data: DataLabel::Secret,
+        capability: CapabilityTier::Anonymous,
+    };
+
+    let verdict = judge(weak_reader, secret_data_only, Op::Write);
+    assert!(
+        !verdict.is_allow(),
+        "a write of Secret data by an Internal-clearance subject must refuse"
+    );
+    let denial = verdict.denial().expect("a refusal carries its reason");
+    assert_eq!(
+        denial.axis,
+        Axis::Data,
+        "and the refusal is the data axis, not the capability axis"
+    );
+    assert_eq!(
+        denial.needed,
+        DataLabel::Secret,
+        "naming the label the object demanded"
+    );
 }

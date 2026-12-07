@@ -176,7 +176,12 @@ impl CapabilityTier {
     ///
     /// An unrecognised `amr` name (a deployment's own factor) is ignored rather
     /// than trusted: it cannot raise the tier, matching the step-up module's
-    /// rule that an unknown value is the weakest, never the strongest.
+    /// rule that an unknown value is the weakest, never the strongest. That
+    /// includes `recovery`, which the login pipeline does write
+    /// (`journey::amr_of` for `Presented::Recovery`): a recovery code proves
+    /// possession of a fallback, not a second factor, and a session opened with
+    /// one is deliberately a password-tier session. The set below is the whole
+    /// recognition table - a name not in it never raises the tier.
     #[must_use]
     pub fn for_amr(amr: &[String]) -> Self {
         let mut tier = Self::Password;

@@ -30,12 +30,16 @@
 //! the first is the designed default and must never deny a route the platform
 //! has not marked, and the second is a defect and must never permit one.
 //!
-//! In this slice the permission vocabulary *is* the closed list (every leaf of
-//! the permission enum, which enumerates its own vocabulary), so `Unclassified` is unreachable through [`label_of`] and is
-//! reachable only through [`label_of_path`] with a name outside the vocabulary.
-//! That is the honest shape: the enum is the vocabulary, a string is not. A
-//! host that keys its routes by string gets the `Unclassified` branch, and one
-//! that keys them by `Permission` cannot have a typo at all.
+//! Through [`label_of`] `Unclassified` is unreachable: the enum is the
+//! vocabulary, and every variant has a row or the unmarked default. Through
+//! [`label_of_path`] it is reachable with any name outside the vocabulary -
+//! and that is not a hypothetical host shape. The two objects the decision
+//! named that have no leaf of their own (above) are reached by *string* in the
+//! host, because the string is where the substitution lives; a host that
+//! spells the route `provider.api_key` rather than `provider.update` lands in
+//! this branch, which is the right answer for a route the table does not
+//! know. `Unclassified` is not a dead arm here - it is what a mis-keyed route
+//! gets.
 
 use std::sync::LazyLock;
 
