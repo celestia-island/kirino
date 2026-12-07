@@ -1,0 +1,246 @@
+//! The closed table: which permission is an "important object", and at what
+//! label.
+//!
+//! GB/T 22239-2019 8.1.4.2 g asks the platform to mark **重要** objects, not
+//! every object — marking everything is indistinguishable from marking nothing
+//! (every route would need `Secret` and the demonstration would show a wall).
+//! So the table is deliberately a short *closed* list written in code:
+//!
+//! - it does not live in a database, so there is no column to add in four
+//!   services, no migration, and no way for a row to disagree with the code
+//!   that judges it;
+//! - it is closed in the sense that matters: **a permission the list does not
+//!   name is unmarked**, not error, not unknown.
+//!
+//! # The two "missing" cases, and why they are not the same
+//!
+//! The design spike says two things that read like a contradiction: "an
+//! unlisted permission defaults to `Public`" and "a missing table entry is not
+//! `Allow`". They are about different table entries, and the resolution is:
+//!
+//! | case | what is missing | verdict |
+//! |---|---|---|
+//! | the permission is in the closed vocabulary but not in this table | its *marking* | unmarked → both axes at the floor → [`MacVerdict::Allow`](super::model::MacVerdict::Allow) |
+//! | the object's label cannot be established at all | the *entry itself* | [`MacVerdict::Unclassified`](super::model::MacVerdict::Unclassified) |
+//!
+//! "Missing is not `Allow`" is a rule about **failing to judge**, not about
+//! **failing to find a row**: an unmarked object is a judged `Allow` (its
+//! mark is "none"), whereas an object whose mark cannot be read is an
+//! unjudged `Unclassified`. The practical difference is which side errors:
+//! the first is the designed default and must never deny a route the platform
+//! has not marked, and the second is a defect and must never permit one.
+//!
+//! In this slice the permission vocabulary *is* the closed list (every leaf of
+//! the permission enum, which enumerates its own vocabulary), so `Unclassified` is unreachable through [`label_of`] and is
+//! reachable only through [`label_of_path`] with a name outside the vocabulary.
+//! That is the honest shape: the enum is the vocabulary, a string is not. A
+//! host that keys its routes by string gets the `Unclassified` branch, and one
+//! that keys them by `Permission` cannot have a typo at all.
+
+use std::sync::LazyLock;
+
+use crate::rbac::permission::Permission;
+
+use super::model::{CapabilityTier, DataLabel, ObjectLabel};
+
+/// Resolve a catalog path into its permission point.
+///
+/// # Why a path and not the nested variant
+///
+/// `hierarchical_permission!` declares the leaf enums in a private
+/// `__permission_inner` module, so a point outside `permission.rs` can only be
+/// reached through [`Permission::from_path`] — there is no public constructor
+/// for `Permission::Rbac(Rbac::Manage)`. Naming the point by **row key**
+/// (`"rbac.manage"`) rather than by a resolved value is also the right shape
+/// for a table of routes: the row says which route it is about, and
+/// one resolver turns into a value once.
+///
+/// # Why resolution is checked, not unwrapped
+///
+/// A path that stopped resolving (a rename upstream) must not silently become
+/// "not in the table" — that would unmark an important object in silence, which
+/// is the single worst failure this table can have. The constructor therefore
+/// panics with the offending path: it runs once per process, on a path literal
+/// a reviewer can read against `permission.rs`, and a panic there is a startup
+/// failure rather than a quiet loosening of the gate. (Panicking is not
+/// *runtime* behaviour of the gate — [`can_access`](super::decide::can_access)
+/// never panics; this is process initialisation of a static.)
+/// Resolve one catalog path, failing loudly if the vocabulary no longer has it.
+fn resolve(path: &'static str) -> Permission {
+    Permission::from_path(path).unwrap_or_else(|| {
+        panic!("the security-label table names `{path}`, which the permission catalog no longer defines")
+    })
+}
+
+/// One row of the closed table.
+///
+/// A row is public so a report can enumerate the table ([`CLOSED_TABLE`]) —
+/// "which objects are marked" is itself a compliance artifact. The fields are
+/// not a constructor: [`label_of`] is the only way a request gets its label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// The permission point the object belongs to.
+    pub permission: Permission,
+    /// The object's mark on both axes.
+    pub label: ObjectLabel,
+    /// The external (Chinese) name of the object, for a report or a marker on
+    /// an operator console. Never parsed.
+    pub name_zh: &'static str,
+}
+
+/// A password-or-lower subject may touch no management route: management
+/// routes need at least [`CapabilityTier::SecondFactor`].
+const MANAGED_BY: CapabilityTier = CapabilityTier::SecondFactor;
+
+/// Key material is the one object that is both read- and write-sensitive, so
+/// it carries a higher tier than an ordinary management route.
+const KEY_MATERIAL: CapabilityTier = CapabilityTier::HardwareKey;
+
+/// The three important objects the decision named, in order, each with the
+/// reason it is important.
+///
+/// Node side, a row is `(permission path, data label, capability tier)`.
+const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
+    (
+        // Granting a role is granting authority itself: the highest-leverage
+        // write in the RBAC surface, and the one an escalation goes through.
+        "rbac.manage",
+        DataLabel::Restricted,
+        MANAGED_BY,
+        "角色授权管理",
+    ),
+    (
+        // Writing a workspace's membership decides who the workspace's other
+        // authority applies to; it is the group-role write the decision named.
+        "workspace.manage",
+        DataLabel::Restricted,
+        MANAGED_BY,
+        "业务组/工作区管理",
+    ),
+    (
+        // The one object that is both: an API key is data whose disclosure is
+        // a credential leak (data axis) and an authority the platform holds on
+        // its users' behalf (capability axis). Marked on both axes, which is
+        // exactly what makes a *read* of it consult the capability axis too —
+        // the stricter-of-two rule, expressed as data.
+        "provider.update",
+        DataLabel::Restricted,
+        KEY_MATERIAL,
+        "模型提供方密钥写入",
+    ),
+];
+
+/// The `Public` controls: objects that are deliberately *unmarked*.
+///
+/// They exist so the table has a contrast row — a reader (and the assessment
+/// team) can see what "not important" looks like next to what "important"
+/// looks like, and so a test can prove the default is real rather than a
+/// consequence of an empty table. They are `Public` on both axes, i.e. the
+/// same value [`ObjectLabel::unmarked`] yields for a permission the table does
+/// not name at all; listing them is a statement of intent, not a distinction
+/// in behaviour.
+const CONTROL_ROWS: [(&str, DataLabel, CapabilityTier, &str); 2] = [
+    (
+        // Reading configuration is ordinary internal material. Unlisted on the
+        // marked side by design: the platform's config read path is not a
+        // marked object, and marking it `Restricted` would be the "mark
+        // everything" failure the standard's word 重要 exists to avoid.
+        "config.read",
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        "配置读取",
+    ),
+    (
+        // Browsing the plugin catalog: readable, not writable here, and it is
+        // what most members hit first — a marked default would put the wall in
+        // front of the landing page.
+        "plugin.read",
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        "插件目录浏览",
+    ),
+];
+
+/// The whole table: the important objects, then the `Public` controls,
+/// resolved once on first use.
+///
+/// Every row is a permission point and no permission repeats, which is what
+/// makes "the first row that matches" a well-defined answer in [`label_of`]. A
+/// path that no longer resolves panics here rather than turning into a silently
+/// unmarked object — see the module docs on `resolve`.
+pub static CLOSED_TABLE: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
+    IMPORTANT_ROWS
+        .iter()
+        .chain(CONTROL_ROWS.iter())
+        .map(|(path, data, capability, name_zh)| CatalogEntry {
+            permission: resolve(path),
+            label: ObjectLabel::new(*data, *capability),
+            name_zh,
+        })
+        .collect()
+});
+
+/// The label of one object.
+///
+/// # Resolution order
+///
+/// 1. A row of [`CLOSED_TABLE`] — its label.
+/// 2. Any other permission in the vocabulary — [`ObjectLabel::unmarked`]
+///    (`Public`, lowest tier). This is the designed default, not a failure:
+///    see the module docs for why an unmarked object is `Allow` and an
+///    unjudgeable one is `Unclassified`.
+///
+/// The `resource` argument is the host's object identifier — the same key the
+/// host already passes to its own `has_permission`
+/// (`rbac_grants.resource_id`). It cannot select a different *label* in this
+/// slice, because labels live in code and per-resource overrides would be a
+/// table that grows until the closed-table argument is lost. It is in the
+/// signature now because the verdict path needs it for the audit record and
+/// because slice E pins per-row demos on it — dropping it later from a public
+/// signature would be the breaking change, adding it is not.
+#[must_use]
+pub fn label_of(permission: Permission, resource: Option<&str>) -> ObjectLabel {
+    let _ = resource;
+    label_of_permission(permission)
+}
+
+/// The label of a permission, ignoring the object identifier.
+///
+/// The half of [`label_of`] that has an answer for a permission in the
+/// vocabulary by construction.
+#[must_use]
+pub fn label_of_permission(permission: Permission) -> ObjectLabel {
+    CLOSED_TABLE
+        .iter()
+        .find(|entry| entry.permission == permission)
+        .map_or_else(ObjectLabel::unmarked, |entry| entry.label)
+}
+
+/// The label of an object named by string — the host's path form.
+///
+/// `Ok` for a name in the vocabulary (whether the table marks it or not),
+/// `Err` for a name outside it. The `Err` arm is the only route to
+/// [`MacVerdict::Unclassified`](super::model::MacVerdict::Unclassified):
+/// a host keying routes by string can mistype, and a typo must be "I cannot
+/// judge this", never "unmarked therefore open".
+///
+/// # Errors
+///
+/// Returns the rejected name back so the caller can log it verbatim without
+/// holding a copy first.
+pub fn label_of_path(path: &str) -> Result<ObjectLabel, String> {
+    let permission = Permission::from_path(path).ok_or_else(|| path.to_owned())?;
+    Ok(label_of_permission(permission))
+}
+
+/// The rows of the table that are marked (`Restricted` and above on either
+/// axis), in table order — the "important objects" list a compliance report
+/// enumerates.
+pub fn important_objects() -> impl Iterator<Item = &'static CatalogEntry> {
+    CLOSED_TABLE.iter().filter(|entry| entry.label.is_marked())
+}
+
+/// The rows of the table that are deliberately unmarked, in table order.
+pub fn unmarked_controls() -> impl Iterator<Item = &'static CatalogEntry> {
+    CLOSED_TABLE.iter().filter(|entry| !entry.label.is_marked())
+}
