@@ -300,7 +300,7 @@ fn the_envelope_error_maps_to_a_config_error_for_every_variant() {
             E::NotUtf8 => "notutf8",
             // `kirino-config` takes the envelope with its default features,
             // so the `base64` variant is always present on this side.
-    // MUT:base64-feature-off (the variant is behind it; see the note above).
+            // MUT:base64-feature-off (the variant is behind it; see the note above).
             E::Base64 => "base64",
             E::Read(_) => "read",
             // Reachable only if a future `EnvelopeError` variant lands; the
