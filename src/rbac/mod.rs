@@ -12,6 +12,8 @@ pub mod identity_subject;
 pub mod permission;
 pub mod policy;
 pub mod scope;
+#[cfg(feature = "rbac-security-label")]
+pub mod security_label;
 pub mod session;
 pub mod shared;
 pub mod store;

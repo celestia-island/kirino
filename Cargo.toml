@@ -38,6 +38,11 @@ rbac-hierarchy = ["rbac-core"]
 rbac-constraints = ["rbac-core"]
 rbac-db-session = ["rbac-core", "dep:lacrymira", "dep:lacrymira-pg"]
 rbac-dynamic = ["rbac-core"]
+# Security labels and the mandatory-access gate as a pure model: the two axes,
+# the closed object table and `can_access` in observation mode (`WouldDeny`,
+# nothing refused). Off by default and pure: it adds no dependency and no
+# storage, and a host that has not wired it pays nothing.
+rbac-security-label = ["rbac-core"]
 rbac-full = ["rbac-inmemory", "rbac-hierarchy", "rbac-constraints", "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth", "auth-mfa", "login-pipeline"]
 auth-password = ["dep:argon2"]
 auth-jwt = ["dep:jsonwebtoken"]
