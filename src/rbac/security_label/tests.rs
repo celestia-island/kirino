@@ -941,7 +941,7 @@ fn the_decisions_own_object_names_resolve_to_their_marked_rows() {
 
 /// A hardware-key subject whose *clearance* is below the object's data label is
 /// refused on the data axis — the login proof does not buy reads. This is the
-/// cell the strong-side pin above cannot reach (it only walks objects whose
+/// cell the strong-side pin above cannot reach (it walks objects whose
 /// capability is at the floor, where the data and capability rules agree).
 ///
 /// MUT:proof-buys-reads (making `judge` skip the data axis for a strong-proof

@@ -154,13 +154,13 @@ const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
 ];
 
 /// The routes the two decision objects USED to be substitutes for, kept
-/// marked for as long as any host still gates them by these names. Slice E
+/// marked while any host still spells them by these names. Slice E
 /// moves the hosts' gates onto `workspace.grant` / `provider.api_key`; when
 /// every host has moved, these rows go (and with them the reason this table
 /// carries five marked rows for three objects).
 ///
-/// The labels are the same as the rows they protected before the rename: the
-/// migration moves the NAME, never the protection.
+/// The labels are the same as the rows they replaced before the rename: the
+/// migration moves the NAME, never the label that changes.
 const MIGRATION_ROWS: [(&str, DataLabel, CapabilityTier, &str); 2] = [
     (
         // Keeps this key in the table while hosts still spell it: dropping the
