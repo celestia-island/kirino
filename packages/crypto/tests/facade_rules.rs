@@ -524,7 +524,7 @@ fn kdf_and_kex_answer_only_for_their_own_family() {
         let kdf_resolved = StaticRegistry.kdf(id).is_some();
         assert_eq!(
             kdf_resolved,
-            id == KDF_HKDF_SHA256 && cfg!(feature = "classic"),
+            id == KDF_HKDF_SHA256,
             "kdf() must resolve only kdf/hkdf-sha256, not {id} (family {family})"
         );
 
@@ -543,11 +543,30 @@ fn kdf_and_kex_answer_only_for_their_own_family() {
         }
     }
 
-    // The positive control, so a registry that answered `None` everywhere does
-    // not pass the sweep: the one implemented KEX still resolves.
+    // The positive controls, so a registry that answered `None` everywhere does
+    // not pass the sweep: both implemented accessors still resolve. `kdf` needs
+    // its own because `KDF_HKDF_SHA256` is deliberately absent from `ALL_IDS`
+    // (that list is the cross-family sweep's material, not a roster of every
+    // identifier), so the sweep alone never exercises kdf's positive side.
     assert!(
         StaticRegistry.kex(KEX_X25519).is_some(),
-        "the sweep must not be passable by a registry that answers nothing"
+        "the sweep must not be passable by a registry that answers nothing (kex)"
+    );
+    assert!(
+        StaticRegistry.kdf(KDF_HKDF_SHA256).is_some(),
+        "the sweep must not be passable by a registry that answers nothing (kdf)"
+    );
+
+    // And the fact that makes the control necessary, pinned so it cannot drift:
+    // `ALL_IDS` carries no kdf identifier, which is why the positive side above
+    // has to be asserted separately.
+    //
+    // MUT:kdf-id-joins-the-sweep - adding `KDF_HKDF_SHA256` to `ALL_IDS` reds
+    // this.
+    assert!(
+        !ALL_IDS.contains(&KDF_HKDF_SHA256),
+        "ALL_IDS is the cross-family sweep's material and must stay free of the kdf id; \
+         adding it would make the kdf assertions below vacuous"
     );
 }
 
