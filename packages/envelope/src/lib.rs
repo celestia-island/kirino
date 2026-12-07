@@ -62,7 +62,30 @@ fn hrp(s: &str) -> bech32::Hrp {
 
 /// Errors from sealing, opening, and parsing key text. No variant carries key
 /// material or plaintext; [`fmt::Display`] is safe to log.
+///
+/// # Why `non_exhaustive`
+///
+/// This enum has six variants and reason to grow (a new construction, a new
+/// key-text form, a new base64-era input). Without this attribute every added
+/// variant is a **breaking** change: a downstream `match` that spelled out all
+/// the arms compiles today and fails with `E0004` the day the seventh arrives.
+/// With it, adding a variant is a patch-level event for anyone who wrote the
+/// `_ =>` arm this attribute forces them to write.
+///
+/// The cost is one arm at every call site, paid once. In this family the arm
+/// has a natural body: `kirino-config`'s `map_error` already collapses
+/// "tampered" and "opened but not UTF-8" into one value-free `Decrypt`, so a
+/// future variant defaults to that rather than inventing an oracle.
+///
+/// Note for this crate's own code: `non_exhaustive` is **not** enforced inside
+/// the defining crate — a `match` on `EnvelopeError` written *in* here may omit
+/// the `_` arm and still compile. The regression pin therefore lives in
+/// `kirino-config`, where the attribute is load-bearing in both directions:
+/// with it, an exhaustive `match` there fails with `E0004`; without it, the `_`
+/// arm such a match is forced to carry becomes an unreachable pattern, which
+/// this workspace denies. See `packages/config/tests/law.rs`.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EnvelopeError {
     /// The input is not a well-formed seal (too short, or not one of ours).
     #[error("malformed seal: {0}")]
