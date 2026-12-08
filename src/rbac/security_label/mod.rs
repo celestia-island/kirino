@@ -16,11 +16,12 @@
 //!
 //! The discretionary half is the host's and is an *input*; this module never
 //! reads a grant row, a role default or a deny set. The mandatory half is
-//! computed here from two independent axes:
+//! computed here from two independent scales and one membership side:
 //!
-//! | axis | subject side | object side | consulted for |
+//! | side | subject side | object side | consulted for |
 //! |---|---|---|---|
 //! | data | [`Clearance::data`] — from the role | [`ObjectLabel::data`] | reads, and every operation on a capability-bound object |
+//! | category | [`Clearance::cats`] — never derived; a host grants compartments | [`ObjectLabel::cats`] | every operation on a compartmented object |
 //! | capability | [`Clearance::capability`] — from `amr` / change-only state | [`ObjectLabel::capability`] | writes and administration, and every operation on a capability-bound object |
 //!
 //! Two axes rather than one ordered lattice, because the platform's two
@@ -30,6 +31,13 @@
 //! of them, and the plan that this replaces — marking management routes by
 //! clearance alone — produced the perverse rule that a password-only member
 //! cannot touch their own group while a FIDO user can.
+//!
+//! The third side is not a third ladder: a compartment ([`Category`]) is a
+//! *membership*, compared by set containment (`object.cats ⊆ clearance.cats`),
+//! so it can be granted and withheld one object at a time without disturbing
+//! either order. Both sides empty — which is every row of the table and every
+//! derivation today — is vacuously satisfied, so the rule adds a decision
+//! without changing one.
 //!
 //! # Why a separate module and not `rbac::scope`
 //!
@@ -84,5 +92,8 @@ pub use self::{
     },
     clearance::{clearance_for, role_data_ceiling, workspace_data_ceiling},
     decide::{can_access, can_access_path, judge, may_label},
-    model::{Axis, CapabilityTier, Clearance, DataLabel, Denial, MacVerdict, ObjectLabel, Op},
+    model::{
+        AuditFields, Axis, CapabilityTier, Category, Clearance, DataLabel, Denial, MacVerdict,
+        ObjectLabel, Op,
+    },
 };

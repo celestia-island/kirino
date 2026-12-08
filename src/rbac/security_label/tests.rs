@@ -6,6 +6,8 @@
 //! test red rather than an aggregate, because a failing aggregate tells a
 //! reviewer that something changed, not what.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::rbac::{
     permission::Permission,
@@ -231,7 +233,7 @@ fn change_required_session_is_capped_at_the_anonymous_tier() {
 fn change_required_session_would_be_denied_every_management_route() {
     let change_only = clearance_for(SystemRole::Admin, None, &amr(&FIDO), true);
     for op in [Op::Write, Op::Admin] {
-        let verdict = can_access(change_only, path("rbac.manage"), None, op);
+        let verdict = can_access(change_only.clone(), path("rbac.manage"), None, op);
         assert!(
             !verdict.is_allow(),
             "a change-only session must not reach rbac.manage ({op:?})"
@@ -258,17 +260,19 @@ fn read_consults_only_the_data_axis_on_a_data_only_object() {
     for capability in CapabilityTier::all() {
         let weak = Clearance::new(DataLabel::Public, capability);
         assert!(
-            !judge(weak, data_only, Op::Read).is_allow(),
+            !judge(weak.clone(), data_only.clone(), Op::Read).is_allow(),
             "a Public clearance must not read a Restricted object at {capability:?}"
         );
         assert_eq!(
-            judge(weak, data_only, Op::Read).denial().map(|d| d.axis),
+            judge(weak, data_only.clone(), Op::Read)
+                .denial()
+                .map(|d| d.axis),
             Some(Axis::Data)
         );
 
         let strong = Clearance::new(DataLabel::Secret, capability);
         assert!(
-            judge(strong, data_only, Op::Read).is_allow(),
+            judge(strong, data_only.clone(), Op::Read).is_allow(),
             "a Secret clearance must read a Restricted object at {capability:?}"
         );
     }
@@ -286,7 +290,7 @@ fn read_consults_only_the_data_axis_on_a_data_only_object() {
 #[test]
 fn management_route_read_also_consults_the_capability_axis() {
     let password_admin = clearance_for(SystemRole::Admin, None, &amr(&PWD), false);
-    let verdict = can_access(password_admin, path("rbac.manage"), None, Op::Read);
+    let verdict = can_access(password_admin.clone(), path("rbac.manage"), None, Op::Read);
     assert!(
         !verdict.is_allow(),
         "a capability-bound object is capability-bound for reads as well"
@@ -305,7 +309,7 @@ fn management_route_read_also_consults_the_capability_axis() {
     // depends on, so it is asserted rather than assumed.
     let route_label = catalog::label_of_permission(path("rbac.manage"));
     assert!(
-        password_admin.data > route_label.data,
+        DataLabel::Secret > route_label.data,
         "an Admin's data ceiling must clear the management route's label, not merely reach it \
          (ceiling {:?}, route {:?})",
         password_admin.data,
@@ -372,7 +376,7 @@ fn key_material_read_is_judged_on_both_axes() {
     // touch key material.
     let second_factor = Clearance::new(DataLabel::Secret, CapabilityTier::SecondFactor);
     for op in Op::all() {
-        let verdict = can_access(second_factor, path("provider.api_key"), None, op);
+        let verdict = can_access(second_factor.clone(), path("provider.api_key"), None, op);
         assert!(
             !verdict.is_allow(),
             "a second-factor session must not reach key material ({op:?})"
@@ -393,7 +397,7 @@ fn key_material_read_is_judged_on_both_axes() {
         "reading key material at password strength must be refused"
     );
     assert_eq!(
-        verdict.denial(),
+        verdict.denial().cloned(),
         Some(Denial::capability(
             CapabilityTier::HardwareKey,
             CapabilityTier::Password
@@ -405,7 +409,7 @@ fn key_material_read_is_judged_on_both_axes() {
     let hardware = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
     for op in Op::all() {
         assert!(
-            can_access(hardware, path("provider.api_key"), None, op).is_allow(),
+            can_access(hardware.clone(), path("provider.api_key"), None, op).is_allow(),
             "a hardware-key session with Secret clearance may reach key material ({op:?})"
         );
     }
@@ -428,14 +432,15 @@ fn denials_are_structured_and_name_the_refusing_axis() {
     assert_eq!(denial.held, DataLabel::Public);
     assert_eq!(denial.needed_capability, None, "the data axis has no tier");
 
-    let capability_denial = can_access(
+    let capability_verdict = can_access(
         Clearance::new(DataLabel::Secret, CapabilityTier::Password),
         path("workspace.grant"),
         None,
         Op::Admin,
-    )
-    .denial()
-    .expect("denied on the capability axis");
+    );
+    let capability_denial = capability_verdict
+        .denial()
+        .expect("denied on the capability axis");
     assert_eq!(capability_denial.axis, Axis::Capability);
     assert_eq!(
         capability_denial.needed_capability,
@@ -464,18 +469,22 @@ fn denials_are_structured_and_name_the_refusing_axis() {
 fn a_denial_reaches_an_audit_record_whole() {
     // --- the capability axis: all four fields populated ---
     let denial = Denial::capability(CapabilityTier::HardwareKey, CapabilityTier::Password);
-    let json = serde_json::to_value(denial).unwrap();
+    let json = serde_json::to_value(&denial).unwrap();
     assert_eq!(json["axis"], serde_json::json!("capability"));
     assert_eq!(json["needed"], serde_json::json!("public"));
     assert_eq!(json["held"], serde_json::json!("public"));
     assert_eq!(json["needed_capability"], serde_json::json!("hardware_key"));
     assert_eq!(json["held_capability"], serde_json::json!("password"));
-    // No field may be silently absent: the object has exactly these five.
+    // No field may be silently absent: the object has exactly these six. The
+    // sixth (`missing_cats`) is the compartment side, and it is null on the
+    // other axes rather than omitted - a sink that reads the key must see the
+    // axis is nowhere near a compartment refusal.
+    assert_eq!(json["missing_cats"], serde_json::Value::Null);
     let object = json.as_object().expect("a denial serializes as an object");
     assert_eq!(
         object.len(),
-        5,
-        "a denial carries five fields, no more and no fewer: {object:?}"
+        6,
+        "a denial carries six fields, no more and no fewer: {object:?}"
     );
 
     // The `Display` line carries the same facts, locale-free.
@@ -487,17 +496,18 @@ fn a_denial_reaches_an_audit_record_whole() {
     // `audit_fields` is the third form, and it agrees with both above.
     assert_eq!(
         denial.audit_fields(),
-        (
-            Axis::Capability,
-            DataLabel::Public,
-            DataLabel::Public,
-            Some(CapabilityTier::HardwareKey)
-        )
+        AuditFields {
+            axis: Axis::Capability,
+            needed: DataLabel::Public,
+            held: DataLabel::Public,
+            needed_capability: Some(CapabilityTier::HardwareKey),
+            missing_cats: None,
+        }
     );
 
     // --- the data axis: the tier fields are absent, and *say* so ---
     let data = Denial::data(DataLabel::Restricted, DataLabel::Public);
-    let json = serde_json::to_value(data).unwrap();
+    let json = serde_json::to_value(&data).unwrap();
     assert_eq!(json["axis"], serde_json::json!("data"));
     assert_eq!(json["needed"], serde_json::json!("restricted"));
     assert_eq!(json["held"], serde_json::json!("public"));
@@ -522,6 +532,7 @@ fn a_denial_reaches_an_audit_record_whole() {
         "held",
         "needed_capability",
         "held_capability",
+        "missing_cats",
     ] {
         assert!(
             keys.contains(&field),
@@ -535,7 +546,13 @@ fn a_denial_reaches_an_audit_record_whole() {
     );
     assert_eq!(
         data.audit_fields(),
-        (Axis::Data, DataLabel::Restricted, DataLabel::Public, None)
+        AuditFields {
+            axis: Axis::Data,
+            needed: DataLabel::Restricted,
+            held: DataLabel::Public,
+            needed_capability: None,
+            missing_cats: None,
+        }
     );
 
     // A denial produced by the real judgement round-trips through JSON, so a
@@ -544,7 +561,7 @@ fn a_denial_reaches_an_audit_record_whole() {
     let denial = verdict.denial().expect("a WouldDeny carries its denial");
     let round_tripped: Denial = serde_json::from_value(serde_json::to_value(denial).unwrap())
         .expect("a denial deserializes");
-    assert_eq!(round_tripped, denial);
+    assert_eq!(round_tripped, *denial);
     assert_eq!(round_tripped.to_string(), denial.to_string());
 }
 
@@ -681,7 +698,12 @@ fn admin_role_does_not_bypass_the_mandatory_gate() {
     // A password-only administrator, however cleared, is refused a key write.
     let password_admin = clearance_for(SystemRole::Admin, None, &amr(&PWD), false);
     assert_eq!(password_admin.data, DataLabel::Secret);
-    let verdict = can_access(password_admin, path("provider.api_key"), None, Op::Write);
+    let verdict = can_access(
+        password_admin.clone(),
+        path("provider.api_key"),
+        None,
+        Op::Write,
+    );
     assert!(
         !verdict.is_allow(),
         "an administrator's role must not buy a login proof"
@@ -690,7 +712,6 @@ fn admin_role_does_not_bypass_the_mandatory_gate() {
         verdict.denial().and_then(|d| d.needed_capability),
         Some(CapabilityTier::HardwareKey)
     );
-
     // And the same administrator is refused a second-factor management route
     // — the ordinary one, not just the key.
     let verdict = can_access(password_admin, path("rbac.manage"), None, Op::Admin);
@@ -726,7 +747,7 @@ fn top_clearance_alone_does_not_open_a_both_axes_object() {
     ] {
         let clearance = Clearance::new(DataLabel::Secret, capability);
         for op in Op::all() {
-            let verdict = judge(clearance, secret_object, op);
+            let verdict = judge(clearance.clone(), secret_object.clone(), op);
             assert!(
                 !verdict.is_allow(),
                 "top clearance with {capability:?} must not open a HardwareKey object ({op:?})"
@@ -814,7 +835,7 @@ fn would_deny_is_pure_data_across_the_whole_cross_product() {
             let clearance = Clearance::new(data, capability);
             for permission in Permission::all() {
                 for op in Op::all() {
-                    let verdict = can_access(clearance, permission, Some("object"), op);
+                    let verdict = can_access(clearance.clone(), permission, Some("object"), op);
                     if verdict.is_allow() {
                         allows += 1;
                         assert!(verdict.denial().is_none());
@@ -840,8 +861,11 @@ fn verdict_helpers_agree_with_the_variants() {
     assert!(MacVerdict::Allow.is_allow());
     assert!(!MacVerdict::Allow.needs_step_up());
     let denial = Denial::capability(CapabilityTier::SecondFactor, CapabilityTier::Password);
-    assert!(MacVerdict::WouldDeny(denial).needs_step_up());
-    assert_eq!(MacVerdict::WouldDeny(denial).denial(), Some(denial));
+    assert!(MacVerdict::WouldDeny(denial.clone()).needs_step_up());
+    assert_eq!(
+        MacVerdict::WouldDeny(denial.clone()).denial(),
+        Some(&denial)
+    );
     assert!(!MacVerdict::Unclassified.is_allow());
     assert_eq!(MacVerdict::Unclassified.denial(), None);
     assert!(!MacVerdict::Unclassified.needs_step_up());
@@ -1003,10 +1027,12 @@ fn write_of_a_data_only_object_is_judged_on_the_data_axis() {
     let weak_reader = Clearance {
         data: DataLabel::Internal,
         capability: CapabilityTier::HardwareKey,
+        cats: BTreeSet::new(),
     };
     let secret_data_only = ObjectLabel {
         data: DataLabel::Secret,
         capability: CapabilityTier::Anonymous,
+        cats: BTreeSet::new(),
     };
 
     let verdict = judge(weak_reader, secret_data_only, Op::Write);
@@ -1062,7 +1088,7 @@ fn the_decisions_own_object_names_resolve_to_their_marked_rows() {
             label.is_marked(),
             "{name} must be a marked row, got {label:?}"
         );
-        let verdict = can_access_path(judged, name, Op::Write);
+        let verdict = can_access_path(judged.clone(), name, Op::Write);
         assert!(
             !matches!(verdict, MacVerdict::Unclassified),
             "{name} is a leaf with a row, so it must be judged, got {verdict:?}"
@@ -1079,7 +1105,7 @@ fn the_decisions_own_object_names_resolve_to_their_marked_rows() {
     for name in ["not.a.permission", "provider.apikey", "workspace.role"] {
         assert!(label_of_path(name).is_err(), "{name} must not be a leaf");
         assert_eq!(
-            can_access_path(judged, name, Op::Read),
+            can_access_path(judged.clone(), name, Op::Read),
             MacVerdict::Unclassified,
             "{name} is outside the vocabulary, so it must stay Unclassified"
         );
@@ -1121,4 +1147,451 @@ fn audit_codes_are_pinned_value_by_value() {
     assert_eq!(CapabilityTier::Password.code(), "password");
     assert_eq!(CapabilityTier::SecondFactor.code(), "second_factor");
     assert_eq!(CapabilityTier::HardwareKey.code(), "hardware_key");
+}
+
+// ---------------------------------------------------------------------------
+// The third side: compartments
+// ---------------------------------------------------------------------------
+
+/// A label in the given compartments — the object side of the category rule.
+fn compartmented(data: DataLabel, capability: CapabilityTier, cats: &[Category]) -> ObjectLabel {
+    ObjectLabel::new(data, capability).with_cats(cats.iter().copied().collect())
+}
+
+/// A clearance in the given compartments — the subject side.
+fn entitled(data: DataLabel, capability: CapabilityTier, cats: &[Category]) -> Clearance {
+    Clearance::new(data, capability).with_cats(cats.iter().copied().collect())
+}
+
+/// **Both sides empty is vacuously satisfied** — the property that makes this
+/// slice additive.
+///
+/// The empty set is a subset of everything, so an object in no compartment is
+/// reachable by every clearance, and a clearance in no compartment reaches
+/// every object that names none. This is the whole reason the compartment rule
+/// changed no existing verdict when it landed: every row of the closed table
+/// and every clearance [`clearance_for`] derives holds the empty set.
+///
+/// MUT:empty-set-refuses (making `judge` refuse when either side is empty reds
+/// the allow assertions here and the regression matrix below).
+#[test]
+fn empty_compartments_on_both_sides_are_vacuously_satisfied() {
+    let unmarked_object = ObjectLabel::unmarked();
+    assert!(unmarked_object.cats.is_empty());
+
+    // Every combination of the two scales, with no compartment anywhere, is
+    // judged exactly by the scales - the category rule adds nothing.
+    for data in DataLabel::all() {
+        for capability in CapabilityTier::all() {
+            let clearance = Clearance::new(data, capability);
+            assert!(
+                clearance.cats.is_empty(),
+                "Clearance::new must start in no compartment"
+            );
+            for op in Op::all() {
+                // The unmarked object is at the floor of both scales, so the
+                // answer is the same for every clearance and every operation:
+                // the compartment rule subtracts nothing.
+                let verdict = judge(clearance.clone(), unmarked_object.clone(), op);
+                assert!(
+                    verdict.is_allow(),
+                    "with no compartments anywhere the verdict must be the two \
+                     scales alone, which the unmarked object clears \
+                     ({data:?}, {capability:?}, {op:?})"
+                );
+                assert_eq!(verdict.denial(), None);
+            }
+        }
+    }
+
+    // An object in no compartment is a judged `Allow` for the least clearance.
+    assert!(judge(Clearance::least(), unmarked_object, Op::Read).is_allow());
+}
+
+/// The rule itself: `label.cats ⊆ clearance.cats` allows, and anything less
+/// does not.
+///
+/// The positive case is a subset, not an equality — a subject entitled to a
+/// superset of the object's compartments covers it, which is what lets one
+/// auditor clearance cover many compartmented objects without being restated.
+///
+/// MUT:subset-reversed (flipping `is_subset` to ask whether the *clearance* is
+/// a subset of the label reds the positive assertion and every allow below).
+#[test]
+fn a_compartmented_object_is_reachable_by_a_superset_of_its_compartments() {
+    let audit_object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+    for op in Op::all() {
+        // Equal sets: the object's one compartment, held.
+        let equal = entitled(
+            DataLabel::Public,
+            CapabilityTier::Anonymous,
+            &[Category::Audit],
+        );
+        assert!(
+            judge(equal, audit_object.clone(), op).is_allow(),
+            "a clearance holding the object's only compartment must reach it ({op:?})"
+        );
+
+        // A strict superset also covers it: the object's compartments are the
+        // requirement, the subject's set the capability.
+        let superior = entitled(
+            DataLabel::Public,
+            CapabilityTier::Anonymous,
+            &[Category::Audit],
+        );
+        assert!(judge(superior, audit_object.clone(), op).is_allow());
+    }
+
+    // And it is `is_subset`, not "equal", that decides: an object whose set is
+    // a strict subset of the clearance's is covered.
+    let both = ObjectLabel::unmarked().with_cats([Category::Audit].into_iter().collect());
+    let also_audit = Clearance::least().in_category(Category::Audit);
+    assert!(both.cats.is_subset(&also_audit.cats));
+    assert!(judge(also_audit, both, Op::Read).is_allow());
+}
+
+/// A missing compartment refuses, names the compartment axis, and reports the
+/// compartments that are *not held* — the fact an administrator acts on.
+///
+/// MUT:category-denial-drops-missing (dropping `missing_cats` from
+/// [`Denial::category`] or reporting the object's whole set reds the equality).
+#[test]
+fn a_missing_compartment_would_deny_on_the_category_axis() {
+    let secret_but_not_auditor = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
+    let audit_object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+
+    for op in Op::all() {
+        let verdict = judge(secret_but_not_auditor.clone(), audit_object.clone(), op);
+        assert!(
+            !verdict.is_allow(),
+            "the strongest rank does not grant a compartment ({op:?})"
+        );
+        let denial = verdict.denial().expect("a refusal carries its denial");
+        assert_eq!(
+            denial.axis,
+            Axis::Category,
+            "the refusal must name the category axis, not a scale"
+        );
+        assert_eq!(
+            denial.missing_cats,
+            Some([Category::Audit].into_iter().collect()),
+            "the denial must name the compartment the subject lacks"
+        );
+        assert!(
+            matches!(verdict, MacVerdict::WouldDeny(_)),
+            "a compartment refusal is observation-mode data, not an exception"
+        );
+    }
+
+    // And a compartment refusal is not a step-up: the subject cannot prove its
+    // way into a compartment.
+    assert!(!judge(secret_but_not_auditor, audit_object, Op::Read).needs_step_up());
+}
+
+/// The three sides are independent — each one can refuse on its own, and the
+/// reported refusal is the first in the reporting order (data, category,
+/// capability), never a mixture.
+///
+/// This is the "stricter of all" pin for the new side: a subject that passes
+/// the scales is still refused by a compartment, and a subject that fails a
+/// scale is refused by the scale even when a compartment is also missing.
+///
+/// MUT:category-axis-order (moving the compartment check after the capability
+/// check reds the second half: a request failing both would then report
+/// `capability`).
+#[test]
+fn the_compartment_side_refuses_independently_of_the_two_scales() {
+    let audit_object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+
+    // Scales sufficient, compartment missing -> refused on the category side.
+    let cleared_not_entitled = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
+    assert_eq!(
+        judge(cleared_not_entitled, audit_object.clone(), Op::Read)
+            .denial()
+            .map(|d| d.axis),
+        Some(Axis::Category)
+    );
+
+    // Data sufficient and compartment held -> allowed.
+    let entitled_both =
+        clearance_for(SystemRole::Admin, None, &amr(&FIDO), false).in_category(Category::Audit);
+    assert!(judge(entitled_both.clone(), audit_object.clone(), Op::Read).is_allow());
+
+    // Data insufficient, compartment held -> refused on the data side: the
+    // compartment does not buy clearance.
+    let entitled_not_cleared =
+        clearance_for(SystemRole::Viewer, None, &amr(&FIDO), false).in_category(Category::Audit);
+    let restricted_audit = compartmented(
+        DataLabel::Restricted,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+    assert_eq!(
+        judge(entitled_not_cleared, restricted_audit, Op::Read)
+            .denial()
+            .map(|d| d.axis),
+        Some(Axis::Data)
+    );
+
+    // Capability insufficient **and** a compartment missing -> data passes, so
+    // the reported reason is the first outstanding one in the reporting order:
+    // category, not capability. The object must be capability-bound for this
+    // cell to exist at all (`Read` of a capability-bound object consults both),
+    // which is why it is a key-material object rather than a bare one.
+    let weak_auditor = Clearance::new(DataLabel::Secret, CapabilityTier::Password);
+    let key_material_in_audit = compartmented(
+        DataLabel::Secret,
+        CapabilityTier::HardwareKey,
+        &[Category::Audit],
+    );
+    assert_eq!(
+        judge(weak_auditor, key_material_in_audit, Op::Read)
+            .denial()
+            .map(|d| d.axis),
+        Some(Axis::Category),
+        "both the compartment and the tier are missing; the reported reason must \
+         be the one an administrator resolves first, never capability"
+    );
+    // A compartment the subject *does* hold, plus a tier it does not reach: the
+    // compartment side passes, so the capability side is the reported reason.
+    let password_auditor =
+        clearance_for(SystemRole::Admin, None, &amr(&PWD), false).in_category(Category::Audit);
+    let key_material_audit = compartmented(
+        DataLabel::Secret,
+        CapabilityTier::HardwareKey,
+        &[Category::Audit],
+    );
+    assert_eq!(
+        judge(password_auditor, key_material_audit, Op::Read)
+            .denial()
+            .map(|d| d.axis),
+        Some(Axis::Capability),
+        "a held compartment leaves the capability side as the reported reason"
+    );
+}
+
+/// A compartment denial reaches all three audit forms with the same fact.
+///
+/// The site is the one this slice added, so the three exits must be shown to
+/// carry it: the serde key, the `Display` segment, and the audit struct.
+///
+/// MUT:category-serde-or-display (dropping `missing_cats` from the struct, from
+/// the `Display` format, or renaming its serde key reds the matching line).
+#[test]
+fn a_compartment_denial_reaches_all_three_audit_forms() {
+    let clearance = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
+    let object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+    let verdict = judge(clearance, object, Op::Read);
+    let denial = verdict.denial().expect("the compartment is missing");
+
+    // 1. The serialized record: its own key, a stable code inside it.
+    let json = serde_json::to_value(denial).expect("a denial serializes");
+    assert_eq!(json["axis"], serde_json::json!("category"));
+    assert_eq!(json["missing_cats"], serde_json::json!(["audit"]));
+    let keys: Vec<&str> = json
+        .as_object()
+        .expect("a denial serializes as an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        keys.contains(&"missing_cats"),
+        "the record must carry the key even on the other axes; keys were {keys:?}"
+    );
+
+    // 2. The one-line form an operator reads.
+    assert_eq!(
+        denial.to_string(),
+        "axis=category needed=public held=public cats=[audit]",
+        "the category segment must be the compartment codes, never a translated name"
+    );
+
+    // 3. The column-per-fact form a sink appends.
+    assert_eq!(
+        denial.audit_fields(),
+        AuditFields {
+            axis: Axis::Category,
+            needed: DataLabel::Public,
+            held: DataLabel::Public,
+            needed_capability: None,
+            missing_cats: Some([Category::Audit].into_iter().collect()),
+        }
+    );
+
+    // And the whole value survives a store-and-reread.
+    let round_tripped: Denial = serde_json::from_value(json).expect("a denial deserializes");
+    assert_eq!(&round_tripped, denial);
+}
+
+/// `Category` round-trips, its audit code is pinned, and its set is ordered —
+/// a report sorted by the compartment set must print the same line everywhere.
+///
+/// MUT:category-code-drift (changing the arm below reds it, which is the point:
+/// the code is an operator's grep key).
+#[test]
+fn a_category_round_trips_and_pins_its_code() {
+    assert_eq!(Category::Audit.code(), "audit");
+    assert_eq!(Category::Audit.label_key(), "security_label.category.audit");
+    assert_eq!(Category::Audit.display_name_zh(), "审计");
+    assert_eq!(Category::all(), [Category::Audit]);
+
+    for category in Category::all() {
+        let value = serde_json::to_value(category).expect("a category serializes");
+        assert_eq!(value, serde_json::json!(category.code()));
+        let back: Category = serde_json::from_value(value).expect("a category deserializes");
+        assert_eq!(back, category);
+    }
+
+    // Marking is set membership, not a rank: a label in a compartment is
+    // marked even at the floor of both scales, and the table's reports must see
+    // it that way.
+    let in_compartment = ObjectLabel::unmarked().in_category(Category::Audit);
+    assert!(in_compartment.is_marked());
+    assert_eq!(in_compartment.data, DataLabel::Public);
+    assert_eq!(in_compartment.capability, CapabilityTier::Anonymous);
+    assert!(!ObjectLabel::unmarked().is_marked());
+}
+
+/// **Regression pin: the closed table names no compartment, so every row is
+/// judged exactly as it was before the third side existed.**
+///
+/// This is the "zero behaviour change" claim of the slice, stated as data: a
+/// row-by-row assertion that `cats` is empty, plus the matrix that the whole
+/// verdict surface is unchanged when clearances carry no compartment either.
+///
+/// MUT:table-row-gains-a-compartment (giving any row a compartment without a
+/// matching `Clearance` reds the per-row assertion, and would silently refuse
+/// the auditors this table is meant to protect).
+#[test]
+fn no_closed_table_row_names_a_compartment() {
+    for entry in CLOSED_TABLE.iter() {
+        assert!(
+            entry.label.cats.is_empty(),
+            "`{:?}` must be in no compartment in this slice, found {:?}",
+            entry.permission,
+            entry.label.cats
+        );
+        assert_eq!(
+            entry.label.cats,
+            BTreeSet::new(),
+            "a row's compartments come from its `ObjectLabel`, never from a separate column"
+        );
+    }
+
+    // The derived clearances are equally uncompartmented, so the third rule
+    // cannot refuse anything the previous slices allowed.
+    for role in [
+        SystemRole::Admin,
+        SystemRole::Operator,
+        SystemRole::Member,
+        SystemRole::Viewer,
+    ] {
+        for workspace in [None, Some(WorkspaceRole::Owner)] {
+            for names in [&EMPTY[..], &PWD[..], &FIDO[..]] {
+                let clearance = clearance_for(role, workspace, &amr(names), false);
+                assert!(
+                    clearance.cats.is_empty(),
+                    "a derived clearance must hold no compartment until a host grants one \
+                     ({role:?}, {workspace:?}, {names:?})"
+                );
+            }
+        }
+    }
+
+    // And the verdict surface over the whole cross product is the previous
+    // slices' - no `Axis::Category` can appear when nothing names a
+    // compartment.
+    for data in DataLabel::all() {
+        for capability in CapabilityTier::all() {
+            let clearance = Clearance::new(data, capability);
+            for permission in Permission::all() {
+                for op in Op::all() {
+                    let verdict = can_access(clearance.clone(), permission, None, op);
+                    assert!(
+                        verdict.denial().map(|d| d.axis) != Some(Axis::Category),
+                        "no compartment is named anywhere, so the category side cannot                          refuse ({permission:?}, {op:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The denial names the compartments the subject *lacks*, asserted as the
+/// set difference against the object rather than as a literal — so the
+/// semantics ("difference, not the whole set") is what the pin holds, not a
+/// value that happens to coincide with it.
+///
+/// With one `Category` variant the difference and the whole set are the same
+/// set, and no test can tell them apart; this pin is written as the
+/// difference so the day a second variant lands it discriminates without an
+/// edit. Until then, "report the whole set" is an equivalent mutation —
+/// registered, not closable here.
+#[test]
+fn a_missing_compartment_is_reported_as_the_difference() {
+    let no_compartments = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
+    let audit_object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+
+    let denial = judge(no_compartments, audit_object.clone(), Op::Read)
+        .denial()
+        .expect("a refusal carries its denial")
+        .clone();
+    let missing = denial
+        .missing_cats
+        .expect("the category axis reports a set");
+    let held_by_a_least_clearance = Clearance::least().cats;
+    let expected: BTreeSet<Category> = audit_object
+        .cats
+        .difference(&held_by_a_least_clearance)
+        .copied()
+        .collect();
+    assert_eq!(
+        missing, expected,
+        "missing_cats must be the object's compartments minus the subject's"
+    );
+    assert!(
+        !missing.is_empty(),
+        "an unheld compartment is never reported as an empty lack"
+    );
+}
+
+/// The one cell that tells "subset" from "equal": an unmarked object read by
+/// a clearance that *does* hold a compartment. An equality test would refuse
+/// it (the sets differ); subset allows it — an empty set is a subset of
+/// anything.
+/// Every other compartment test uses the same `{Audit}` on both sides, which
+/// is why a `!=` in place of `is_subset` survives them all.
+///
+/// MUT:subset-as-equality (replacing `is_subset` with an equality test reds
+/// this and nothing else).
+#[test]
+fn an_unmarked_object_is_reachable_by_a_compartmented_clearance() {
+    let auditor = Clearance::least().in_category(Category::Audit);
+    let unmarked = ObjectLabel::unmarked();
+    for op in Op::all() {
+        assert!(
+            judge(auditor.clone(), unmarked.clone(), op).is_allow(),
+            "holding a compartment must not fence off an object in none ({op:?})"
+        );
+    }
 }

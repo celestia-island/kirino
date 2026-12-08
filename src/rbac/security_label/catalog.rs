@@ -99,11 +99,16 @@ fn resolve(path: &'static str) -> Permission {
 /// A row is public so a report can enumerate the table ([`CLOSED_TABLE`]) —
 /// "which objects are marked" is itself a compliance artifact. The fields are
 /// not a constructor: [`label_of`] is the only way a request gets its label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The row's compartments come from [`ObjectLabel`] itself rather than from a
+/// fourth column: the third side is part of the mark, and a per-row
+/// compartment list would be a second place for it to disagree with the label
+/// the judgement reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogEntry {
     /// The permission point the object belongs to.
     pub permission: Permission,
-    /// The object's mark on both axes.
+    /// The object's mark on every side.
     pub label: ObjectLabel,
     /// The external (Chinese) name of the object, for a report or a marker on
     /// an operator console. Never parsed.
@@ -121,7 +126,20 @@ const KEY_MATERIAL: CapabilityTier = CapabilityTier::HardwareKey;
 /// The three important objects the decision named, in order, each with the
 /// reason it is important.
 ///
-/// Node side, a row is `(permission path, data label, capability tier)`.
+/// Node side, a row is `(permission path, data label, capability tier)`; the
+/// row's compartments live inside that label.
+///
+/// # No row names a compartment — deliberately
+///
+/// Every row is built through `ObjectLabel::new`, which leaves the compartment
+/// set empty, so the category rule is vacuously true for every row and the
+/// table's behaviour before compartments landed is preserved exactly (a test
+/// pins the empty set row by row). Marking an object `Audit` is a decision no
+/// body has taken yet: it belongs to whichever host starts filing its trail
+/// under the gate, and it is one of [`ObjectLabel::in_category`] on a row
+/// plus a `Clearance` carrying the same compartment — never a change here by
+/// itself, because a compartmented row with no compartmented subject would
+/// refuse the auditors.
 const IMPORTANT_ROWS: [(&str, DataLabel, CapabilityTier, &str); 3] = [
     (
         // Granting a role is granting authority itself: the highest-leverage
@@ -264,7 +282,7 @@ pub fn label_of_permission(permission: Permission) -> ObjectLabel {
     CLOSED_TABLE
         .iter()
         .find(|entry| entry.permission == permission)
-        .map_or_else(ObjectLabel::unmarked, |entry| entry.label)
+        .map_or_else(ObjectLabel::unmarked, |entry| entry.label.clone())
 }
 
 /// The label of an object named by string — the host's path form.
@@ -285,8 +303,8 @@ pub fn label_of_path(path: &str) -> Result<ObjectLabel, String> {
 }
 
 /// The rows of the table that are marked (`Restricted` and above on either
-/// axis), in table order — the "important objects" list a compliance report
-/// enumerates.
+/// axis, or in any compartment), in table order — the "important objects" list
+/// a compliance report enumerates.
 pub fn important_objects() -> impl Iterator<Item = &'static CatalogEntry> {
     CLOSED_TABLE.iter().filter(|entry| entry.label.is_marked())
 }
