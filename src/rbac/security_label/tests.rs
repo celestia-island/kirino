@@ -507,6 +507,27 @@ fn a_denial_reaches_an_audit_record_whole() {
         "the data axis has no tier, and the record says null rather than omitting the key"
     );
     assert_eq!(json["held_capability"], serde_json::Value::Null);
+    // `json["k"]` answers `Null` for a *missing* key too, so the "says null
+    // rather than omitting the key" promise needs the key LIST, not the value:
+    // without this, `skip_serializing_if` would look identical to a null.
+    let keys: Vec<&str> = json
+        .as_object()
+        .expect("a denial serializes as an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for field in [
+        "axis",
+        "needed",
+        "held",
+        "needed_capability",
+        "held_capability",
+    ] {
+        assert!(
+            keys.contains(&field),
+            "the record must carry `{field}` even when it is null; keys were {keys:?}"
+        );
+    }
     assert_eq!(
         data.to_string(),
         "axis=data needed=restricted held=public",

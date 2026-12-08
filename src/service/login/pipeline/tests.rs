@@ -28,6 +28,55 @@ macro_rules! refused_with {
     };
 }
 
+/// The grant constructors refuse an empty `amr`, so no path can hand a host a
+/// session claim saying "nothing was proven".
+///
+/// This is the guard that makes "the pipeline always writes `amr`" a property
+/// rather than an intention: every grant path in this module builds its
+/// outcome through one of these two functions, so a future path that forgot to
+/// fold a factor would fail here — loudly, as a port error — instead of
+/// producing a session whose capability the security-label gate would have to
+/// guess at.
+///
+/// A non-empty list passes through unchanged, so the guard cannot be confused
+/// with a policy about *which* factor was proven.
+///
+/// MUT:grant-guard-removed (deleting either `is_empty` branch) turns the empty
+/// legs from `Err` into `Ok` and reds them.
+#[test]
+fn a_grant_constructor_refuses_an_empty_amr() {
+    assert!(matches!(
+        granted(Vec::new(), None),
+        Err(LoginError::Port(_))
+    ));
+    assert!(matches!(
+        factor_granted("alice".to_owned(), Vec::new(), None),
+        Err(LoginError::Port(_))
+    ));
+
+    // The non-empty legs pass through, unchanged, `acr` included.
+    assert_eq!(
+        granted(vec!["pwd".to_owned()], Some("urn:c:1fa".to_owned())).unwrap(),
+        LoginOutcome::Granted {
+            amr: vec!["pwd".to_owned()],
+            acr: Some("urn:c:1fa".to_owned()),
+        }
+    );
+    assert_eq!(
+        factor_granted(
+            "alice".to_owned(),
+            vec!["pwd".to_owned(), "otp".to_owned()],
+            None
+        )
+        .unwrap(),
+        FactorOutcome::Granted {
+            account: "alice".to_owned(),
+            amr: vec!["pwd".to_owned(), "otp".to_owned()],
+            acr: None,
+        }
+    );
+}
+
 /// A user table — account to Argon2id hash — that writes password state
 /// through the same store the pipeline reads, the way a host would, and
 /// counts how often its verifier is reached.
