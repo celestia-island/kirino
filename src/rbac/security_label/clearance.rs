@@ -88,7 +88,7 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 ///
 /// The pipeline guarantees the claim is non-empty on every grant (user
 /// decision, 2026-12-07): `password_login` and `complete_login` both fold a
-/// proven [`Presented`] through `amr_of`, and the machine grant writes
+/// proven factor through `amr_of`, and the machine grant writes
 /// `client_credentials`. So an empty list here is **not** a design state — it
 /// is a host that did not call the pipeline, or one that built the session from
 /// a claim it wrote itself. Reading it as a password session is the soft

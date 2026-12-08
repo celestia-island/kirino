@@ -94,7 +94,7 @@ impl DataLabel {
     /// serializes as, without the i18n prefix.
     ///
     /// For log lines and audit columns, where a greppable locale-free token is
-    /// what an operator queries on. Unlike [`DataLabel::Display`] this is never
+    /// what an operator queries on. Unlike the `Display` impl this is never
     /// translated, so a European log and a Chinese log carry the same value.
     #[must_use]
     pub fn code(self) -> &'static str {
@@ -537,7 +537,9 @@ impl Denial {
     ///
     /// The order is fixed and the fields are typed, so a sink that appends
     /// this tuple to a log line or a table row cannot drop one silently — see
-    /// [`Denial::Display`] for the same four as one readable line.
+    /// the `Display` impl for a readable one-line form. Note the serde form
+    /// carries one more fact (`held_capability`, the subject's own tier) that
+    /// this tuple omits; a sink that needs it should read the serialized form.
     #[must_use]
     pub fn audit_fields(self) -> (Axis, DataLabel, DataLabel, Option<CapabilityTier>) {
         (self.axis, self.needed, self.held, self.needed_capability)

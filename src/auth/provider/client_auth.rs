@@ -40,7 +40,7 @@
 //! The token it mints carries `sub` = the client id and the `amr` name
 //! [`CLIENT_CREDENTIALS_AMR`](crate::auth::mfa::CLIENT_CREDENTIALS_AMR)
 //! (`["client_credentials"]`), because what was authenticated is the *client*
-//! and nothing else (RFC 8176). The claim is present on **every** token the
+//! and nothing else (RFC 8176). The claim is present on **every access** token the
 //! provider mints (user decision, 2026-12-07): a reader never has to model
 //! "this token has no `amr` field", it reads the value. The capability side of
 //! that matters just as much: the security-label gate maps the name to
