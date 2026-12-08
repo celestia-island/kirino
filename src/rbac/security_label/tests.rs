@@ -1574,3 +1574,23 @@ fn a_missing_compartment_is_reported_as_the_difference() {
         "an unheld compartment is never reported as an empty lack"
     );
 }
+
+/// The one cell that tells "subset" from "equal": an unmarked object read by
+/// a clearance that *does* hold a compartment. Equal sets would refuse it
+/// (the sets differ); subset allows it (an empty set is a subset of anything).
+/// Every other compartment test uses the same `{Audit}` on both sides, which
+/// is why a `!=` in place of `is_subset` survives them all.
+///
+/// MUT:subset-as-equality (replacing `is_subset` with an equality test reds
+/// this and nothing else).
+#[test]
+fn an_unmarked_object_is_reachable_by_a_compartmented_clearance() {
+    let auditor = Clearance::least().in_category(Category::Audit);
+    let unmarked = ObjectLabel::unmarked();
+    for op in Op::all() {
+        assert!(
+            judge(auditor.clone(), unmarked.clone(), op).is_allow(),
+            "holding a compartment must not fence off an object in none ({op:?})"
+        );
+    }
+}
