@@ -182,15 +182,14 @@ impl TokenClaims {
     ///
     /// The values are the pipeline's own names (`pwd`, `otp`, `fido`,
     /// `client_credentials`, …) — see the field docs on [`Self::amr`] for
-    /// the wire-compat rules. The builder does not validate or de-duplicate
+    /// the wire-compat rules. The builder does not validate
     /// them: the login pipeline is where the proof is decided, and a second
     /// opinion here would only be able to disagree with it.
     ///
     /// The one thing it does bound is size: a signed token is a wire object
     /// every gateway deserialises on every request, so a list longer than
     /// [`AMR_MAX_ENTRIES`] is truncated to that many entries rather than
-    /// carried whole. No login reaches the bound (the pipeline records one
-    /// name per factor, and a journey holds a handful), so this only ever
+    /// carried whole. No login reaches the bound, so this only ever
     /// bites a hand-built claim.
     ///
     /// [`RFC 8176`]: https://www.rfc-editor.org/rfc/rfc8176
@@ -347,8 +346,6 @@ mod tests {
         );
     }
 
-    /// MUT:amr-round-trip — the claim survives a serialize/deserialize cycle
-    /// intact, in order.
     /// A list past the bound is truncated, not carried whole: the token is
     /// deserialised on every request, so its size is a property of every
     /// gateway that trusts it.
@@ -362,6 +359,8 @@ mod tests {
         assert_eq!(claims.amr()[0], "0", "the truncation keeps the head");
     }
 
+    /// MUT:amr-round-trip — the claim survives a serialize/deserialize cycle
+    /// intact, in order.
     #[test]
     fn amr_round_trips() {
         let claims = base().with_amr(vec!["pwd".into(), "fido".into()]);
