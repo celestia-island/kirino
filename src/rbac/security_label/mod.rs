@@ -16,7 +16,7 @@
 //!
 //! The discretionary half is the host's and is an *input*; this module never
 //! reads a grant row, a role default or a deny set. The mandatory half is
-//! computed here from two independent axes:
+//! computed here from two independent scales and one membership side:
 //!
 //! | side | subject side | object side | consulted for |
 //! |---|---|---|---|
