@@ -50,8 +50,7 @@
 //! an accidentally missing claim.
 //!
 //! Every consumer that branches on "is this a user?" still must see it:
-//! [`ClientCredentials::is_user`] is `false` and the access token says
-//! `token_kind: client` — see [`mint_client_access_token`].
+//! [`ClientCredentials::is_user`] is `false` — see [`mint_client_access_token`].
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};

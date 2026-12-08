@@ -195,8 +195,8 @@ impl CapabilityTier {
     /// Ranking by count would put passwordless *below* a phishable pair, which
     /// no deployment that offers passkeys would want.
     ///
-    /// An unrecognised `amr` name (a deployment's own factor) is ignored rather
-    /// than trusted: it cannot raise the tier, matching the step-up module's
+    /// An `amr` name this table does not map to a tier (a deployment's own
+    /// factor) is ignored rather: it cannot raise the tier, matching the step-up module's
     /// rule that an unknown value is the weakest, never the strongest. That
     /// includes `recovery`, which the login pipeline does write
     /// (`src/auth/mfa/journey.rs` pushes it onto the journey's `amr`): a recovery code proves
