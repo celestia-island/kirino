@@ -161,7 +161,8 @@ impl fmt::Display for DataLabel {
 /// # `Anonymous` is an exhaustiveness guard
 ///
 /// It is the bottom of the scale, reached when a label demands a tier and the
-/// session carries no factor this module recognises. It is deliberately *not*
+/// session carries no factor this module recognises — or carries a name this
+/// table maps to the floor (`client_credentials`). It is deliberately *not*
 /// what [`clearance_for`](crate::rbac::security_label::clearance_for) produces
 /// for an empty `amr` — see [`CapabilityTier::Password`] — because a
 /// session with no `amr` claim is a host's ordinary password session, and
