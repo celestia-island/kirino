@@ -10,6 +10,15 @@
 //! - the **login proof** (`amr`, plus whether the session is in the
 //!   change-password-only state) decides the capability axis: how strongly the
 //!   subject proved itself is what a management route needs.
+//!
+//! The third side — the compartments ([`Clearance::cats`]) — is decided by
+//! **neither**, and is empty on every clearance this module derives. That is the
+//! honest state: the platform holds no grant that would say "this subject
+//! belongs to the audit compartment", so a derivation that invented one would
+//! be inventing an entitlement. A host that does hold such a grant unions it in
+//! through [`Clearance::with_cats`] after calling
+//! [`clearance_for`] — the same post-step a host already applies for its own
+//! extensions — and until then the category rule cannot refuse anything.
 
 use crate::rbac::traits::{SystemRole, WorkspaceRole};
 

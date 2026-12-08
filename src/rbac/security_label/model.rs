@@ -5,7 +5,7 @@
 //! in [`super::catalog`]; who may write a label lives in
 //! [`super::decide::may_label`].
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use crate::auth::mfa::CLIENT_CREDENTIALS_AMR;
 
@@ -335,6 +335,110 @@ impl fmt::Display for CapabilityTier {
     }
 }
 
+/// Which **compartment** an object sits in — the third, and the only one that is
+/// not a scale.
+///
+/// The two axes above are ladders: "the subject's rank on the ladder is at
+/// least the object's". This is not a ladder. 8.1.4.2 g asks the platform to
+/// mark 重要 objects and control access to them, and a 重要 object is often important
+/// *within a function* rather than more sensitive in general: an audit record
+/// is not "more secret" than a key — it is data a *different* set of subjects
+/// is entitled to see. Ranking such objects on one axis would either hide the
+/// audit log from the auditors (rank it too high) or expose it to everyone
+/// cleared above everything else (rank it too low). Both are the wall the
+/// standard's word 重要 exists to avoid.
+///
+/// So the rule is **set containment**, not order: an object in compartments
+/// `{a, b}` is reachable only by a subject whose clearance holds both — the
+/// model is the radix-tree "need to know" the security community calls
+/// *compartments*, and the two-sided comparison is
+/// `object.cats ⊆ clearance.cats`.
+///
+/// # Empty on both sides is the default, and it is why this slice changes no
+/// behaviour
+///
+/// Every object in the closed table and every clearance derived from a role
+/// holds the empty set. The empty set is a subset of everything, so the third
+/// rule is vacuously true for every request the previous slices judged — the
+/// mechanism lands switched on but unexercised, and a host opts into a
+/// compartment by naming one on an object *and* granted it on a subject. That
+/// direction is the whole safety property: marking an object cannot open it,
+/// and forgetting to mark it cannot close it.
+///
+/// # Why the list is minimal, and `non_exhaustive`
+///
+/// The vocabulary holds the compartments the platform can already point at, and
+/// nothing else: a category no object and no subject can ever hold is dead code
+/// that still has to be reviewed, translated and reported. [`Category::Audit`]
+/// is the one the standard names outright (8.1.4.3 / 8.1.5.3 protect audit
+/// data as its own class). `#[non_exhaustive]` is the promise that this list
+/// grows: a host that marks a new object adds a variant here rather than
+/// inventing a free-form string, which is what keeps a mark greppable and
+/// comparable. Matching on a `#[non_exhaustive]` enum outside this crate needs a
+/// `_` arm, so the growth does not red a consumer's exhaustiveness check.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Category {
+    /// Audit records — the trail this module's own denials are filed into.
+    ///
+    /// The standard protects audit data as its own class (8.1.4.3: the audit
+    /// log must not be altered or deleted by anyone but the auditor; 8.1.5.3:
+    /// only the security administrator configures the marks). A subject cleared
+    /// to read `Secret` business material is not thereby entitled to read the
+    /// security trail, which is why this is a compartment and not a rank.
+    Audit,
+}
+
+impl Category {
+    /// The stable English code — the `snake_case` spelling this value
+    /// serializes as. For log lines and audit columns; never translated.
+    ///
+    /// Same contract as [`DataLabel::code`] / [`CapabilityTier::code`]: the
+    /// string is what an operator greps on, so it changes only with a
+    /// migration, never silently.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Audit => "audit",
+        }
+    }
+
+    /// The stable i18n key a UI resolves, format
+    /// `security_label.category.<snake_code>`.
+    #[must_use]
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Audit => "security_label.category.audit",
+        }
+    }
+
+    /// The Chinese operator-facing name (审计).
+    #[must_use]
+    pub fn display_name_zh(self) -> &'static str {
+        match self {
+            Self::Audit => "审计",
+        }
+    }
+
+    /// Every category, ascending — for an exhaustive caller (a report, a test
+    /// matrix). A new variant must be added here too, so it shows up in every
+    /// consumer at once instead of only in the ones that happen to iterate.
+    #[must_use]
+    pub fn all() -> [Self; 1] {
+        [Self::Audit]
+    }
+}
+
+impl fmt::Display for Category {
+    /// The Chinese operator-facing name, like the other two vocabularies.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name_zh())
+    }
+}
+
 /// What a subject may reach — the **subject side** of the binding.
 ///
 /// Two independent axes, never one: a clearance is not "a bigger label". The
@@ -351,25 +455,67 @@ impl fmt::Display for CapabilityTier {
 /// login proof ([`super::clearance::clearance_for`]). It is never persisted:
 /// there is no row to go stale, no sync to run after a role change, and no
 /// migration in the host services.
+///
+/// # The compartment set is the third side
+///
+/// [`Clearance::cats`] is what the subject is **held to need** — the
+/// compartments it is entitled to, not a rank. A clearance covers an object's
+/// compartments when it holds every one of them; it is not "bigger" when it
+/// holds more of them in some ordered sense, and an empty set is not a weaker
+/// clearance, it is a subject that belongs to no compartment (and therefore
+/// cannot reach a compartmented object, because a non-empty set can never be a
+/// subset of the empty one). See [`Category`].
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct Clearance {
     /// The highest data label this subject may read.
     pub data: DataLabel,
     /// The strongest management operation this subject may attempt.
     pub capability: CapabilityTier,
+    /// The compartments this subject is entitled to.
+    pub cats: BTreeSet<Category>,
 }
 
 impl Clearance {
-    /// A clearance binding both axes.
+    /// A clearance binding the two scaled axes, in no compartment.
+    ///
+    /// The signature is unchanged from the slice before compartments landed,
+    /// because that is the shape every existing call site means: `cats` starts
+    /// empty, which the third rule treats as vacuously satisfied. A subject
+    /// that must carry a compartment says so explicitly through
+    /// [`Clearance::with_cats`] or [`Clearance::in_category`], so the presence
+    /// of a compartment is never inferred from the absence of an argument.
     #[must_use]
     pub fn new(data: DataLabel, capability: CapabilityTier) -> Self {
-        Self { data, capability }
+        Self {
+            data,
+            capability,
+            cats: BTreeSet::new(),
+        }
+    }
+
+    /// The same clearance, additionally entitled to `cats`.
+    ///
+    /// Additive and total: the builder replaces the set rather than adding to
+    /// it, so a caller cannot accidentally *grow* a clearance by calling twice
+    /// and meaning once.
+    #[must_use]
+    pub fn with_cats(mut self, cats: BTreeSet<Category>) -> Self {
+        self.cats = cats;
+        self
+    }
+
+    /// The same clearance, additionally entitled to one compartment.
+    #[must_use]
+    pub fn in_category(mut self, category: Category) -> Self {
+        self.cats.insert(category);
+        self
     }
 
     /// The clearance reaching the bottom of both axes — what a session with no
-    /// authority at all would derive.
+    /// authority at all would derive. "Bottom" on the compartment side is the
+    /// empty set: no compartment, hence no compartmented object.
     #[must_use]
     pub fn least() -> Self {
         Self::new(DataLabel::Public, CapabilityTier::Anonymous)
@@ -386,38 +532,75 @@ impl Clearance {
 /// **operation**, decided in one function, not a property scattered across
 /// catalog entries.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct ObjectLabel {
     /// How sensitive the object's contents are.
     pub data: DataLabel,
     /// How strong the login proof must be to modify it.
     pub capability: CapabilityTier,
+    /// The compartments the object belongs to — every one of them is required.
+    pub cats: BTreeSet<Category>,
 }
 
 impl ObjectLabel {
-    /// A label binding both axes.
+    /// A label binding the two scaled axes, in no compartment.
+    ///
+    /// Like [`Clearance::new`], the signature is preserved: every row of the
+    /// closed table and every object a host has marked so far is in no
+    /// compartment. A compartmented object is built through
+    /// [`ObjectLabel::with_cats`] / [`ObjectLabel::in_category`].
     #[must_use]
     pub fn new(data: DataLabel, capability: CapabilityTier) -> Self {
-        Self { data, capability }
+        Self {
+            data,
+            capability,
+            cats: BTreeSet::new(),
+        }
     }
 
-    /// The unmarked object: [`DataLabel::Public`] and the lowest tier. Every
-    /// permission the catalog does not list gets this, which is why an
-    /// unlisted permission is *not* an error — see [`super::catalog::label_of`].
+    /// The same label, additionally belonging to `cats`.
+    ///
+    /// Replaces the set rather than adding to it, for the same reason as
+    /// [`Clearance::with_cats`].
+    #[must_use]
+    pub fn with_cats(mut self, cats: BTreeSet<Category>) -> Self {
+        self.cats = cats;
+        self
+    }
+
+    /// The same label, additionally belonging to one compartment.
+    #[must_use]
+    pub fn in_category(mut self, category: Category) -> Self {
+        self.cats.insert(category);
+        self
+    }
+
+    /// The unmarked object: [`DataLabel::Public`] and the lowest tier, in no
+    /// compartment. Every permission the catalog does not list gets this, which
+    /// is why an unlisted permission is *not* an error — see
+    /// [`super::catalog::label_of`].
     #[must_use]
     pub fn unmarked() -> Self {
         Self::new(DataLabel::Public, CapabilityTier::Anonymous)
     }
 
-    /// Whether this object is marked at all (either axis above the floor).
+    /// Whether this object is marked at all (either scale above the floor, or in
+    /// any compartment).
+    ///
+    /// Compartment membership counts as a mark: an object in `Audit` reaches
+    /// [`DataLabel::Public`] and the bottom tier and still must not be listed
+    /// among "the controls nobody marked", so the predicate reads all three
+    /// sides.
     #[must_use]
     pub fn is_marked(&self) -> bool {
-        self.data != DataLabel::Public || self.capability != CapabilityTier::Anonymous
+        self.data != DataLabel::Public
+            || self.capability != CapabilityTier::Anonymous
+            || !self.cats.is_empty()
     }
 }
 
-/// Which of an object's two axes the operation consults.
+/// Which of an object's sides the operation consults.
 ///
 /// This is the whole of the "stricter of the two axes" rule at the type level:
 /// the variant decides, and an object that is *both* sensitivity and capability
@@ -425,6 +608,10 @@ impl ObjectLabel {
 /// consult the capability too. See [`super::catalog::important_objects`] for
 /// the key-material object: its `Write` is key material, so the object is marked on
 /// both axes and a read of it is judged against the capability as well.
+///
+/// The compartment side is not one of these: it is consulted by **every**
+/// operation on an object that names a compartment, because membership is not
+/// operation-shaped — see [`Axis::Category`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
@@ -452,7 +639,7 @@ impl Op {
     }
 }
 
-/// Which axis refused, and what it needed.
+/// Which side refused, and what it needed.
 ///
 /// Structured rather than a string: a monitor aggregating `WouldDeny` reports
 /// by axis ("everything denied this week was the capability axis"), and the
@@ -465,48 +652,71 @@ pub enum Axis {
     Data,
     /// The login-proof axis ([`CapabilityTier`]).
     Capability,
+    /// The compartment axis ([`Category`]) — the subject's clearance does not
+    /// hold every compartment the object belongs to.
+    ///
+    /// Named after the refusal's *shape*, not after the type: an operator
+    /// reading a report sees "denied on the category axis", which is a request
+    /// an administrator resolves (grant a compartment), never one the subject
+    /// can resolve by proving a stronger login. That is why this is not folded
+    /// into [`Axis::Data`] even though both are subject-side entitlements.
+    Category,
 }
 
 /// Why a request was denied, in full.
 ///
-/// The fields carry *which axis refused*, *what the object needs* (on that
-/// axis) and *what the subject has* (on the same axis). Nothing here names the
+/// The fields carry *which side refused*, *what the object needs* (on that
+/// side) and *what the subject has* (on the same side). Nothing here names the
 /// object or the subject — the caller already knows both, and putting them in
 /// the denial would put an identifier into a log line the audit sink hashes.
 ///
 /// # How a denial reaches an audit record
 ///
-/// Three forms, all of them the same four facts, so an observation-mode host
+/// Three forms, all of them the same facts, so an observation-mode host
 /// can file whichever fits its sink — no new table, no new column:
 ///
 /// - [`Denial`] itself is `Serialize`, so it goes into a structured audit
 ///   record as one JSON object (`axis` / `needed` / `held` /
-///   `needed_capability` / `held_capability`);
+///   `needed_capability` / `held_capability` / `missing_cats`);
 /// - `Display` writes it as one line for a text log;
-/// - [`Denial::audit_fields`] hands over the four fields a column-per-fact
-///   record wants.
+/// - [`Denial::audit_fields`] hands over the same fields a column-per-fact
+///   record wants, as a named struct rather than a positional tuple.
 ///
 /// A host in observation mode calls this on a [`MacVerdict::WouldDeny`] it
 /// received and nothing else: the gate itself keeps producing values, and
 /// slice E's call site is what decides to file them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Denial {
-    /// The axis that refused. When both refuse, the data axis is reported:
-    /// the read side of the binding is the one an operator meets first.
+    /// The side that refused. The reporting order is data, then category, then
+    /// capability — see [`super::decide::judge`] for why, and note that a
+    /// category refusal is never reported above a data one.
     pub axis: Axis,
-    /// The label the object needs on [`Denial::axis`].
+    /// The label the object needs on [`Denial::axis`] (meaningful on the data
+    /// axis; [`DataLabel::Public`] elsewhere).
     pub needed: DataLabel,
     /// What the subject holds on [`Denial::axis`] — for [`Axis::Capability`]
     /// this is the capability floor the tier maps onto; see
     /// [`Denial::held_capability`].
     pub held: DataLabel,
     /// The tier the object needs, when the axis is [`Axis::Capability`]:
-    /// `None` on the data axis. The capability axis has its own scale, so it
+    /// `None` on every other side. The capability axis has its own scale, so it
     /// is reported twice — as the tier the object demands and as the tier the
     /// subject holds — which is what a "prove more" prompt reads.
     pub needed_capability: Option<CapabilityTier>,
     /// The tier the subject holds, when the axis is [`Axis::Capability`].
     pub held_capability: Option<CapabilityTier>,
+    /// The compartments the object names that the subject's clearance does
+    /// **not** hold, when the axis is [`Axis::Category`]: `None` on every other
+    /// side, and `None` is the honest answer there because no compartment was
+    /// consulted at all.
+    ///
+    /// Only the *missing* ones, not both sets: the difference is the fact an
+    /// administrator acts on ("grant this subject `audit`"), while "the object
+    /// is in `{audit, finance}`" is a property of the object an operator can
+    /// look up without a denial. Empty is impossible on this axis by
+    /// construction — a satisfied subset does not refuse — so a missing list
+    /// that is present is never empty.
+    pub missing_cats: Option<BTreeSet<Category>>,
 }
 
 impl Denial {
@@ -519,6 +729,7 @@ impl Denial {
             held,
             needed_capability: None,
             held_capability: None,
+            missing_cats: None,
         }
     }
 
@@ -531,20 +742,72 @@ impl Denial {
             held: DataLabel::Public,
             needed_capability: Some(needed),
             held_capability: Some(held),
+            missing_cats: None,
         }
     }
 
-    /// The denial as the fields an audit record files, all four present.
+    /// A denial on the category axis, carrying the compartments that are not
+    /// held.
     ///
-    /// The order is fixed and the fields are typed, so a sink that appends
-    /// this tuple to a log line or a table row cannot drop one silently — see
-    /// the `Display` impl for a readable one-line form. Note the serde form
-    /// carries one more fact (`held_capability`, the subject's own tier) that
-    /// this tuple omits; a sink that needs it should read the serialized form.
+    /// Takes the already-computed difference rather than the two sets, so the
+    /// one place that computes it is [`super::decide::judge`] — the denial
+    /// cannot disagree with the judgement that produced it.
     #[must_use]
-    pub fn audit_fields(self) -> (Axis, DataLabel, DataLabel, Option<CapabilityTier>) {
-        (self.axis, self.needed, self.held, self.needed_capability)
+    pub fn category(missing_cats: BTreeSet<Category>) -> Self {
+        Self {
+            axis: Axis::Category,
+            needed: DataLabel::Public,
+            held: DataLabel::Public,
+            needed_capability: None,
+            held_capability: None,
+            missing_cats: Some(missing_cats),
+        }
     }
+
+    /// The denial as the fields an audit record files.
+    ///
+    /// # Why a named struct and not a tuple
+    ///
+    /// This is the one audit shape a sink receives positionally, and a tuple
+    /// only grows at its end: adding `missing_cats` to it either breaks every
+    /// host that destructures the tuple or hides the new fact where a sink that
+    /// was not rewritten never reads it. [`AuditFields`] names every field, so
+    /// a sink reads the ones it wants and a new fact arrives without a
+    /// positional renegotiation. (The form was introduced by the slice that
+    /// first shipped audit fields, so making it a struct is additive here
+    /// rather than breaking: no released host binds the tuple.)
+    ///
+    /// Unlike the serialized form this drops `held_capability`; a sink that
+    /// needs the subject's own tier reads [`Denial`] itself.
+    #[must_use]
+    pub fn audit_fields(&self) -> AuditFields {
+        AuditFields {
+            axis: self.axis,
+            needed: self.needed,
+            held: self.held,
+            needed_capability: self.needed_capability,
+            missing_cats: self.missing_cats.clone(),
+        }
+    }
+}
+
+/// The denial as a column-per-fact audit record — see [`Denial::audit_fields`].
+///
+/// Every field is named and public, so a sink that reads a subset names it and a
+/// field added later reaches that sink as `None` on every existing denial rather
+/// than as a shifted column.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuditFields {
+    /// Which side refused.
+    pub axis: Axis,
+    /// What the object needed on that side (data axis).
+    pub needed: DataLabel,
+    /// What the subject held on that side (data axis).
+    pub held: DataLabel,
+    /// The tier the object needed, on the capability side.
+    pub needed_capability: Option<CapabilityTier>,
+    /// The compartments the subject lacks, on the category side.
+    pub missing_cats: Option<BTreeSet<Category>>,
 }
 
 impl fmt::Display for Axis {
@@ -552,19 +815,33 @@ impl fmt::Display for Axis {
         f.write_str(match self {
             Self::Data => "data",
             Self::Capability => "capability",
+            Self::Category => "category",
         })
     }
 }
 
-/// One line an operator can read in an audit trail: which axis refused, what
+/// `[audit]` — the compartment list as a `Display` segment.
+///
+/// Sorted and comma-separated by `BTreeSet`'s own iteration order, so two
+/// subjects refused for the same pair of compartments log the same string. An
+/// empty set prints `[]`, which the category segment never does (a refusal
+/// always has at least one missing compartment) but a report of an unmarked
+/// object may.
+fn cats_display(cats: &BTreeSet<Category>) -> String {
+    let codes: Vec<&str> = cats.iter().map(|category| category.code()).collect();
+    format!("[{}]", codes.join(","))
+}
+
+/// One line an operator can read in an audit trail: which side refused, what
 /// the object needed and what the subject held.
 ///
 /// Format: `axis=<axis> needed=<label> held=<label>`, followed by
-/// `capability <needed> -> <held>` on the capability axis. The labels are
-/// written by their stable English code (not the Chinese `Display` name) so a
-/// log line stays greppable and locale-free; a console that wants a translated
-/// prompt formats [`DataLabel::label_key`] / [`CapabilityTier::label_key`]
-/// instead. The tier names use the `snake_case` code for the same reason.
+/// `capability <needed> -> <held>` on the capability axis and by
+/// `cats=<[missing]>` on the category axis. The labels are written by their
+/// stable English codes (not the Chinese `Display` name) so a log line stays
+/// greppable and locale-free; a console that wants a translated prompt formats
+/// [`DataLabel::label_key`] / [`CapabilityTier::label_key`] instead. The tier
+/// names use the `snake_case` code for the same reason.
 impl fmt::Display for Denial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -576,6 +853,9 @@ impl fmt::Display for Denial {
         )?;
         if let (Some(needed), Some(held)) = (self.needed_capability, self.held_capability) {
             write!(f, " capability {} -> {}", needed.code(), held.code())?;
+        }
+        if let Some(missing) = &self.missing_cats {
+            write!(f, " cats={}", cats_display(missing))?;
         }
         Ok(())
     }
@@ -600,7 +880,7 @@ impl fmt::Display for Denial {
 /// what it does with an unjudgeable request. Note the scope: an unlisted
 /// permission is *not* unclassified — it is unmarked ([`ObjectLabel::unmarked`]).
 /// See [`super::catalog::label_of`] for the line between the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacVerdict {
     /// Both axes covered: the subject's clearance covers the object's label.
@@ -615,13 +895,13 @@ impl MacVerdict {
     /// Whether the verdict is `Allow`. The single predicate a host uses, so
     /// "would deny" and "unclassified" cannot drift apart at a call site.
     #[must_use]
-    pub fn is_allow(self) -> bool {
+    pub fn is_allow(&self) -> bool {
         matches!(self, Self::Allow)
     }
 
     /// The denial, if the verdict is `WouldDeny`.
     #[must_use]
-    pub fn denial(self) -> Option<Denial> {
+    pub fn denial(&self) -> Option<&Denial> {
         match self {
             Self::WouldDeny(denial) => Some(denial),
             Self::Allow | Self::Unclassified => None,
@@ -631,8 +911,14 @@ impl MacVerdict {
     /// Whether the verdict asks the subject for a stronger login rather than
     /// for wider reading rights — the distinction a console uses to decide
     /// between "prove more" and "ask an administrator".
+    ///
+    /// A category refusal is deliberately **not** a step-up: the subject cannot
+    /// prove its way into a compartment, so a prompt that offered it a second
+    /// factor would send it round a loop that never ends. The comparison sits
+    /// on the axis alone, so it stays correct if a later compartment reason
+    /// ever shares this arm.
     #[must_use]
-    pub fn needs_step_up(self) -> bool {
+    pub fn needs_step_up(&self) -> bool {
         matches!(
             self,
             Self::WouldDeny(Denial {
