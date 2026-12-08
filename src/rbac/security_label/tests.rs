@@ -1532,3 +1532,45 @@ fn no_closed_table_row_names_a_compartment() {
         }
     }
 }
+
+/// The denial names the compartments the subject *lacks*, asserted as the
+/// set difference against the object rather than as a literal — so the
+/// semantics ("difference, not the whole set") is what the pin holds, not a
+/// value that happens to coincide with it.
+///
+/// With one `Category` variant the difference and the whole set are the same
+/// set, and no test can tell them apart; this pin is written as the
+/// difference so the day a second variant lands it discriminates without an
+/// edit. Until then, "report the whole set" is an equivalent mutation —
+/// registered, not closable here.
+#[test]
+fn a_missing_compartment_is_reported_as_the_difference() {
+    let no_compartments = Clearance::new(DataLabel::Secret, CapabilityTier::HardwareKey);
+    let audit_object = compartmented(
+        DataLabel::Public,
+        CapabilityTier::Anonymous,
+        &[Category::Audit],
+    );
+
+    let denial = judge(no_compartments, audit_object.clone(), Op::Read)
+        .denial()
+        .expect("a refusal carries its denial")
+        .clone();
+    let missing = denial
+        .missing_cats
+        .expect("the category axis reports a set");
+    let held_by_a_least_clearance = Clearance::least().cats;
+    let expected: BTreeSet<Category> = audit_object
+        .cats
+        .difference(&held_by_a_least_clearance)
+        .copied()
+        .collect();
+    assert_eq!(
+        missing, expected,
+        "missing_cats must be the object's compartments minus the subject's"
+    );
+    assert!(
+        !missing.is_empty(),
+        "an unheld compartment is never reported as an empty lack"
+    );
+}
