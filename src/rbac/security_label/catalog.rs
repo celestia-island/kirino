@@ -136,7 +136,7 @@ const KEY_MATERIAL: CapabilityTier = CapabilityTier::HardwareKey;
 /// table's behaviour before compartments landed is preserved exactly (a test
 /// pins the empty set row by row). Marking an object `Audit` is a decision no
 /// body has taken yet: it belongs to whichever host starts filing its trail
-/// under the gate, and it is one of [[`ObjectLabel::in_category`]] on a row
+/// under the gate, and it is one of [`ObjectLabel::in_category`] on a row
 /// plus a `Clearance` carrying the same compartment — never a change here by
 /// itself, because a compartmented row with no compartmented subject would
 /// refuse the auditors.
