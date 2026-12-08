@@ -88,9 +88,10 @@ use crate::rbac::permission::Permission;
 /// 2. **category** — a grant to a specific subject: once it is cleared to the
 ///    right level, "it is not in the audit compartment" is the remaining
 ///    statement, and an administrator fixes it by granting that one compartment.
-/// 3. **capability** — the subject's own action: proving a second factor is the
-///    only remedy the subject can perform without an administrator, so it is
-///    reported last, when nothing an administrator must do is still outstanding.
+/// 3. **capability** — the subject's own action: a stronger login is the one
+///    remedy that needs no administrator. It is reported last because the two
+///    reasons above name what an administrator must arrange; only once neither
+///    stands does "prove more" become the thing a prompt should offer.
 ///
 /// The order is also the safe one against a mistake: a state where the subject
 /// is missing every side reports the *coarsest* reason (data), and a monitor
