@@ -84,21 +84,24 @@ pub fn workspace_data_ceiling(role: WorkspaceRole) -> DataLabel {
 /// # An empty `amr` list
 ///
 /// Treated as a password session ([`CapabilityTier::Password`]), never as
-/// [`CapabilityTier::Anonymous`]. A related shape - a `client_credentials`
-/// token has **no `amr` field at all**, *because nothing was authenticated in
-/// the user sense* (`src/auth/provider/client_auth.rs`) - is close but not the
-/// same: this function takes `&[String]`, so a token with no field has nothing
-/// to pass and cannot enter this branch; what reaches it is an empty list,
-/// and an empty list is read as a password session.
+/// [`CapabilityTier::Anonymous`].
 ///
-/// The reading is kept, deliberately, for soft landing: reading it as anonymous
-/// would deny every management route the day this lands. It is safe by construction here - `clearance_for` takes `&[String]`,
-/// and a token with no field has nothing to pass - but not by policy. Slice C
-/// must decide before the gate can refuse, and the options are ordered: a
-/// token with no `amr` field is `client_credentials`; an empty list is a
-/// host that predates the claim; the pipeline writing `amr` on every path
-/// would collapse the second into the first. Until then observation mode
-/// makes the choice harmless, and this note keeps it from reading as settled.
+/// The pipeline guarantees the claim is non-empty on every grant (user
+/// decision, 2026-12-07): the journey folds every presented factor through
+/// `amr_of`, and the machine grant writes `client_credentials`. So an empty list here is **not** a design state — it
+/// is a host that did not call the pipeline, or one that built the session from
+/// a claim it wrote itself. Reading it as a password session is the soft
+/// landing for that host, and it is safe for a subtle reason: a machine
+/// credential does **not** reach this branch. It carries the name
+/// `client_credentials`, which [`CapabilityTier::for_amr`] lowers to
+/// [`CapabilityTier::Anonymous`] explicitly — the machine case is a stated
+/// value, not an absent one. The two shapes therefore stay distinguishable, and
+/// only the unstated (host) shape is read leniently.
+///
+/// A host that wants the strict reading for its own legacy sessions should
+/// write the claim rather than rely on this default; enforcement is at the
+/// call site, and this note is the reason the observation-mode default cannot
+/// be mistaken for a policy about machines.
 #[must_use]
 pub fn clearance_for(
     role: SystemRole,

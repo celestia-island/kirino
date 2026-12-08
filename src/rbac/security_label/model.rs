@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use crate::auth::mfa::CLIENT_CREDENTIALS_AMR;
+
 /// The sensitivity of an object — the **data axis**.
 ///
 /// Ordered by escalation, so the derived `Ord` *is* the security lattice:
@@ -88,6 +90,22 @@ impl DataLabel {
         }
     }
 
+    /// The stable English code — the `snake_case` spelling this value
+    /// serializes as, without the i18n prefix.
+    ///
+    /// For log lines and audit columns, where a greppable locale-free token is
+    /// what an operator queries on. Unlike the `Display` impl this is never
+    /// translated, so a European log and a Chinese log carry the same value.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Internal => "internal",
+            Self::Restricted => "restricted",
+            Self::Secret => "secret",
+        }
+    }
+
     /// The Chinese operator-facing name (公开 / 内部 / 受限 / 机密).
     ///
     /// This is the mapping the user decision placed in kirino rather than in a
@@ -143,7 +161,8 @@ impl fmt::Display for DataLabel {
 /// # `Anonymous` is an exhaustiveness guard
 ///
 /// It is the bottom of the scale, reached when a label demands a tier and the
-/// session carries no factor this module recognises. It is deliberately *not*
+/// session carries no factor this module recognises — or carries a name this
+/// table maps to the floor (`client_credentials`). It is deliberately *not*
 /// what [`clearance_for`](crate::rbac::security_label::clearance_for) produces
 /// for an empty `amr` — see [`CapabilityTier::Password`] — because a
 /// session with no `amr` claim is a host's ordinary password session, and
@@ -176,14 +195,36 @@ impl CapabilityTier {
     /// Ranking by count would put passwordless *below* a phishable pair, which
     /// no deployment that offers passkeys would want.
     ///
-    /// An unrecognised `amr` name (a deployment's own factor) is ignored rather
-    /// than trusted: it cannot raise the tier, matching the step-up module's
+    /// An `amr` name this table does not map to a tier (a deployment's own
+    /// factor) is ignored rather than trusted: it cannot raise the tier, matching the step-up module's
     /// rule that an unknown value is the weakest, never the strongest. That
     /// includes `recovery`, which the login pipeline does write
     /// (`src/auth/mfa/journey.rs` pushes it onto the journey's `amr`): a recovery code proves
     /// possession of a fallback, not a second factor, and a session opened with
     /// one is deliberately a password-tier session. The set below is the whole
     /// recognition table - a name not in it never raises the tier.
+    ///
+    /// # `client_credentials` is the one name that **lowers** the tier
+    ///
+    /// A `client_credentials` token (RFC 6749 §4.4) is a machine proving itself
+    /// with its own long-lived secret. It is *not* a user sign-in, and the
+    /// platform's capability axis asks how strongly the **subject proved who it
+    /// is** — a client id proves no person at all. So the name maps to
+    /// [`CapabilityTier::Anonymous`], unlike every other unrecognised name,
+    /// which leaves the accumulator alone.
+    ///
+    /// Why `Anonymous` and not `Password`: the alternative — treat a machine
+    /// credential as a password session — would hand it every capability the
+    /// password tier carries, on the strength of a secret that is copied into
+    /// config files and CI variables and rotated far more rarely than a human
+    /// password. Every unauthenticated path in this model reaches the floor,
+    /// and a credential no human presented belongs there. The data axis is
+    /// untouched: a machine's role still decides what it may read.
+    ///
+    /// This is also why the accumulator starts at [`CapabilityTier::Password`]:
+    /// an **empty** list is a host that did not write the claim (see
+    /// [`clearance_for`](crate::rbac::security_label::clearance_for)), while a
+    /// machine credential **says so** and is lowered explicitly.
     #[must_use]
     pub fn for_amr(amr: &[String]) -> Self {
         let mut tier = Self::Password;
@@ -191,6 +232,17 @@ impl CapabilityTier {
             let earned = match name.as_str() {
                 "fido" => Self::HardwareKey,
                 "otp" | "mfa" => Self::SecondFactor,
+                // The one name that is a *floor*, not a raise: a machine
+                // credential is not a person. `min` rather than assignment so
+                // a token that somehow also carried `fido` keeps the user's
+                // proof — but the pipeline never writes both, and a
+                // `client_credentials` token carries this name alone.
+                // `CLIENT_CREDENTIALS_AMR` is the constant the pipeline
+                // writes, so the two cannot drift.
+                CLIENT_CREDENTIALS_AMR => {
+                    tier = tier.min(Self::Anonymous);
+                    continue;
+                }
                 _ => continue,
             };
             tier = tier.between_self_and(earned);
@@ -228,6 +280,19 @@ impl CapabilityTier {
             Self::Password => "security_label.capability.password",
             Self::SecondFactor => "security_label.capability.second_factor",
             Self::HardwareKey => "security_label.capability.hardware_key",
+        }
+    }
+
+    /// The stable English code — the `snake_case` spelling this tier
+    /// serializes as, without the i18n prefix. For log lines and audit
+    /// columns; never translated.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Anonymous => "anonymous",
+            Self::Password => "password",
+            Self::SecondFactor => "second_factor",
+            Self::HardwareKey => "hardware_key",
         }
     }
 
@@ -404,11 +469,26 @@ pub enum Axis {
 
 /// Why a request was denied, in full.
 ///
-/// The three fields carry *what it was*, *what the object needs* (on the
-/// refusing axis) and *what the subject has* (on the same axis). Nothing here
-/// names the object or the subject — the caller already knows both, and putting
-/// them in the denial would put an identifier into a log line the audit sink
-/// hashes.
+/// The fields carry *which axis refused*, *what the object needs* (on that
+/// axis) and *what the subject has* (on the same axis). Nothing here names the
+/// object or the subject — the caller already knows both, and putting them in
+/// the denial would put an identifier into a log line the audit sink hashes.
+///
+/// # How a denial reaches an audit record
+///
+/// Three forms, all of them the same four facts, so an observation-mode host
+/// can file whichever fits its sink — no new table, no new column:
+///
+/// - [`Denial`] itself is `Serialize`, so it goes into a structured audit
+///   record as one JSON object (`axis` / `needed` / `held` /
+///   `needed_capability` / `held_capability`);
+/// - `Display` writes it as one line for a text log;
+/// - [`Denial::audit_fields`] hands over the four fields a column-per-fact
+///   record wants.
+///
+/// A host in observation mode calls this on a [`MacVerdict::WouldDeny`] it
+/// received and nothing else: the gate itself keeps producing values, and
+/// slice E's call site is what decides to file them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Denial {
     /// The axis that refused. When both refuse, the data axis is reported:
@@ -452,6 +532,52 @@ impl Denial {
             needed_capability: Some(needed),
             held_capability: Some(held),
         }
+    }
+
+    /// The denial as the fields an audit record files, all four present.
+    ///
+    /// The order is fixed and the fields are typed, so a sink that appends
+    /// this tuple to a log line or a table row cannot drop one silently — see
+    /// the `Display` impl for a readable one-line form. Note the serde form
+    /// carries one more fact (`held_capability`, the subject's own tier) that
+    /// this tuple omits; a sink that needs it should read the serialized form.
+    #[must_use]
+    pub fn audit_fields(self) -> (Axis, DataLabel, DataLabel, Option<CapabilityTier>) {
+        (self.axis, self.needed, self.held, self.needed_capability)
+    }
+}
+
+impl fmt::Display for Axis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Data => "data",
+            Self::Capability => "capability",
+        })
+    }
+}
+
+/// One line an operator can read in an audit trail: which axis refused, what
+/// the object needed and what the subject held.
+///
+/// Format: `axis=<axis> needed=<label> held=<label>`, followed by
+/// `capability <needed> -> <held>` on the capability axis. The labels are
+/// written by their stable English code (not the Chinese `Display` name) so a
+/// log line stays greppable and locale-free; a console that wants a translated
+/// prompt formats [`DataLabel::label_key`] / [`CapabilityTier::label_key`]
+/// instead. The tier names use the `snake_case` code for the same reason.
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "axis={} needed={} held={}",
+            self.axis,
+            self.needed.code(),
+            self.held.code()
+        )?;
+        if let (Some(needed), Some(held)) = (self.needed_capability, self.held_capability) {
+            write!(f, " capability {} -> {}", needed.code(), held.code())?;
+        }
+        Ok(())
     }
 }
 

@@ -327,6 +327,50 @@ pub enum LoginError {
     Port(#[from] anyhow::Error),
 }
 
+/// The identity is fully proven: the outcome a host issues a session from.
+///
+/// # The `amr` is never empty (user decision, 2026-12-07)
+///
+/// **Every** grant path builds its outcome through this function, so "the
+/// pipeline always writes `amr`" is a property of one place a reviewer reads,
+/// not a rule every future path has to remember. The journey itself already
+/// cannot report a done grant with no factors — finishing a
+/// [`Policy`](crate::auth::mfa::Policy) means every required factor was
+/// presented, and each presentation pushed its [`Factor::amr`] name — so an
+/// empty list here means a bug upstream, and it is reported as
+/// [`LoginError::Port`] rather than handed to a host as a session with no
+/// proof (which
+/// [`clearance_for`](crate::rbac::security_label::clearance_for) would then
+/// have to interpret).
+///
+/// The empty list therefore no longer has a *design* meaning in this pipeline:
+/// the only way a host sees `amr: []` is building the claim itself. That is the
+/// settled reading the security-label model depends on (see
+/// [`CapabilityTier::for_amr`](crate::rbac::security_label::CapabilityTier::for_amr)
+/// and the `clearance_for` note).
+fn granted(amr: Vec<String>, acr: Option<String>) -> Result<LoginOutcome, LoginError> {
+    if amr.is_empty() {
+        return Err(LoginError::Port(anyhow::anyhow!(
+            "a completed journey reported no factor: the grant would carry an empty `amr`"
+        )));
+    }
+    Ok(LoginOutcome::Granted { amr, acr })
+}
+
+/// [`granted`] for the factor step, which also names the account.
+fn factor_granted(
+    account: String,
+    amr: Vec<String>,
+    acr: Option<String>,
+) -> Result<FactorOutcome, LoginError> {
+    if amr.is_empty() {
+        return Err(LoginError::Port(anyhow::anyhow!(
+            "a completed journey reported no factor: the grant would carry an empty `amr`"
+        )));
+    }
+    Ok(FactorOutcome::Granted { account, amr, acr })
+}
+
 /// The MFA setting and the ports it needs.
 #[derive(Clone)]
 struct MfaConfig {
@@ -660,7 +704,7 @@ impl LoginPipeline {
         match step {
             JourneyOutcome::Done { amr, acr } => {
                 self.record_grant(account, &amr, &acr).await?;
-                Ok(LoginOutcome::Granted { amr, acr })
+                granted(amr, acr)
             }
             JourneyOutcome::NeedMore(missing) => {
                 let mfa = self.mfa.as_ref().ok_or_else(|| {
@@ -852,7 +896,7 @@ impl LoginPipeline {
                     JourneyPurpose::Login => {
                         self.release_attempt(&keys).await?;
                         self.record_grant(&account, &amr, &acr).await?;
-                        Ok(FactorOutcome::Granted { account, amr, acr })
+                        factor_granted(account, amr, acr)
                     }
                     JourneyPurpose::PasswordChange { new_password_hash } => {
                         // The keys were chosen by purpose above, so this

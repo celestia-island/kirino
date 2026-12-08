@@ -41,6 +41,6 @@ mod recovery;
 mod step_up;
 
 pub use journey::{FactorOutcome, Journey, JourneyError, Presented};
-pub use policy::{Factor, Policy, PolicyError};
+pub use policy::{Factor, Policy, PolicyError, CLIENT_CREDENTIALS_AMR};
 pub use recovery::{RecoveryCode, RecoveryError, RecoveryIssuer};
 pub use step_up::{AcrScale, ScaleError, StepUp, StepUpVerdict};

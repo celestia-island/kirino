@@ -4,6 +4,28 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+/// The `amr` name a **machine credential** is recorded under.
+///
+/// The `client_credentials` grant (RFC 6749 §4.4) is a client proving itself
+/// with its own secret; there is no person behind the token. RFC 8176 counts
+/// this as an authentication of the *client*, and the grant type's own name is
+/// the one every OAuth deployment already knows, so it is this value rather
+/// than an invented `machine` or `client`: an operator reading `amr:
+/// ["client_credentials"]` in a log does not have to look up a private
+/// vocabulary.
+///
+/// # Why it is a constant and not a [`Factor`]
+///
+/// A factor is something a subject *has* or *knows* and a policy can *demand*.
+/// No login policy may demand "prove you are a machine" — that would be absurd
+/// for a user journey and would let a machine credential satisfy a second-factor
+/// requirement — so this name belongs to the vocabulary but not to the factor
+/// enum. Keeping it here, beside [`Factor::amr`], is what makes "the names the
+/// pipeline writes" one list a reader can check; the security-label model reads
+/// the same constant (see
+/// [`CapabilityTier::for_amr`](crate::rbac::security_label::CapabilityTier::for_amr)).
+pub const CLIENT_CREDENTIALS_AMR: &str = "client_credentials";
+
 /// One authentication factor, in the `amr` vocabulary.
 ///
 /// The names are the ones this family writes into `amr`; a deployment with
