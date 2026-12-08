@@ -37,11 +37,21 @@
 //!
 //! # `client_credentials`
 //!
-//! The token it mints carries `sub` = the client id and **no** `amr`/`acr`,
-//! because nothing was authenticated in the user sense. Every consumer that
-//! branches on "is this a user?" must see it: [`ClientCredentials::is_user`]
-//! is `false` and the access token says `token_kind: client` in its aud
-//! claim's companion — see [`mint_client_access_token`].
+//! The token it mints carries `sub` = the client id and the `amr` name
+//! [`CLIENT_CREDENTIALS_AMR`](crate::auth::mfa::CLIENT_CREDENTIALS_AMR)
+//! (`["client_credentials"]`), because what was authenticated is the *client*
+//! and nothing else (RFC 8176). The claim is present on **every** token the
+//! provider mints (user decision, 2026-12-07): a reader never has to model
+//! "this token has no `amr` field", it reads the value. The capability side of
+//! that matters just as much: the security-label gate maps the name to
+//! [`CapabilityTier::Anonymous`](crate::rbac::security_label::CapabilityTier)
+//! — machine credentials hold no user clearance — so a machine token is
+//! honestly the weakest tier rather than looking like a password session with
+//! an accidentally missing claim.
+//!
+//! Every consumer that branches on "is this a user?" still must see it:
+//! [`ClientCredentials::is_user`] is `false` and the access token says
+//! `token_kind: client` — see [`mint_client_access_token`].
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -250,7 +260,9 @@ impl ClientCredentials {
 /// The claims deliberately differ from a user token:
 ///
 /// - `sub` is the client id;
-/// - there is **no** `amr` and no `acr` — nothing was authenticated;
+/// - `amr` is exactly `["client_credentials"]` — the CLIENT authenticated,
+///   not a user (see [`CLIENT_CREDENTIALS_AMR`](crate::auth::mfa::CLIENT_CREDENTIALS_AMR));
+/// - there is **no** `acr`: a machine credential has no assurance class;
 /// - the scope was already checked against the client's allowance by the
 ///   caller (the token endpoint does that before it gets here).
 ///
@@ -289,6 +301,7 @@ pub fn mint_client_access_token(
             &client.client_id,
             scope,
             &client.client_id,
+            &[crate::auth::mfa::CLIENT_CREDENTIALS_AMR.to_owned()],
             now,
             ttl,
         )
@@ -548,7 +561,8 @@ MC4CAQAwBQYDK2VwBCIEID3zTmAP9MdPuN/YdS5wbUXgOWWRd4LYu6lNdo/eBgZn
 -----END PRIVATE KEY-----";
 
     /// `client_credentials` mints an access token with the client as its
-    /// `sub`, and nothing else: no refresh, no ID token, no `amr`.
+    /// `sub`, `amr: ["client_credentials"]`, and nothing else: no refresh, no
+    /// ID token.
     #[tokio::test]
     async fn a_client_token_has_no_user_behind_it() {
         let signer = AccessTokenSigner::from_ed25519_pem(PEM, "https://resource.example").unwrap();
@@ -583,6 +597,38 @@ MCowBQYDK2VwAyEAPH53IpxGc7yhGj/Hb6390oc/ij0hPzepMo9gsUIKRXU=
         assert_eq!(claims.sub, claims.client_id);
         assert!(is_client_token(&claims));
         assert_eq!(claims.token_type, "access", "never an ID token");
+        // The `amr` claim is written on the machine path too, and says exactly
+        // what was proven: the client, not a user (user decision, 2026-12-07).
+        assert_eq!(
+            claims.amr,
+            vec![crate::auth::mfa::CLIENT_CREDENTIALS_AMR.to_owned()],
+            "a client token carries the machine-credential `amr`, never an empty list"
+        );
+        // MUT:client-token-amr-empty — omitting the claim (the old shape) reds
+        // this line, because `AccessClaims::amr` defaults to an empty vector.
+    }
+
+    /// `sign` refuses to mint a token with no `amr`: an empty list would put
+    /// "nothing was proven" into a token a resource reads as "some proof was
+    /// made", and the gate would then have to guess.
+    #[test]
+    fn an_access_token_cannot_be_minted_without_a_method() {
+        let signer = AccessTokenSigner::from_ed25519_pem(PEM, "https://resource.example").unwrap();
+        let now = Utc::now();
+        assert!(
+            signer
+                .sign(
+                    "https://auth.example",
+                    "svc",
+                    "api:read",
+                    "svc",
+                    &[],
+                    now,
+                    300,
+                )
+                .is_err(),
+            "an empty `amr` must not be minted into a token"
+        );
     }
 
     /// The grant itself must be allowed: a client without
@@ -601,6 +647,7 @@ MCowBQYDK2VwAyEAPH53IpxGc7yhGj/Hb6390oc/ij0hPzepMo9gsUIKRXU=
             client_id: "erp-admin".into(),
             scope: "profile".into(),
             token_type: "access".into(),
+            amr: vec!["pwd".into()],
             exp: 0,
             iat: 0,
         };

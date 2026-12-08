@@ -166,15 +166,32 @@ impl AccessTokenSigner {
     /// # Errors
     ///
     /// [`ProviderError::SigningUnavailable`] when signing fails.
+    ///
+    /// `amr` is written into the token verbatim and is never omitted: an empty
+    /// list is a defect at the caller, so it is refused here rather than
+    /// minted into a token whose reader could only guess what it proved (user
+    /// decision, 2026-12-07 — the pipeline always writes the claim).
+    ///
+    /// The argument count is the same shape as the sibling grant functions in
+    /// this module ([`authorization_code_grant`] carries the same `#[allow]`):
+    /// every parameter is one claim, spelled in the order a reader of the
+    /// token sees them, and bundling them would hide that.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
         issuer: &str,
         sub: &str,
         scope: &str,
         client_id: &str,
+        amr: &[String],
         now: DateTime<Utc>,
         ttl_secs: i64,
     ) -> Result<String, ProviderError> {
+        if amr.is_empty() {
+            return Err(ProviderError::SigningUnavailable(
+                "an access token must carry at least one `amr`".into(),
+            ));
+        }
         let claims = serde_json::json!({
             "iss": issuer,
             "sub": sub,
@@ -182,6 +199,7 @@ impl AccessTokenSigner {
             "client_id": client_id,
             "scope": scope,
             "token_type": "access",
+            "amr": amr,
             "iat": now.timestamp(),
             "exp": now.timestamp() + ttl_secs,
             "jti": uuid::Uuid::now_v7().to_string(),
@@ -212,6 +230,18 @@ pub struct AccessClaims {
     pub token_type: String,
     pub exp: i64,
     pub iat: i64,
+    /// The authentication methods behind this token — RFC 7519 `amr`, and the
+    /// claim the security-label gate reads
+    /// ([`CapabilityTier::for_amr`](crate::rbac::security_label::CapabilityTier::for_amr)).
+    ///
+    /// **Always present and never empty** (user decision, 2026-12-07). A user
+    /// grant carries the methods the login pipeline proved (`["pwd"]`,
+    /// `["pwd", "otp"]`, `["fido"]`, …); a `client_credentials` token carries
+    /// exactly `["client_credentials"]`. An empty list is therefore not a
+    /// valid state for a token this provider signed — see
+    /// [`AccessTokenSigner::sign`].
+    #[serde(default)]
+    pub amr: Vec<String>,
 }
 
 /// Verify an access token at the resource server (UserInfo).
@@ -338,6 +368,7 @@ pub(crate) async fn mint_tokens(
         &grant.sub,
         &grant.scope,
         &grant.client_id,
+        &grant.amr,
         ctx.now,
         DEFAULT_ACCESS_TTL_SECS,
     )?;
@@ -864,7 +895,7 @@ MCowBQYDK2VwAyEAPH53IpxGc7yhGj/Hb6390oc/ij0hPzepMo9gsUIKRXU=
                 scope: "profile".into(),
                 sub: "x".into(),
                 auth_time: Utc::now(),
-                amr: vec![],
+                amr: vec!["pwd".into()],
                 acr: None,
                 nonce: None,
                 code_challenge: None,
@@ -1043,7 +1074,7 @@ MCowBQYDK2VwAyEAPH53IpxGc7yhGj/Hb6390oc/ij0hPzepMo9gsUIKRXU=
             scope: "profile".into(),
             sub: "user-1".into(),
             auth_time: now,
-            amr: vec![],
+            amr: vec!["pwd".into()],
             acr: None,
             nonce: None,
             code_challenge: None,
@@ -1288,7 +1319,7 @@ MCowBQYDK2VwAyEAPH53IpxGc7yhGj/Hb6390oc/ij0hPzepMo9gsUIKRXU=
             scope: "profile".into(),
             sub: "user-1".into(),
             auth_time: now,
-            amr: vec![],
+            amr: vec!["pwd".into()],
             acr: None,
             nonce: None,
             code_challenge: Some(challenge_for(&"v".repeat(43))),
