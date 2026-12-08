@@ -1105,3 +1105,20 @@ fn a_strong_proof_does_not_buy_reads_above_the_clearance() {
         .expect("an Internal clearance cannot read Restricted");
     assert_eq!(denial.axis, Axis::Data);
 }
+
+/// The audit codes, every value pinned: these strings are the column/log keys
+/// an operator greps on, so changing one silently would break every saved
+/// query without a single test noticing.
+///
+/// MUT:audit-codes-drift (changing any arm below reds its line).
+#[test]
+fn audit_codes_are_pinned_value_by_value() {
+    assert_eq!(DataLabel::Public.code(), "public");
+    assert_eq!(DataLabel::Internal.code(), "internal");
+    assert_eq!(DataLabel::Restricted.code(), "restricted");
+    assert_eq!(DataLabel::Secret.code(), "secret");
+    assert_eq!(CapabilityTier::Anonymous.code(), "anonymous");
+    assert_eq!(CapabilityTier::Password.code(), "password");
+    assert_eq!(CapabilityTier::SecondFactor.code(), "second_factor");
+    assert_eq!(CapabilityTier::HardwareKey.code(), "hardware_key");
+}
