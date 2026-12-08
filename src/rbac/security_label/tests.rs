@@ -1576,8 +1576,9 @@ fn a_missing_compartment_is_reported_as_the_difference() {
 }
 
 /// The one cell that tells "subset" from "equal": an unmarked object read by
-/// a clearance that *does* hold a compartment. Equal sets would refuse it
-/// (the sets differ); subset allows it (an empty set is a subset of anything).
+/// a clearance that *does* hold a compartment. An equality test would refuse
+/// it (the sets differ); subset allows it — an empty set is a subset of
+/// anything.
 /// Every other compartment test uses the same `{Audit}` on both sides, which
 /// is why a `!=` in place of `is_subset` survives them all.
 ///
