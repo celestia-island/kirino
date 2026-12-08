@@ -21,7 +21,7 @@
 //! | side | subject side | object side | consulted for |
 //! |---|---|---|---|
 //! | data | [`Clearance::data`] — from the role | [`ObjectLabel::data`] | reads, and every operation on a capability-bound object |
-//! | category | [`Clearance::cats`] — from no derivation yet (empty) | [`ObjectLabel::cats`] | every operation on a compartmented object |
+//! | category | [`Clearance::cats`] — never derived; a host grants compartments | [`ObjectLabel::cats`] | every operation on a compartmented object |
 //! | capability | [`Clearance::capability`] — from `amr` / change-only state | [`ObjectLabel::capability`] | writes and administration, and every operation on a capability-bound object |
 //!
 //! Two axes rather than one ordered lattice, because the platform's two

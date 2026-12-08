@@ -914,9 +914,7 @@ impl MacVerdict {
     ///
     /// A category refusal is deliberately **not** a step-up: the subject cannot
     /// prove its way into a compartment, so a prompt that offered it a second
-    /// factor would send it round a loop that never ends. The comparison sits
-    /// on the axis alone, so it stays correct if a later compartment reason
-    /// ever shares this arm.
+    /// factor would send it round a loop that never ends.
     #[must_use]
     pub fn needs_step_up(&self) -> bool {
         matches!(

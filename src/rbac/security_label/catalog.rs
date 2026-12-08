@@ -126,7 +126,8 @@ const KEY_MATERIAL: CapabilityTier = CapabilityTier::HardwareKey;
 /// The three important objects the decision named, in order, each with the
 /// reason it is important.
 ///
-/// Node side, a row is `(permission path, data label, capability tier)`.
+/// Node side, a row is `(permission path, data label, capability tier)`; the
+/// row's compartments live inside that label.
 ///
 /// # No row names a compartment — deliberately
 ///
