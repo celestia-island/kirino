@@ -97,6 +97,11 @@ pub struct TokenClaims {
     pub amr: Vec<String>,
 }
 
+/// The most `amr` entries a session token carries. A factor journey names at
+/// most a few; the bound exists so a forged or hand-built claim cannot make
+/// every gateway deserialise an unbounded list.
+pub const AMR_MAX_ENTRIES: usize = 8;
+
 impl TokenClaims {
     pub fn new(
         user_id: Uuid,
@@ -181,9 +186,20 @@ impl TokenClaims {
     /// them: the login pipeline is where the proof is decided, and a second
     /// opinion here would only be able to disagree with it.
     ///
+    /// The one thing it does bound is size: a signed token is a wire object
+    /// every gateway deserialises on every request, so a list longer than
+    /// [`AMR_MAX_ENTRIES`] is truncated to that many entries rather than
+    /// carried whole. No login reaches the bound (the pipeline records one
+    /// name per factor, and a journey holds a handful), so this only ever
+    /// bites a hand-built claim.
+    ///
     /// [`RFC 8176`]: https://www.rfc-editor.org/rfc/rfc8176
     pub fn with_amr(mut self, amr: Vec<String>) -> Self {
-        self.amr = amr;
+        self.amr = if amr.len() > AMR_MAX_ENTRIES {
+            amr.into_iter().take(AMR_MAX_ENTRIES).collect()
+        } else {
+            amr
+        };
         self
     }
 
@@ -333,6 +349,19 @@ mod tests {
 
     /// MUT:amr-round-trip — the claim survives a serialize/deserialize cycle
     /// intact, in order.
+    /// A list past the bound is truncated, not carried whole: the token is
+    /// deserialised on every request, so its size is a property of every
+    /// gateway that trusts it.
+    ///
+    /// MUT:amr-unbounded (dropping the truncation reds this).
+    #[test]
+    fn an_oversized_amr_is_truncated_to_the_bound() {
+        let claims = TokenClaims::new(Uuid::nil(), "u".into(), TokenType::Access, 60, "iss")
+            .with_amr((0..AMR_MAX_ENTRIES + 40).map(|i| i.to_string()).collect());
+        assert_eq!(claims.amr().len(), AMR_MAX_ENTRIES);
+        assert_eq!(claims.amr()[0], "0", "the truncation keeps the head");
+    }
+
     #[test]
     fn amr_round_trips() {
         let claims = base().with_amr(vec!["pwd".into(), "fido".into()]);

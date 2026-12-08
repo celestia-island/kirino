@@ -1056,8 +1056,9 @@ async fn the_minted_token_carries_the_access_type() {
 /// signs a token with no `amr` makes the two-factor session
 /// indistinguishable from a password-only one at every gated route.
 ///
-/// MUT:login-amr-reaches-session — drop `.with_amr(..)` from `mint` and both
-/// halves of this test go red.
+/// MUT:login-amr-reaches-session — drop `.with_amr(..)` from `mint` and the
+/// token half of this test goes red (the body half reads the grant directly
+/// and is unaffected).
 #[tokio::test]
 async fn the_minted_token_carries_the_amr_the_grant_was_proved_with() {
     let users = Users::new();
