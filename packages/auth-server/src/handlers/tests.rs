@@ -1049,6 +1049,79 @@ async fn the_minted_token_carries_the_access_type() {
         .expect("whoami's own verification accepts the minted access token");
 }
 
+/// **The minted token carries the login proof.** The pipeline decides `amr`
+/// and the host must not lose it on the way to the session credential: a
+/// host (arona / chest / erp) derives MAC clearance by reading `amr` off the
+/// token it verifies, so a grant that answers `amr: ["pwd"]` in the body but
+/// signs a token with no `amr` makes the two-factor session
+/// indistinguishable from a password-only one at every gated route.
+///
+/// MUT:login-amr-reaches-session — drop `.with_amr(..)` from `mint` and both
+/// halves of this test go red.
+#[tokio::test]
+async fn the_minted_token_carries_the_amr_the_grant_was_proved_with() {
+    let users = Users::new();
+    users.add(ALICE, PASSWORD);
+    users.add(BOB, PASSWORD);
+    users.enroll(BOB);
+    let fixture = Fixture::with(&users);
+
+    // The password-only grant: the body says `["pwd"]` and so does the token.
+    let (status, headers, body) = post_json(
+        &fixture.app,
+        HERE,
+        routes::LOGIN,
+        &format!(r#"{{"address":"{ALICE}","password":"{PASSWORD}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let granted = body_json(&body);
+    assert_eq!(granted["amr"], serde_json::json!(["pwd"]), "{granted}");
+    let claims = TokenManager::decode_unverified(&minted(&headers))
+        .expect("the password grant's token decodes");
+    assert_eq!(
+        serde_json::json!(claims.amr),
+        granted["amr"],
+        "the token's amr must be the grant's amr"
+    );
+
+    // The two-factor grant, end to end through both legs: the token carries
+    // BOTH proofs, in presentation order — not just the last one, and not an
+    // empty list.
+    let pending = fixture.park(HERE, BOB).await;
+    let (status, headers, body) = post_json(
+        &fixture.app,
+        HERE,
+        routes::CONTINUE_LOGIN,
+        &format!(r#"{{"pending_token":"{pending}","factor":"otp","proof":"{TOTP}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let granted = body_json(&body);
+    assert_eq!(
+        granted["amr"],
+        serde_json::json!(["pwd", "otp"]),
+        "the grant reports both proofs: {granted}"
+    );
+    let claims = TokenManager::decode_unverified(&minted(&headers))
+        .expect("the factor grant's token decodes");
+    assert_eq!(
+        serde_json::json!(claims.amr),
+        granted["amr"],
+        "an MFA session's token must carry both proofs, not just the password"
+    );
+    // The signed claim survives verification by the very manager that serves
+    // `whoami` — the host's path (`validate_bearer` → `TokenClaims` → `amr`).
+    assert_eq!(
+        fixture
+            .tokens
+            .verify(&minted(&headers))
+            .expect("the family manager verifies it")
+            .amr(),
+        ["pwd", "otp"]
+    );
+}
+
 /// **A locked account answers 429, not a credential verdict.** With the
 /// attempt budget spent, the login is `Auth.TooManyAttempts` / 429 whether
 /// the presented password is right (nothing was verified — the slot is
