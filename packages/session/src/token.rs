@@ -355,7 +355,10 @@ mod tests {
     fn an_oversized_amr_is_truncated_to_the_bound() {
         let claims = TokenClaims::new(Uuid::nil(), "u".into(), TokenType::Access, 60, "iss")
             .with_amr((0..AMR_MAX_ENTRIES + 40).map(|i| i.to_string()).collect());
-        assert_eq!(claims.amr().len(), AMR_MAX_ENTRIES);
+        // The number itself is pinned, not the constant: a pin that compared
+        // against `AMR_MAX_ENTRIES` would move with it and never notice.
+        assert_eq!(claims.amr().len(), 8);
+        assert_eq!(AMR_MAX_ENTRIES, 8);
         assert_eq!(claims.amr()[0], "0", "the truncation keeps the head");
     }
 
