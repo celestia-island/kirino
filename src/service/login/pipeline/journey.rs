@@ -339,6 +339,41 @@ mod tests {
         ));
     }
 
+    /// Every factor a journey can record has a **non-empty** `amr` name, so
+    /// no grant path can hand a host an empty proof list by construction.
+    ///
+    /// This is the decision of 2026-12-07 spelled as a property of the one
+    /// function the pipeline uses: whatever a client presents, the name
+    /// written is a non-empty string. An empty list would tell the
+    /// security-label gate "the host did not write the claim" when in fact the
+    /// pipeline granted — the two states must not be reachable from each
+    /// other.
+    ///
+    /// MUT:amr-name-empty (returning `""` for any arm) reds the assertion for
+    /// that arm.
+    #[test]
+    fn every_presented_factor_has_a_non_empty_amr_name() {
+        for presented in [
+            Presented::Password,
+            Presented::Otp,
+            Presented::Fido,
+            Presented::Recovery,
+            Presented::Other("hwk".into()),
+        ] {
+            let name = amr_of(&presented);
+            assert!(
+                !name.is_empty(),
+                "{presented:?} must be recorded under a non-empty `amr` name"
+            );
+        }
+        // The three canonical factors, spelled exactly as the journey writes
+        // them, so a rename reds here rather than in a consumer.
+        assert_eq!(amr_of(&Presented::Password), "pwd");
+        assert_eq!(amr_of(&Presented::Otp), "otp");
+        assert_eq!(amr_of(&Presented::Fido), "fido");
+        assert_eq!(amr_of(&Presented::Recovery), "recovery");
+    }
+
     #[test]
     fn amr_names_and_factors_are_each_others_inverse() {
         for presented in [
