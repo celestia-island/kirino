@@ -15,8 +15,8 @@
 //! **neither**, and is empty on every clearance this module derives. That is the
 //! honest state: the platform holds no grant that would say "this subject
 //! belongs to the audit compartment", so a derivation that invented one would
-//! be inventing an entitlement. A host that does hold such a grant unions it in
-//! through [`Clearance::with_cats`] after calling
+//! be inventing an entitlement. A host that does hold such a grant replaces the
+//! empty set with it through [`Clearance::with_cats`] after calling
 //! [`clearance_for`] — the same post-step a host already applies for its own
 //! extensions — and until then the category rule cannot refuse anything.
 
