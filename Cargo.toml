@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 
 [lib]
 crate-type = ["rlib"]
@@ -110,7 +110,7 @@ serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"
 # Published family crate -> crates.io per the 2026-10-20 registry-first ruling.
 yuuka = "^0.6"
-kirino-macro = { path = "packages/kirino-macro", version = "0.13" }
+kirino-macro = { path = "packages/kirino-macro", version = "0.14" }
 kirino-config = { path = "packages/config", version = "0.10", optional = true }
 argon2 = { version = "^0.5", optional = true }
 hmac = "^0.13"
