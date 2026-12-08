@@ -42,7 +42,7 @@ rbac-dynamic = ["rbac-core"]
 # the closed object table and `can_access` in observation mode (`WouldDeny`,
 # nothing refused). Off by default and pure: it adds no dependency and no
 # storage, and a host that has not wired it pays nothing.
-rbac-security-label = ["rbac-core"]
+rbac-security-label = ["rbac-core", "auth-mfa"]
 rbac-full = ["rbac-inmemory", "rbac-hierarchy", "rbac-constraints", "rbac-dynamic", "auth-password", "auth-jwt", "auth-webauthn", "auth-oauth", "auth-mfa", "login-pipeline"]
 auth-password = ["dep:argon2"]
 auth-jwt = ["dep:jsonwebtoken"]
