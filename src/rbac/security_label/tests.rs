@@ -447,6 +447,86 @@ fn denials_are_structured_and_name_the_refusing_axis() {
     );
 }
 
+/// A denial is **lossless** on its way into an audit record: every field the
+/// judgement produces survives serialization under its own name, and the
+/// `Display` line carries the same four facts in a form an operator can read.
+///
+/// Both forms are pinned separately, because a host in observation mode may
+/// use either — a structured sink takes the JSON, a text log takes the line —
+/// and a loss in either is a denial that reaches an auditor without its
+/// reason. This is the whole point of the security-label slice: an operator
+/// who reads "would deny" must also read *which axis* and *what the subject
+/// held*.
+///
+/// MUT:denial-drops-a-field (removing any field from the struct, or from the
+/// `Display` format) reds the per-field assertion that names it.
+#[test]
+fn a_denial_reaches_an_audit_record_whole() {
+    // --- the capability axis: all four fields populated ---
+    let denial = Denial::capability(CapabilityTier::HardwareKey, CapabilityTier::Password);
+    let json = serde_json::to_value(denial).unwrap();
+    assert_eq!(json["axis"], serde_json::json!("capability"));
+    assert_eq!(json["needed"], serde_json::json!("public"));
+    assert_eq!(json["held"], serde_json::json!("public"));
+    assert_eq!(json["needed_capability"], serde_json::json!("hardware_key"));
+    assert_eq!(json["held_capability"], serde_json::json!("password"));
+    // No field may be silently absent: the object has exactly these five.
+    let object = json.as_object().expect("a denial serializes as an object");
+    assert_eq!(
+        object.len(),
+        5,
+        "a denial carries five fields, no more and no fewer: {object:?}"
+    );
+
+    // The `Display` line carries the same facts, locale-free.
+    assert_eq!(
+        denial.to_string(),
+        "axis=capability needed=public held=public capability hardware_key -> password"
+    );
+
+    // `audit_fields` is the third form, and it agrees with both above.
+    assert_eq!(
+        denial.audit_fields(),
+        (
+            Axis::Capability,
+            DataLabel::Public,
+            DataLabel::Public,
+            Some(CapabilityTier::HardwareKey)
+        )
+    );
+
+    // --- the data axis: the tier fields are absent, and *say* so ---
+    let data = Denial::data(DataLabel::Restricted, DataLabel::Public);
+    let json = serde_json::to_value(data).unwrap();
+    assert_eq!(json["axis"], serde_json::json!("data"));
+    assert_eq!(json["needed"], serde_json::json!("restricted"));
+    assert_eq!(json["held"], serde_json::json!("public"));
+    assert_eq!(
+        json["needed_capability"],
+        serde_json::Value::Null,
+        "the data axis has no tier, and the record says null rather than omitting the key"
+    );
+    assert_eq!(json["held_capability"], serde_json::Value::Null);
+    assert_eq!(
+        data.to_string(),
+        "axis=data needed=restricted held=public",
+        "the data axis prints no capability segment"
+    );
+    assert_eq!(
+        data.audit_fields(),
+        (Axis::Data, DataLabel::Restricted, DataLabel::Public, None)
+    );
+
+    // A denial produced by the real judgement round-trips through JSON, so a
+    // sink that stores and re-reads it sees the same value.
+    let verdict = can_access(Clearance::least(), path("workspace.grant"), None, Op::Write);
+    let denial = verdict.denial().expect("a WouldDeny carries its denial");
+    let round_tripped: Denial = serde_json::from_value(serde_json::to_value(denial).unwrap())
+        .expect("a denial deserializes");
+    assert_eq!(round_tripped, denial);
+    assert_eq!(round_tripped.to_string(), denial.to_string());
+}
+
 /// An unmarked permission is a judged `Allow` for any authenticated subject:
 /// the designed default, and what keeps a route the platform has not marked
 /// from being refused by accident.
@@ -834,6 +914,52 @@ fn every_recognised_amr_name_is_pinned_individually() {
             "{name:?} must not raise the tier"
         );
     }
+}
+
+/// A machine credential is a **floor**, not a raise: `client_credentials`
+/// maps to [`CapabilityTier::Anonymous`], the one name in the table that
+/// lowers the tier.
+///
+/// The value is pinned through the constant the pipeline writes, so a rename
+/// of either the constant or this arm reds this test instead of silently
+/// letting a machine token look like a password session. This is the
+/// "machine credentials hold no user clearance" decision; treating it as
+/// `Password` would hand a secret copied into CI config every capability a
+/// human password buys.
+///
+/// MUT:client-credentials-as-password (mapping the name to `Password`, or
+/// dropping the arm so the accumulator's starting `Password` survives) reds
+/// both assertions below.
+#[test]
+fn client_credentials_is_the_floor_not_a_password_session() {
+    assert_eq!(
+        CapabilityTier::for_amr(&amr(&[crate::auth::mfa::CLIENT_CREDENTIALS_AMR])),
+        CapabilityTier::Anonymous,
+        "a machine credential holds no user capability"
+    );
+    // The constant and this table must not drift: the name `for_amr` reads is
+    // exactly the name the token carries.
+    assert_eq!(
+        crate::auth::mfa::CLIENT_CREDENTIALS_AMR,
+        "client_credentials"
+    );
+
+    // And the two shapes stay distinguishable: an empty list is the host that
+    // did not write the claim (Password), the machine name is a stated value
+    // (Anonymous). If these ever collapse, the `clearance_for` note is wrong.
+    assert_ne!(
+        CapabilityTier::for_amr(&amr(&EMPTY)),
+        CapabilityTier::for_amr(&amr(&[crate::auth::mfa::CLIENT_CREDENTIALS_AMR])),
+        "an absent claim and a machine credential are different facts"
+    );
+
+    // A machine credential never raises a real second-factor proof either:
+    // the list is not a set of claims to maximise over.
+    assert_eq!(
+        CapabilityTier::for_amr(&amr(&[crate::auth::mfa::CLIENT_CREDENTIALS_AMR, "fido"])),
+        CapabilityTier::HardwareKey,
+        "a real hardware proof still wins: `min` only lowers, never erases"
+    );
 }
 
 /// A write of a high-data-label, floor-capability object refuses on the **data
