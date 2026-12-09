@@ -424,6 +424,9 @@ mod tests {
         // The machine name is reserved for the opposite reason the others
         // are: `for_amr` maps it to the capability floor, so it carries
         // capability meaning, and such a name must not be client-writable.
+        // That mapping lives behind `rbac-security-label`; the reservation
+        // above does not depend on it.
+        #[cfg(feature = "rbac-security-label")]
         assert_eq!(
             crate::rbac::security_label::CapabilityTier::for_amr(&[
                 CLIENT_CREDENTIALS_AMR.to_owned()
