@@ -42,7 +42,7 @@ postgres = ["kirino-session/postgres"]
 kirino = { path = "../..", version = "0.14", default-features = false }
 # A2: the session plumbing this crate composes (the store, the token
 # manager, the cookie policy) and the SessionError the vocabulary maps.
-kirino-session = { path = "../session", version = "0.10", default-features = false }
+kirino-session = { path = "../session", version = "0.11", default-features = false }
 serde = { version = "^1", features = ["derive"] }
 ts-rs = { version = "^12", features = ["serde-compat"], optional = true }
 # A5: the attempt TTL type the upstream ceremony takes (oauth-only).
