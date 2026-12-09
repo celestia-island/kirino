@@ -66,7 +66,42 @@ pub struct TokenClaims {
     /// Audience (who the token is intended for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aud: Option<String>,
+    /// Authentication methods references — the [`RFC 8176`] `amr` claim: how
+    /// the subject proved itself when this session was granted (`pwd`,
+    /// `otp`, `fido`, `client_credentials`, …).
+    ///
+    /// A host that gates privilege on the *kind* of proof (MAC clearance in
+    /// the security-label model: a one-factor session is not a two-factor
+    /// one) reads this claim instead of re-deriving it from a user store it
+    /// may not own. The values are the names the login pipeline already
+    /// writes into [`kirino::auth::mfa::Factor::amr`] and
+    /// [`kirino::auth::mfa::CLIENT_CREDENTIALS_AMR`]; this crate does not
+    /// interpret them.
+    ///
+    /// # Wire compatibility
+    ///
+    /// [`serde(default)`] makes a token minted before this field existed
+    /// deserialize to an empty vector, and
+    /// [`serde(skip_serializing_if = "Vec::is_empty")`] keeps an empty
+    /// `amr` off the wire entirely — so a token with no authentication
+    /// methods (a hand-signed, operator-synthesised or refreshed claim set)
+    /// is byte-for-byte what it was before this field was added, and only a
+    /// token that really carries proofs grows the `amr` key. An empty
+    /// vector therefore means "no proof recorded", never "proved nothing":
+    /// consumers must treat it as a missing claim, not as an assertion.
+    ///
+    /// [`RFC 8176`]: https://www.rfc-editor.org/rfc/rfc8176
+    /// [`serde(default)`]: https://serde.rs/field-attrs
+    /// [`serde(skip_serializing_if = "Vec::is_empty")`]: https://serde.rs/field-attrs
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
 }
+
+/// The most `amr` entries a session token carries. A factor journey names at
+/// most a few; the bound exists so a forged or hand-built claim cannot make
+/// the signing side serialise an unbounded list (a verifier accepts whatever
+/// arrives).
+pub const AMR_MAX_ENTRIES: usize = 8;
 
 impl TokenClaims {
     pub fn new(
@@ -95,6 +130,7 @@ impl TokenClaims {
             workspace_id: None,
             permissions: Vec::new(),
             aud: None,
+            amr: Vec::new(),
         }
     }
 
@@ -140,6 +176,44 @@ impl TokenClaims {
     pub fn with_audience(mut self, aud: impl Into<String>) -> Self {
         self.aud = Some(aud.into());
         self
+    }
+
+    /// Record the authentication methods this session was proved with, as
+    /// the [`RFC 8176`] `amr` claim.
+    ///
+    /// The values are the pipeline's own names (`pwd`, `otp`, `fido`,
+    /// `client_credentials`, …) — see the field docs on [`Self::amr`] for
+    /// the wire-compat rules. The builder does not validate
+    /// them: the login pipeline is where the proof is decided, and a second
+    /// opinion here would only be able to disagree with it.
+    ///
+    /// The one thing it does bound is size: a signed token is a wire object
+    /// every gateway deserialises on every request, so a list longer than
+    /// [`AMR_MAX_ENTRIES`] is truncated to that many entries rather than
+    /// carried whole. A password-plus-factor login names at most a handful,
+    /// so in practice only an oversized or hand-built claim meets it. A
+    /// verifier still accepts whatever arrives; the bound is the issuer's side.
+    ///
+    /// [`RFC 8176`]: https://www.rfc-editor.org/rfc/rfc8176
+    pub fn with_amr(mut self, amr: Vec<String>) -> Self {
+        self.amr = if amr.len() > AMR_MAX_ENTRIES {
+            amr.into_iter().take(AMR_MAX_ENTRIES).collect()
+        } else {
+            amr
+        };
+        self
+    }
+
+    /// The authentication methods recorded on this token.
+    ///
+    /// An empty slice means the token carries no `amr` claim (it was minted
+    /// before the claim existed, or by an issuer that did not record a
+    /// proof) — **not** that the subject proved nothing. A host deciding a
+    /// clearance must treat the two as needing re-authentication, never as
+    /// a pass.
+    #[must_use]
+    pub fn amr(&self) -> &[String] {
+        &self.amr
     }
 
     /// The token subject's stable user identifier — the `sub` claim, which
@@ -200,5 +274,118 @@ mod tests {
         let json = serde_json::to_string(&claims).unwrap();
         assert!(json.contains(&format!("\"sub\":\"{uid}\"")), "{json}");
         assert!(json.contains("\"username\":\"alice\""), "{json}");
+    }
+
+    fn base() -> TokenClaims {
+        TokenClaims::new(
+            Uuid::new_v4(),
+            "alice".into(),
+            TokenType::Access,
+            60,
+            "kirino",
+        )
+    }
+
+    /// MUT:amr-serialized — a session that recorded proofs carries them on
+    /// the wire, as an array of the pipeline's own names in presentation
+    /// order. `["pwd","otp"]` is the exact shape a password-plus-TOTP grant
+    /// produces, and a host reads it to derive the capability tier.
+    #[test]
+    fn a_non_empty_amr_is_serialized() {
+        let claims = base().with_amr(vec!["pwd".into(), "otp".into()]);
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(
+            json.contains(r#""amr":["pwd","otp"]"#),
+            "a proved session must carry its proof: {json}"
+        );
+
+        // The accessor is the claim, not a copy of it.
+        assert_eq!(claims.amr(), ["pwd", "otp"]);
+    }
+
+    /// MUT:amr-empty-skipped — an empty `amr` must NOT appear on the wire.
+    ///
+    /// This is what keeps the change additive at the byte level: refresh
+    /// pairs and operator-synthesised claims (which record no proof) are
+    /// serialized exactly as they were before the field existed, so no
+    /// deployed verifier sees an unfamiliar `"amr":[]` key, and tokens that
+    /// never had the claim do not grow one.
+    #[test]
+    fn an_empty_amr_is_omitted_from_the_wire() {
+        let mut claims = base();
+        assert!(claims.amr().is_empty(), "new() starts with no proof");
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(
+            !json.contains("amr"),
+            "an empty amr must not reach the wire: {json}"
+        );
+
+        // Nor does the builder manufacturing an empty vector add the key.
+        claims = claims.with_amr(Vec::new());
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(!json.contains("amr"), "{json}");
+    }
+
+    /// MUT:amr-backward-compatible — a token minted before this field existed
+    /// (no `amr` key at all) still deserializes, and lands on an empty
+    /// vector. Without `#[serde(default)]` this is a hard error, which would
+    /// invalidate every session in flight on upgrade.
+    #[test]
+    fn a_legacy_token_without_amr_deserializes_to_empty() {
+        let legacy = r#"{
+            "sub": "00000000-0000-0000-0000-000000000000",
+            "username": "alice",
+            "token_type": "access",
+            "iat": 1,
+            "exp": 2,
+            "iss": "kirino",
+            "jti": "legacy-1"
+        }"#;
+        let claims: TokenClaims = serde_json::from_str(legacy).expect("a legacy token must parse");
+        assert!(
+            claims.amr().is_empty(),
+            "absence is not evidence of a proof"
+        );
+    }
+
+    /// A list past the bound is truncated, not carried whole: the token is
+    /// deserialised on every request, so its size is a property of every
+    /// gateway that trusts it.
+    ///
+    /// MUT:amr-unbounded (dropping the truncation reds this).
+    #[test]
+    fn an_oversized_amr_is_truncated_to_the_bound() {
+        let claims = TokenClaims::new(Uuid::nil(), "u".into(), TokenType::Access, 60, "iss")
+            .with_amr((0..AMR_MAX_ENTRIES + 40).map(|i| i.to_string()).collect());
+        // The number itself is pinned, not the constant: a pin that compared
+        // against `AMR_MAX_ENTRIES` would move with it and never notice.
+        assert_eq!(claims.amr().len(), 8);
+        assert_eq!(AMR_MAX_ENTRIES, 8);
+        assert_eq!(claims.amr()[0], "0", "the truncation keeps the head");
+    }
+
+    /// MUT:amr-round-trip — the claim survives a serialize/deserialize cycle
+    /// intact, in order.
+    #[test]
+    fn amr_round_trips() {
+        let claims = base().with_amr(vec!["pwd".into(), "fido".into()]);
+        let json = serde_json::to_string(&claims).unwrap();
+        let back: TokenClaims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.amr(), ["pwd", "fido"]);
+    }
+
+    /// MUT:amr-clients-credentials — a machine credential is a recorded,
+    /// stated proof, not an absent one: it serializes like any other amr and
+    /// stays distinct from the empty vector a legacy token lands on.
+    #[test]
+    fn a_machine_credential_is_a_stated_proof_not_an_absent_one() {
+        let machine = base().with_amr(vec!["client_credentials".into()]);
+        let legacy: TokenClaims = serde_json::from_str(
+            r#"{"sub":"s","username":"u","token_type":"access","iat":1,"exp":2,"iss":"i","jti":"j"}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&machine).unwrap();
+        assert!(json.contains(r#""amr":["client_credentials"]"#), "{json}");
+        assert_ne!(machine.amr(), legacy.amr());
     }
 }

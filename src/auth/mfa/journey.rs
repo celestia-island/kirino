@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-use super::policy::{Factor, Policy};
+use super::policy::{Factor, Policy, CLIENT_CREDENTIALS_AMR};
 
 /// What the subject presented this step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,9 +198,17 @@ impl Journey {
                         // while writing the canonical name into `amr`, and
                         // `StepUp::judge` would read it back as the real
                         // thing (R2 S1: `Other("otp")` satisfied a 2fa floor
-                        // without the subject ever proving otp).
-                        if matches!(name.as_str(), "pwd" | "otp" | "fido" | "recovery")
-                            || name.trim().is_empty()
+                        // without the subject ever proving otp). The machine
+                        // credential's name is reserved for the mirror-image
+                        // reason: `for_amr` maps it to the capability floor,
+                        // so it is a name with capability meaning, and a name
+                        // with capability meaning must not be writable by the
+                        // client. The session-token bound, which keeps the
+                        // head of a long `amr`, would drop a tail-placed copy.
+                        if matches!(
+                            name.as_str(),
+                            "pwd" | "otp" | "fido" | "recovery" | CLIENT_CREDENTIALS_AMR
+                        ) || name.trim().is_empty()
                         {
                             return Err(JourneyError::NotInPolicy(name.clone()));
                         }
@@ -398,7 +406,14 @@ mod tests {
     fn a_reserved_name_cannot_arrive_as_an_other_factor() {
         let mut j = Journey::start(Policy::all([Factor::Password, Factor::Otp]).unwrap(), at());
         j.verify(Presented::Password, &scale()).unwrap();
-        for reserved in ["otp", "fido", "pwd", "recovery", "  "] {
+        for reserved in [
+            "otp",
+            "fido",
+            "pwd",
+            "recovery",
+            CLIENT_CREDENTIALS_AMR,
+            "  ",
+        ] {
             assert_eq!(
                 j.verify(Presented::Other(reserved.into()), &scale())
                     .unwrap_err(),
@@ -406,6 +421,20 @@ mod tests {
                 "{reserved} is a reserved name"
             );
         }
+        // The machine name is reserved for the opposite reason the others
+        // are: it carries capability meaning. An empty `amr` is read as a
+        // password session, and this name is read as the capability floor, so
+        // a client able to write the name into its own token would be choosing
+        // which of the two readings it gets. That mapping lives behind
+        // `rbac-security-label`.
+        #[cfg(feature = "rbac-security-label")]
+        assert_eq!(
+            crate::rbac::security_label::CapabilityTier::for_amr(&[
+                CLIENT_CREDENTIALS_AMR.to_owned()
+            ]),
+            crate::rbac::security_label::CapabilityTier::Anonymous,
+            "the machine name reads as the floor, not as the password session an empty list reads as"
+        );
         // MUT:other-reserved — letting `Other("otp")` through writes "otp"
         // into amr and `judge(2fa)` then passes on a journey that never
         // proved otp.

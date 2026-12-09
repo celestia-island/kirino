@@ -125,6 +125,11 @@ mod tests {
             workspace_id: None,
             aud: None,
             permissions: Vec::new(),
+            // The fixture is an expired refresh token: it is here to be
+            // refused for its clock, so it records no login proof. A real
+            // refreshed pair inherits the presented token's `amr`, and
+            // `manager::tests` pins that separately.
+            amr: Vec::new(),
         };
         let token = manager.sign(&claims).expect("sign an expired token");
         let err = rotate(&manager, &revocations, &token)

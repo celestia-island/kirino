@@ -364,11 +364,46 @@ impl TokenManager {
     /// refreshed pair keeps only roles. Callers that mint
     /// permission-bearing tokens must sign [`TokenClaims`] directly
     /// via [`TokenManager::sign`].
+    ///
+    /// `amr` is **not** a parameter here — a pair minted by this method
+    /// carries no login proof. That is right for a first issuance (the
+    /// caller has just decided the proof and should stamp it with
+    /// [`TokenClaims::with_amr`] itself) but **wrong for a refresh**, which
+    /// must carry the presented session's proof forward: issue it through
+    /// [`TokenManager::issue_pair_with_amr`] instead. [`TokenManager::refresh`]
+    /// and [`TokenManager::refresh_rotating`] already do.
     pub fn issue_pair(
         &self,
         user_id: Uuid,
         username: String,
         roles: Vec<String>,
+    ) -> SessionResult<TokenPair> {
+        self.issue_pair_with_amr(user_id, username, roles, Vec::new())
+    }
+
+    /// [`TokenManager::issue_pair`], with the authentication methods the
+    /// refreshed session was proved with.
+    ///
+    /// A refresh is **not** a re-authentication: it re-issues a credential
+    /// for a session whose proof already happened, so the new pair must
+    /// carry the presented token's `amr` verbatim. Dropping it would let a
+    /// stolen refresh token *downgrade* an MFA session to a password-only
+    /// one — the holder would lose a clearance they had, and a host that
+    /// gates on `amr` would see the weaker claim and let the attacker in
+    /// at the level the attacker could reach by password alone. Inheritance
+    /// is therefore the only correct mapping, and both refresh entry points
+    /// below do exactly that.
+    ///
+    /// The empty case is the honest one: a refresh token minted before this
+    /// claim existed (or by a caller of [`TokenManager::issue_pair`]) has no
+    /// proof to carry, so the refreshed pair carries none either. It does
+    /// not invent `pwd` — absence is not evidence.
+    pub fn issue_pair_with_amr(
+        &self,
+        user_id: Uuid,
+        username: String,
+        roles: Vec<String>,
+        amr: Vec<String>,
     ) -> SessionResult<TokenPair> {
         let sid = Uuid::new_v4().to_string();
         // Audience is stamped from the config so the pair passes this very
@@ -387,7 +422,8 @@ impl TokenManager {
                 &self.config.issuer,
             )
             .with_session(&sid)
-            .with_roles(roles.clone()),
+            .with_roles(roles.clone())
+            .with_amr(amr.clone()),
         ))?;
         let refresh = self.sign(&stamp(
             TokenClaims::new(
@@ -398,7 +434,8 @@ impl TokenManager {
                 &self.config.issuer,
             )
             .with_session(&sid)
-            .with_roles(roles),
+            .with_roles(roles)
+            .with_amr(amr),
         ))?;
         Ok(TokenPair {
             access_token: access,
@@ -695,9 +732,15 @@ impl TokenManager {
     /// a [`RefreshRevocationStore`]. Do not mix the two paths on the same
     /// token population: every refresh that goes through this method
     /// bypasses the store's reuse detection entirely.
+    ///
+    /// The new pair **inherits the presented token's `amr`**: a refresh
+    /// re-issues a credential, it does not re-authenticate, so the session's
+    /// proof must survive the rotation untouched (see
+    /// [`TokenManager::issue_pair_with_amr`] for why dropping it would be a
+    /// downgrade).
     pub fn refresh(&self, refresh_token: &str) -> SessionResult<TokenPair> {
         let (user_id, claims) = self.verify_refresh_claims(refresh_token)?;
-        self.issue_pair(user_id, claims.username, claims.roles)
+        self.issue_pair_with_amr(user_id, claims.username, claims.roles, claims.amr)
     }
 
     /// Refresh with one-time-use rotation backed by a revocation store.
@@ -737,7 +780,9 @@ impl TokenManager {
         if !revocations.check_and_revoke(&sid, now).await {
             return Err(SessionError::Revoked);
         }
-        self.issue_pair(user_id, claims.username, claims.roles)
+        // Same inheritance as [`TokenManager::refresh`]: rotation spends the
+        // token, it does not re-prove the subject.
+        self.issue_pair_with_amr(user_id, claims.username, claims.roles, claims.amr)
     }
 }
 
@@ -1367,6 +1412,187 @@ mod tests {
         let verified = manager.verify(&token).unwrap();
         assert_eq!(verified.permissions, perms);
         assert_eq!(verified.aud.as_deref(), Some("entelecheia-api"));
+    }
+
+    /// MUT:amr-survives-verify — the claim a signer stamps is the claim a
+    /// verifier reads back. This is the whole consumer contract: a host's
+    /// `validate_bearer` gets `TokenClaims` from `verify` and derives MAC
+    /// clearance from `.amr()`, so a token that lost the claim in flight
+    /// would silently downgrade every gated route.
+    #[test]
+    fn verify_returns_the_amr_the_signer_stamped() {
+        let manager = TokenManager::new(SessionConfig::new("secret"));
+        let claims = TokenClaims::new(
+            Uuid::new_v4(),
+            "u".into(),
+            TokenType::Access,
+            3600,
+            "kirino",
+        )
+        .with_amr(vec!["pwd".into(), "otp".into()]);
+        let token = manager.sign(&claims).unwrap();
+        assert_eq!(manager.verify(&token).unwrap().amr(), ["pwd", "otp"]);
+        // And the lenient path (the one a host uses to read claims off a
+        // possibly-stale token) reads the same claim.
+        assert_eq!(
+            manager.verify_lenient(&token).unwrap().amr(),
+            ["pwd", "otp"]
+        );
+    }
+
+    /// MUT:refresh-inherits-amr — a refresh must not downgrade the session.
+    ///
+    /// A refresh token is a bearer credential for a session whose proof
+    /// already happened; re-issuing without the proof would let a holder
+    /// turn an MFA session into a password-only one — the exact capability
+    /// a host's `amr`→clearance derivation is meant to protect. Both the
+    /// non-rotating and the rotating entry points are pinned.
+    ///
+    /// A configured audience is stamped onto the pair after the proof is, and
+    /// the stamp must not cost the proof: audience and `amr` are independent
+    /// claims on the same token.
+    ///
+    /// MUT:audience-stamp-erases-amr (making `stamp` rebuild the claim without
+    /// its `amr` reds this).
+    #[test]
+    fn an_audience_stamp_keeps_the_amr() {
+        let mut config = SessionConfig::new("secret");
+        config.audience = Some("https://gateway.example".into());
+        let manager = TokenManager::new(config);
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec!["admin".into()],
+                vec!["pwd".into(), "fido".into()],
+            )
+            .unwrap();
+        let access = manager.verify(&pair.access_token).unwrap();
+        assert_eq!(access.aud.as_deref(), Some("https://gateway.example"));
+        assert_eq!(access.amr(), ["pwd", "fido"]);
+        let refresh = manager.verify(&pair.refresh_token).unwrap();
+        assert_eq!(refresh.amr(), ["pwd", "fido"]);
+    }
+
+    /// The rotating entry under a configured audience: the stamp is applied
+    /// to both halves of the rotated pair, and neither may lose the proof.
+    ///
+    /// MUT:rotating-stamp-erases-amr (dropping `amr` from the rotated pair
+    /// when an audience is set reds both halves).
+    #[tokio::test]
+    async fn a_rotating_refresh_keeps_the_amr_under_an_audience() {
+        let mut config = SessionConfig::new("secret");
+        config.audience = Some("https://gateway.example".into());
+        let manager = TokenManager::new(config);
+        let revocations = RefreshRevocationStore::new(86_400);
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec![],
+                vec!["pwd".into(), "otp".into()],
+            )
+            .unwrap();
+        let rotated = manager
+            .refresh_rotating(&pair.refresh_token, &revocations)
+            .await
+            .unwrap();
+        for token in [&rotated.access_token, &rotated.refresh_token] {
+            let claims = manager.verify(token).unwrap();
+            assert_eq!(claims.aud.as_deref(), Some("https://gateway.example"));
+            assert_eq!(claims.amr(), ["pwd", "otp"]);
+        }
+    }
+
+    #[test]
+    fn refresh_inherits_the_amr_it_was_issued_under() {
+        let manager = TokenManager::new(SessionConfig::new("secret"));
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec!["admin".into()],
+                vec!["pwd".into(), "fido".into()],
+            )
+            .unwrap();
+        // The issued pair carries it on both halves.
+        assert_eq!(
+            manager.verify(&pair.access_token).unwrap().amr(),
+            ["pwd", "fido"]
+        );
+        assert_eq!(
+            manager.verify(&pair.refresh_token).unwrap().amr(),
+            ["pwd", "fido"]
+        );
+
+        // Non-rotating refresh inherits it.
+        let refreshed = manager.refresh(&pair.refresh_token).unwrap();
+        assert_eq!(
+            manager.verify(&refreshed.access_token).unwrap().amr(),
+            ["pwd", "fido"],
+            "a refresh must not downgrade an MFA session"
+        );
+        assert_eq!(
+            manager.verify(&refreshed.refresh_token).unwrap().amr(),
+            ["pwd", "fido"],
+            "the rotated refresh token must keep the proof too"
+        );
+    }
+
+    /// MUT:refresh-inherits-amr-rotating — the one-time-use rotation path is
+    /// the one a deployment actually serves, so it gets its own pin: a
+    /// rotation that dropped the proof would downgrade every session on its
+    /// first refresh.
+    #[tokio::test]
+    async fn rotating_refresh_inherits_the_amr_too() {
+        let manager = TokenManager::new(SessionConfig::new("secret"));
+        let revocations = RefreshRevocationStore::new(86_400);
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec![],
+                vec!["pwd".into(), "otp".into()],
+            )
+            .unwrap();
+        let rotated = manager
+            .refresh_rotating(&pair.refresh_token, &revocations)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.verify(&rotated.access_token).unwrap().amr(),
+            ["pwd", "otp"]
+        );
+        assert_eq!(
+            manager.verify(&rotated.refresh_token).unwrap().amr(),
+            ["pwd", "otp"]
+        );
+    }
+
+    /// MUT:refresh-does-not-invent-amr — a refresh token with no recorded
+    /// proof stays proof-less. `refresh` must not fabricate `pwd` from the
+    /// fact that a session exists: absence is not evidence, and inventing a
+    /// tier here would award a capability nobody proved.
+    #[test]
+    fn a_proof_less_refresh_stays_proof_less() {
+        let manager = TokenManager::new(SessionConfig::new("secret"));
+        let pair = manager
+            .issue_pair(Uuid::new_v4(), "u".into(), vec![])
+            .unwrap();
+        assert!(manager
+            .verify(&pair.refresh_token)
+            .unwrap()
+            .amr()
+            .is_empty());
+        let refreshed = manager.refresh(&pair.refresh_token).unwrap();
+        assert!(
+            manager
+                .verify(&refreshed.access_token)
+                .unwrap()
+                .amr()
+                .is_empty(),
+            "a refresh must not invent a proof the session never had"
+        );
     }
 
     #[test]

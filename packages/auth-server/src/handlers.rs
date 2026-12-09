@@ -375,7 +375,7 @@ async fn unlock(State(state): State<Arc<AuthState>>, Json(params): Json<UnlockPa
 
 /// A grant, answered with the outcome mapping plus the minted token.
 fn with_token(state: &AuthState, subject: &str, outcome: &LoginOutcome) -> Response {
-    match mint(state, subject) {
+    match mint(state, subject, outcome) {
         Ok(token) => {
             let mut response = respond(outcome);
             if let Ok(value) = HeaderValue::from_str(&token) {
@@ -472,14 +472,32 @@ fn presented(factor: &str) -> Option<Presented> {
 /// record's account rather than this request's, and both must land on the
 /// same `sub` or one account would hold two subjects depending on how it
 /// signed in.
-fn mint(state: &AuthState, subject: &str) -> Result<String, SessionError> {
-    let claims = TokenClaims::new(
+fn mint(state: &AuthState, subject: &str, outcome: &LoginOutcome) -> Result<String, SessionError> {
+    let base = TokenClaims::new(
         Uuid::new_v5(&Uuid::NAMESPACE_OID, subject.as_bytes()),
         subject.to_owned(),
         TokenType::Access,
         state.access_ttl_secs,
         &state.issuer,
     );
+    // The proof the pipeline just accepted (`amr` is structurally non-empty on
+    // `Granted` since the login slice) is the session's proof: sign it into
+    // the token so a host derives MAC clearance from the credential it
+    // verifies instead of re-deriving it from a user store. Dropping it here
+    // is what made a two-factor login indistinguishable from a password-only
+    // one downstream. `acr` stays out of the token deliberately: it is not an
+    // input to `clearance_for` (which reads `amr` alone), and the client
+    // already receives it in the grant body — a claim no consumer reads is
+    // dead weight on the wire.
+    let claims = match outcome {
+        LoginOutcome::Granted { amr, .. } => base.with_amr(amr.clone()),
+        // `respond` answers every non-grant and `with_token` is only reached
+        // on a grant, so this arm never mints; it exists because
+        // `LoginOutcome` is `#[non_exhaustive]`. A future outcome that does
+        // reach here must not inherit a proof it never presented — the token
+        // then carries no `amr`, and a host treats that as "re-authenticate".
+        _ => base,
+    };
     state.tokens.sign(&claims)
 }
 
