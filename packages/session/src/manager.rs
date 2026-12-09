@@ -1447,6 +1447,32 @@ mod tests {
     /// turn an MFA session into a password-only one — the exact capability
     /// a host's `amr`→clearance derivation is meant to protect. Both the
     /// non-rotating and the rotating entry points are pinned.
+    /// A configured audience is stamped onto the pair after the proof is, and
+    /// the stamp must not cost the proof: audience and `amr` are independent
+    /// claims on the same token.
+    ///
+    /// MUT:audience-stamp-erases-amr (making `stamp` rebuild the claim without
+    /// its `amr` reds this).
+    #[test]
+    fn an_audience_stamp_keeps_the_amr() {
+        let mut config = SessionConfig::new("secret");
+        config.audience = Some("https://gateway.example".into());
+        let manager = TokenManager::new(config);
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec!["admin".into()],
+                vec!["pwd".into(), "fido".into()],
+            )
+            .unwrap();
+        let access = manager.verify(&pair.access_token).unwrap();
+        assert_eq!(access.aud.as_deref(), Some("https://gateway.example"));
+        assert_eq!(access.amr(), ["pwd", "fido"]);
+        let refresh = manager.verify(&pair.refresh_token).unwrap();
+        assert_eq!(refresh.amr(), ["pwd", "fido"]);
+    }
+
     #[test]
     fn refresh_inherits_the_amr_it_was_issued_under() {
         let manager = TokenManager::new(SessionConfig::new("secret"));
