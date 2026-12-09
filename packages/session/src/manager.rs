@@ -1447,6 +1447,7 @@ mod tests {
     /// turn an MFA session into a password-only one — the exact capability
     /// a host's `amr`→clearance derivation is meant to protect. Both the
     /// non-rotating and the rotating entry points are pinned.
+    ///
     /// A configured audience is stamped onto the pair after the proof is, and
     /// the stamp must not cost the proof: audience and `amr` are independent
     /// claims on the same token.

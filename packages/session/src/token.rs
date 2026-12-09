@@ -99,7 +99,8 @@ pub struct TokenClaims {
 
 /// The most `amr` entries a session token carries. A factor journey names at
 /// most a few; the bound exists so a forged or hand-built claim cannot make
-/// every gateway deserialise an unbounded list.
+/// the signing side serialise an unbounded list (a verifier accepts whatever
+/// arrives).
 pub const AMR_MAX_ENTRIES: usize = 8;
 
 impl TokenClaims {
