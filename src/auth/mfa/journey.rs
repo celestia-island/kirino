@@ -201,11 +201,10 @@ impl Journey {
                         // without the subject ever proving otp). The machine
                         // credential's name is reserved for the mirror-image
                         // reason: `for_amr` maps it to the capability floor,
-                        // so a client that named itself `client_credentials`
-                        // would be written into a *user* token as a machine —
-                        // and the session-token bound, which keeps the head of
-                        // a long `amr`, would then drop that name and lift the
-                        // subject a tier it never held.
+                        // so it is a name with capability meaning, and a name
+                        // with capability meaning must not be writable by the
+                        // client. The session-token bound, which keeps the
+                        // head of a long `amr`, would drop a tail-placed copy.
                         if matches!(
                             name.as_str(),
                             "pwd" | "otp" | "fido" | "recovery" | CLIENT_CREDENTIALS_AMR
@@ -423,10 +422,8 @@ mod tests {
             );
         }
         // The machine name is reserved for the opposite reason the others
-        // are: `for_amr` maps it to the capability floor, so a client that
-        // named itself into a user token would be read as a machine — and
-        // the session-token bound, keeping the head of a long `amr`, would
-        // drop a tail-placed copy and lift the subject a tier it never held.
+        // are: `for_amr` maps it to the capability floor, so it carries
+        // capability meaning, and such a name must not be client-writable.
         assert_eq!(
             crate::rbac::security_label::CapabilityTier::for_amr(&[
                 CLIENT_CREDENTIALS_AMR.to_owned()

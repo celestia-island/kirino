@@ -189,8 +189,9 @@ impl TokenClaims {
     /// The one thing it does bound is size: a signed token is a wire object
     /// every gateway deserialises on every request, so a list longer than
     /// [`AMR_MAX_ENTRIES`] is truncated to that many entries rather than
-    /// carried whole. No login reaches the bound, so this only ever
-    /// bites a hand-built claim.
+    /// carried whole. A password-plus-factor login names at most a handful,
+    /// so in practice only an oversized or hand-built claim meets it. A
+    /// verifier still accepts whatever arrives; the bound is the issuer's side.
     ///
     /// [`RFC 8176`]: https://www.rfc-editor.org/rfc/rfc8176
     pub fn with_amr(mut self, amr: Vec<String>) -> Self {
