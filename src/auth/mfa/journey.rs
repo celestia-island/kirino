@@ -422,16 +422,18 @@ mod tests {
             );
         }
         // The machine name is reserved for the opposite reason the others
-        // are: `for_amr` maps it to the capability floor, so it carries
-        // capability meaning, and such a name must not be client-writable.
-        // That mapping lives behind `rbac-security-label`.
+        // are: it carries capability meaning. An empty `amr` is read as a
+        // password session, and this name is read as the capability floor, so
+        // a client able to write the name into its own token would be choosing
+        // which of the two readings it gets. That mapping lives behind
+        // `rbac-security-label`.
         #[cfg(feature = "rbac-security-label")]
         assert_eq!(
             crate::rbac::security_label::CapabilityTier::for_amr(&[
                 CLIENT_CREDENTIALS_AMR.to_owned()
             ]),
             crate::rbac::security_label::CapabilityTier::Anonymous,
-            "the machine name maps to the floor, which is why it is reserved here"
+            "the machine name reads as the floor, not as the password session an empty list reads as"
         );
         // MUT:other-reserved — letting `Other("otp")` through writes "otp"
         // into amr and `judge(2fa)` then passes on a journey that never
