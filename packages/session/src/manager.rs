@@ -1473,6 +1473,36 @@ mod tests {
         assert_eq!(refresh.amr(), ["pwd", "fido"]);
     }
 
+    /// The rotating entry under a configured audience: the stamp is applied
+    /// to both halves of the rotated pair, and neither may lose the proof.
+    ///
+    /// MUT:rotating-stamp-erases-amr (dropping `amr` from the rotated pair
+    /// when an audience is set reds both halves).
+    #[tokio::test]
+    async fn a_rotating_refresh_keeps_the_amr_under_an_audience() {
+        let mut config = SessionConfig::new("secret");
+        config.audience = Some("https://gateway.example".into());
+        let manager = TokenManager::new(config);
+        let revocations = RefreshRevocationStore::new(86_400);
+        let pair = manager
+            .issue_pair_with_amr(
+                Uuid::new_v4(),
+                "u".into(),
+                vec![],
+                vec!["pwd".into(), "otp".into()],
+            )
+            .unwrap();
+        let rotated = manager
+            .refresh_rotating(&pair.refresh_token, &revocations)
+            .await
+            .unwrap();
+        for token in [&rotated.access_token, &rotated.refresh_token] {
+            let claims = manager.verify(token).unwrap();
+            assert_eq!(claims.aud.as_deref(), Some("https://gateway.example"));
+            assert_eq!(claims.amr(), ["pwd", "otp"]);
+        }
+    }
+
     #[test]
     fn refresh_inherits_the_amr_it_was_issued_under() {
         let manager = TokenManager::new(SessionConfig::new("secret"));
