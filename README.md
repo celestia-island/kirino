@@ -1,10 +1,9 @@
 <p align="center"><img src="https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/kirino.webp" alt="kirino" width="240" /></p>
 
 <h1 align="center">Kirino</h1>
+
 <div align="center">
- <strong>
-   Zero-trust authentication and authorization framework
- </strong>
+  <strong>Trait-based auth, RBAC, and trust scoring</strong>
 </div>
 
 <br />
@@ -20,26 +19,12 @@
   [![License: SySL](https://img.shields.io/badge/license-SySL%201.0-blue)](https://sysl.celestia.world)</div>
 
 <div align="center">
-  <h3>
-    <a href="https://docs.rs/kirino">
-      API Docs
-    </a>
-    <span> | </span>
-    <a href="#quick-start">
-      Quick Start
-    </a>
-    <span> | </span>
-    <a href="#documentation">
-      Documentation
-    </a>
-  </h3>
+
+**English** · [简体中文](docs/zh-Hans/guides/index.md) · [繁體中文](docs/zh-Hant/guides/index.md) · [日本語](docs/ja/guides/index.md) · [한국어](docs/ko/guides/index.md) · [Français](docs/fr/guides/index.md) · [Español](docs/es/guides/index.md) · [Русский](docs/ru/guides/index.md) · [العربية](docs/ar/guides/index.md)
+
 </div>
 
-<br/>
-
 A fully generic, trait-based authentication and authorization framework for Rust. Provides identity types, credential management, passport challenges, a complete RBAC system (RBAC0/1/2) implementing the ANSI INCITS 359-2004 standard, and a dynamic authorization layer with trust scoring, anomaly detection, and DO-178C inspired autonomy levels (L0–L4).
-
-The name `kirino` comes from the character [Kirino](https://bluearchive.wiki/wiki/kirino) in the game [Blue Archive](https://bluearchive.jp/).
 
 > Still in development, the API may change in the future.
 
@@ -73,7 +58,7 @@ The name `kirino` comes from the character [Kirino](https://bluearchive.wiki/wik
 - 🔐 **MFA Orchestration**: factor policies (`all` / `any`), a journey across steps, step-up as `amr`/`acr` judged against a declared scale, and single-use recovery codes through the consumable store — pure logic over the host's verifiers
 - 🎟️ **Single-Use Credentials**: One atomic claim contract for authorization codes, device codes, `state` and recovery codes — in-memory or multi-replica (`store-db`)
 
-## Quick Start
+## Quick start
 
 Add kirino to your `Cargo.toml`:
 
@@ -158,6 +143,7 @@ Multilingual documentation is available:
 | Русский (Russian) | [docs/ru/guides/index.md](docs/ru/guides/index.md) |
 | Español (Spanish) | [docs/es/guides/index.md](docs/es/guides/index.md) |
 | Français (French) | [docs/fr/guides/index.md](docs/fr/guides/index.md) |
+| العربية (Arabic) | [docs/ar/guides/index.md](docs/ar/guides/index.md) |
 
 Crate-level API documentation is available at [docs.rs/kirino](https://docs.rs/kirino).
 
@@ -483,6 +469,10 @@ It does **not** prescribe:
 
 - Rust 1.94+ (edition 2021)
 - Tokio async runtime
+
+## The name
+
+The name `kirino` comes from the character [Kirino](https://bluearchive.wiki/wiki/kirino) in the game [Blue Archive](https://bluearchive.jp/).
 
 ## License
 
