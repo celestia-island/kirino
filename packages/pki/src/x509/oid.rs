@@ -15,9 +15,9 @@ pub const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840
 pub const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 /// P-256 named curve (RFC 5480 §2.1.1.1).
 pub const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-/// id-ml-dsa-65 (RFC 9881).
+/// id-ml-dsa-65 (RFC 9881: id-ml-dsa-44=17, id-ml-dsa-65=18, id-ml-dsa-87=19).
 #[cfg(feature = "pq")]
-pub const ML_DSA_65: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.17");
+pub const ML_DSA_65: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18");
 
 /// Signature OID for a kirino algorithm identifier.
 pub fn signature_oid(alg: &str) -> Option<ObjectIdentifier> {

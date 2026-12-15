@@ -7,7 +7,7 @@
 use kirino_pki::*;
 use x509_cert::ext::pkix::BasicConstraints;
 
-fn root_and_leaf() -> (Issuer, Issued) {
+fn root_and_leaf() -> (Issuer, IssuedLeaf) {
     let root = Issuer::new_root("CN=kirino test root,O=Celestia", KeyType::P256).expect("root");
     let leaf = root
         .issue_leaf("CN=node-1.internal", vec!["node-1.internal".into()], None)
@@ -18,13 +18,13 @@ fn root_and_leaf() -> (Issuer, Issued) {
 #[test]
 fn root_signs_a_verifiable_leaf() {
     let (root, leaf) = root_and_leaf();
-    verify_chain(&leaf.cert, &root.certificate().cert).expect("chain verifies");
+    verify_chain(&leaf.cert.cert, &root.certificate().cert).expect("chain verifies");
 }
 
 #[test]
 fn leaf_is_not_self_signed_and_issuer_is_the_root() {
     let (root, leaf) = root_and_leaf();
-    let tbs = leaf.cert.tbs_certificate();
+    let tbs = leaf.cert.cert.tbs_certificate();
     assert_ne!(tbs.subject(), tbs.issuer());
     assert_eq!(
         tbs.issuer(),
@@ -36,13 +36,14 @@ fn leaf_is_not_self_signed_and_issuer_is_the_root() {
 fn a_leaf_does_not_verify_against_another_root() {
     let (root_a, _leaf_a) = root_and_leaf();
     let (_root_b, leaf_b) = root_and_leaf();
-    assert!(verify_chain(&leaf_b.cert, &root_a.certificate().cert).is_err());
+    assert!(verify_chain(&leaf_b.cert.cert, &root_a.certificate().cert).is_err());
 }
 
 #[test]
 fn a_leaf_is_not_a_ca_and_is_refused_as_an_issuer() {
     let (_root, leaf) = root_and_leaf();
     let (_critical, bc) = leaf
+        .cert
         .cert
         .tbs_certificate()
         .get_extension::<BasicConstraints>()
@@ -56,7 +57,7 @@ fn a_leaf_is_not_a_ca_and_is_refused_as_an_issuer() {
     // Names differ first, which is the earlier refusal; the CA check is
     // what refuses a same-named one (pinned by the BasicConstraints
     // assertion above).
-    assert!(verify_chain(&g.cert, &leaf.cert).is_err());
+    assert!(verify_chain(&g.cert.cert, &leaf.cert.cert).is_err());
 }
 
 #[test]
@@ -71,7 +72,7 @@ fn root_pem_round_trips() {
     let leaf = back
         .issue_leaf("CN=after-reload", vec![], None)
         .expect("leaf");
-    verify_chain(&leaf.cert, &back.certificate().cert).expect("verifies");
+    verify_chain(&leaf.cert.cert, &back.certificate().cert).expect("verifies");
 }
 
 #[test]
@@ -80,8 +81,8 @@ fn serials_advance() {
     let a = root.issue_leaf("CN=a", vec![], None).expect("a");
     let b = root.issue_leaf("CN=b", vec![], None).expect("b");
     assert_ne!(
-        a.cert.tbs_certificate().serial_number(),
-        b.cert.tbs_certificate().serial_number()
+        a.cert.cert.tbs_certificate().serial_number(),
+        b.cert.cert.tbs_certificate().serial_number()
     );
 }
 

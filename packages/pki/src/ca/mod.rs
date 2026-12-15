@@ -24,8 +24,12 @@ pub enum Error {
     Verify(#[from] crate::x509::VerificationError),
     #[error(transparent)]
     Der(#[from] der::Error),
+    #[error(transparent)]
+    Spki(#[from] spki::Error),
     #[error("OS randomness unavailable")]
     Random,
+    #[error("the private key does not match the certificate's public key")]
+    KeyCertMismatch,
 }
 
 /// A fresh RFC 5280 serial: 128 random bits with the top bit cleared so the
@@ -39,6 +43,15 @@ fn fresh_serial() -> Result<SerialNumber, Error> {
         .map_err(|_| Error::Random)?;
     buf[0] &= 0x7f;
     Ok(SerialNumber::new(&buf)?)
+}
+
+/// A freshly issued leaf: the certificate plus the private key that was
+/// generated for it. The key is returned, never dropped, because an issued
+/// certificate whose key is lost is useless (first review round, S1).
+#[derive(Debug)]
+pub struct IssuedLeaf {
+    pub cert: Issued,
+    pub key: SigningKey,
 }
 
 /// A certificate authority: its key pair plus its own certificate.
@@ -57,6 +70,7 @@ impl Issuer {
         let cert = issue(
             &key,
             &dn,
+            None,
             &IssueRequest {
                 subject: dn.clone(),
                 subject_public_key: key.verifying_key(),
@@ -71,9 +85,19 @@ impl Issuer {
     }
 
     /// Load an existing root from its PKCS#8 PEM and certificate PEM.
+    /// Load an existing root from its PKCS#8 PEM and certificate PEM.
+    ///
+    /// The key must be the one the certificate names: a mismatched pair
+    /// would issue leaves that name one issuer and carry another's signature,
+    /// verifying against neither (round-1 review, S2).
     pub fn from_pem(key_pem: &str, cert_pem: &str) -> Result<Self, Error> {
         let key = SigningKey::from_pkcs8_pem(key_pem)?;
         let cert = crate::x509::verify::parse_cert(cert_pem.as_bytes())?;
+        let cert_spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
+        let key_spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key())?.to_der()?;
+        if cert_spki != key_spki {
+            return Err(Error::KeyCertMismatch);
+        }
         let der = cert.to_der()?;
         Ok(Self {
             key,
@@ -81,15 +105,20 @@ impl Issuer {
         })
     }
 
-    /// Issue a TLS leaf for subject with the given SANs, generating its key.
+    /// Issue a TLS leaf for subject with the given SANs, generating its key
+    /// and handing the key back alongside the certificate.
     pub fn issue_leaf(
         &self,
         subject: &str,
         sans: Vec<String>,
         ttl: Option<Duration>,
-    ) -> Result<Issued, Error> {
+    ) -> Result<IssuedLeaf, Error> {
         let leaf_key = SigningKey::generate(self.key.key_type());
-        self.issue_leaf_for(subject, sans, ttl, leaf_key.verifying_key())
+        let cert = self.issue_leaf_for(subject, sans, ttl, leaf_key.verifying_key())?;
+        Ok(IssuedLeaf {
+            cert,
+            key: leaf_key,
+        })
     }
 
     /// Issue a TLS leaf carrying a caller-supplied public key (the enroll path).
@@ -103,9 +132,21 @@ impl Issuer {
         let serial = fresh_serial()?;
         let dn = DistinguishedName::parse(subject)?;
         let issuer_dn = DistinguishedName::from(self.cert.cert.tbs_certificate().subject().clone());
+        // AKI must mirror the root's own SKI extension, whatever method
+        // produced it (ours is the method-1 hash, an externally generated
+        // root may use RFC 7093 method 2).
+        let issuer_ski = self
+            .cert
+            .cert
+            .tbs_certificate()
+            .get_extension::<x509_cert::ext::pkix::SubjectKeyIdentifier>()
+            .ok()
+            .flatten()
+            .map(|(_c, ski)| ski.0.clone());
         Ok(issue(
             &self.key,
             &issuer_dn,
+            issuer_ski,
             &IssueRequest {
                 subject: dn,
                 subject_public_key: public_key,

@@ -5,7 +5,12 @@
 //!   kirino-pki inspect <cert.pem>
 //!   kirino-pki verify --leaf <cert.pem> --root <cert.pem>
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write as _,
+    os::unix::fs::OpenOptionsExt as _,
+    path::PathBuf,
+};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -70,16 +75,41 @@ impl From<Curve> for KeyType {
     }
 }
 
+/// Write a private key so only the owner can read it, regardless of umask.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Root { cn, out_dir, curve } => {
             fs::create_dir_all(&out_dir)
                 .with_context(|| format!("create {}", out_dir.display()))?;
+            // Never silently replace an existing root: leaves issued under
+            // the old one stop verifying and the old key is gone (round-1
+            // review, S2).
+            for name in ["root-key.pem", "root-cert.pem"] {
+                let p = out_dir.join(name);
+                if p.exists() {
+                    bail!(
+                        "refusing to overwrite {} — pick another --out-dir",
+                        p.display()
+                    );
+                }
+            }
             let root = Issuer::new_root(&cn, curve.into())?;
             let key_pem = root.key().to_pkcs8_pem()?;
-            fs::write(out_dir.join("root-key.pem"), key_pem.as_bytes())
-                .context("write root-key.pem")?;
+            write_private(&out_dir.join("root-key.pem"), key_pem.as_bytes())?;
             fs::write(out_dir.join("root-cert.pem"), root.certificate().to_pem()?)
                 .context("write root-cert.pem")?;
             eprintln!("root fingerprint (sha256): {}", root.fingerprint());
@@ -105,12 +135,18 @@ fn main() -> Result<()> {
             let root = Issuer::from_pem(&key_pem, &cert_pem)?;
             let ttl = ttl_secs.map(std::time::Duration::from_secs);
             let leaf = root.issue_leaf(&cn, sans, ttl)?;
-            let leaf_pem = leaf.to_pem()?;
+            let leaf_pem = leaf.cert.to_pem()?;
             match out_dir {
                 Some(dir) => {
                     fs::create_dir_all(&dir)?;
                     fs::write(dir.join("leaf-cert.pem"), &leaf_pem)?;
-                    eprintln!("wrote {}", dir.join("leaf-cert.pem").display());
+                    let leaf_key_pem = leaf.key.to_pkcs8_pem()?;
+                    write_private(&dir.join("leaf-key.pem"), leaf_key_pem.as_bytes())?;
+                    eprintln!(
+                        "wrote {} and {}",
+                        dir.join("leaf-cert.pem").display(),
+                        dir.join("leaf-key.pem").display()
+                    );
                 }
                 None => print!("{leaf_pem}"),
             }
@@ -147,6 +183,15 @@ fn main() -> Result<()> {
                     bail!("FAILED: certificate is not yet valid")
                 }
                 Err(VerificationError::IssuerNotCa) => bail!("FAILED: issuer is not a CA"),
+                Err(VerificationError::IssuerCannotSign) => {
+                    bail!("FAILED: issuer KeyUsage lacks keyCertSign")
+                }
+                Err(VerificationError::IssuerExpired) => {
+                    bail!("FAILED: issuer certificate has expired")
+                }
+                Err(VerificationError::IssuerNotYetValid) => {
+                    bail!("FAILED: issuer certificate is not yet valid")
+                }
                 Err(VerificationError::IssuerMismatch) => bail!("FAILED: issuer name mismatch"),
                 Err(VerificationError::BadSignature) => bail!("FAILED: signature does not verify"),
                 Err(VerificationError::UnsupportedKey) => {

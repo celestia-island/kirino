@@ -9,4 +9,4 @@ pub mod oid;
 pub mod verify;
 
 pub use builder::{issue, DistinguishedName, Error, IssueRequest, Issued, Purpose};
-pub use verify::{verify_chain, VerificationError};
+pub use verify::{verify_chain, verify_chain_at, VerificationError};

@@ -17,6 +17,12 @@ pub enum VerificationError {
     NotYetValid,
     #[error("issuer is not a CA")]
     IssuerNotCa,
+    #[error("issuer may not sign certificates (KeyUsage lacks keyCertSign)")]
+    IssuerCannotSign,
+    #[error("issuer certificate has expired")]
+    IssuerExpired,
+    #[error("issuer certificate is not yet valid")]
+    IssuerNotYetValid,
     #[error("issuer name mismatch")]
     IssuerMismatch,
     #[error("signature does not verify")]
@@ -30,8 +36,20 @@ pub enum VerificationError {
 }
 
 /// Verify that leaf was signed by issuer, is inside its window, and the
-/// issuer is a CA.
+/// issuer is a CA, as of now.
 pub fn verify_chain(leaf: &Certificate, issuer: &Certificate) -> Result<(), VerificationError> {
+    let now = x509_cert::time::Time::now()?.to_unix_duration();
+    verify_chain_at(leaf, issuer, now)
+}
+
+/// The same check at an explicit instant. Tests drive this with a chosen
+/// time because a certificate issued with a zero TTL is only "expired" once
+/// the clock has moved past it.
+pub fn verify_chain_at(
+    leaf: &Certificate,
+    issuer: &Certificate,
+    now: std::time::Duration,
+) -> Result<(), VerificationError> {
     if leaf.tbs_certificate().issuer() != issuer.tbs_certificate().subject() {
         return Err(VerificationError::IssuerMismatch);
     }
@@ -44,7 +62,27 @@ pub fn verify_chain(leaf: &Certificate, issuer: &Certificate) -> Result<(), Veri
     if !is_ca {
         return Err(VerificationError::IssuerNotCa);
     }
-    let now = x509_cert::time::Time::now()?.to_unix_duration();
+    // The issuer's KeyUsage must permit signing certificates. A CA:TRUE
+    // certificate whose KeyUsage omits keyCertSign is not allowed to sign
+    // (RFC 5280 §4.2.1.3); openssl refuses such chains and so do we.
+    let can_sign = issuer
+        .tbs_certificate()
+        .get_extension::<x509_cert::ext::pkix::KeyUsage>()
+        .ok()
+        .flatten()
+        .is_some_and(|(_c, ku)| ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign));
+    if !can_sign {
+        return Err(VerificationError::IssuerCannotSign);
+    }
+    // The issuer must itself be inside its validity window at verification
+    // time; an expired CA does not vouch for anything it signed.
+    let iv = issuer.tbs_certificate().validity();
+    if now > iv.not_after.to_unix_duration() {
+        return Err(VerificationError::IssuerExpired);
+    }
+    if now < iv.not_before.to_unix_duration() {
+        return Err(VerificationError::IssuerNotYetValid);
+    }
     let v = leaf.tbs_certificate().validity();
     if now < v.not_before.to_unix_duration() {
         return Err(VerificationError::NotYetValid);

@@ -71,6 +71,31 @@ fn root_writes_key_and_cert_and_prints_a_fingerprint() {
 }
 
 #[test]
+fn root_refuses_to_overwrite_an_existing_root() {
+    let d = tmp("overwrite");
+    let (_k, _c) = root(&d, "CN=first");
+    let o = run(&[
+        "root",
+        "--cn",
+        "CN=second",
+        "--out-dir",
+        d.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.code, 1,
+        "a second root in the same dir must exit non-zero"
+    );
+    assert!(
+        o.stderr.contains("refusing to overwrite"),
+        "stderr: {}",
+        o.stderr
+    );
+    // And the first root is untouched.
+    let cert = fs::read_to_string(d.join("root-cert.pem")).expect("cert");
+    assert!(cert.contains("-----BEGIN CERTIFICATE-----"));
+}
+
+#[test]
 fn issue_then_verify_ok_then_verify_against_another_root_fails() {
     let d = tmp("issue");
     let (k, c) = root(&d, "CN=issuer,O=Celestia");
@@ -160,6 +185,27 @@ fn inspect_prints_json_with_subject_issuer_and_serial() {
     assert_eq!(v["subject"], "CN=inspect.internal");
     assert_eq!(v["issuer"], "CN=issuer,O=Celestia");
     assert!(v["serial_hex"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn a_mismatched_key_and_cert_are_refused_at_load() {
+    // Two roots, then cross the key of one with the cert of the other: the
+    // library must refuse the pair rather than issue leaves that verify
+    // against neither root (round-1 review, S2).
+    let d = tmp("mismatch");
+    let (ka, _ca) = root(&d.join("a"), "CN=a");
+    let (_kb, cb) = root(&d.join("b"), "CN=b");
+    let o = run(&[
+        "issue",
+        "--root-key",
+        ka.to_str().unwrap(),
+        "--root-cert",
+        cb.to_str().unwrap(),
+        "--cn",
+        "CN=x",
+    ]);
+    assert_eq!(o.code, 1, "a mismatched key/cert pair must be refused");
+    assert!(o.stderr.contains("does not match"), "stderr: {}", o.stderr);
 }
 
 #[test]

@@ -18,9 +18,10 @@ pub mod key;
 pub mod store;
 pub mod x509;
 
-pub use ca::{Error as CaError, Issuer};
+pub use ca::{Error as CaError, IssuedLeaf, Issuer};
 pub use key::{KeyType, PublicKey, SigningKey};
 pub use store::{CertificateStore, MemoryStore, Record};
 pub use x509::{
-    issue, verify_chain, DistinguishedName, IssueRequest, Issued, Purpose, VerificationError,
+    issue, verify_chain, verify_chain_at, DistinguishedName, IssueRequest, Issued, Purpose,
+    VerificationError,
 };

@@ -90,6 +90,11 @@ impl Issued {
 struct PkiProfile {
     subject: Name,
     issuer: Name,
+    /// The issuer's SubjectKeyIdentifier extension, read off its certificate.
+    /// AKI must carry exactly this so external CAs (RFC 7093 method 2, or any
+    /// non-method-1 SKI) chain correctly; the SPKI hash is only a fallback for
+    /// an issuer that has no SKI at all.
+    issuer_ski: Option<der::asn1::OctetString>,
     purpose: Purpose,
     sans: Vec<String>,
 }
@@ -110,10 +115,15 @@ impl Profile for PkiProfile {
         let mut exts: Vec<Extension> = Vec::new();
         let ski = SubjectKeyIdentifier::try_from(spk)?;
         exts.push(SubjectKeyIdentifier(ski.0.clone()).to_extension(tbs.subject(), &exts)?);
-        let issuer_ski = SubjectKeyIdentifier::try_from(issuer_spk)?;
+        // Prefer the issuer's actual SKI extension; fall back to hashing its
+        // SPKI only when the issuer carries none.
+        let aki_kid = match &self.issuer_ski {
+            Some(ski) => Some(ski.clone()),
+            None => Some(SubjectKeyIdentifier::try_from(issuer_spk)?.0.clone()),
+        };
         exts.push(
             AuthorityKeyIdentifier {
-                key_identifier: Some(issuer_ski.0.clone()),
+                key_identifier: aki_kid,
                 ..Default::default()
             }
             .to_extension(tbs.subject(), &exts)?,
@@ -145,12 +155,28 @@ impl Profile for PkiProfile {
     }
 }
 
-/// Issue a certificate signed by signer. issuer_dn is the signer's subject.
+/// Issue a certificate signed by signer.
+///
+/// issuer_dn is the signer's subject and issuer_ski is the signer's
+/// SubjectKeyIdentifier extension (None when it has none): the leaf's AKI
+/// carries that value verbatim so chain builders can find the issuer.
 pub fn issue(
     signer: &SigningKey,
     issuer_dn: &DistinguishedName,
+    issuer_ski: Option<der::asn1::OctetString>,
     req: &IssueRequest,
 ) -> Result<Issued, Error> {
+    // A SAN entry has to be a non-empty DNS name that fits an IA5String
+    // (127 octets is the ASN.1 limit that matters here; RFC 1035 caps a
+    // name at 255 but every real one is far shorter). An empty string used
+    // to produce a `DNS:` entry no implementation can match, and an
+    // over-long one only failed deep inside the encoder.
+    for san in &req.sans {
+        if san.is_empty() || san.len() > 253 {
+            return Err(Error::BadSan(san.clone()));
+        }
+    }
+
     let spki = spki::SubjectPublicKeyInfoOwned::from_key(&req.subject_public_key)?;
     let validity = Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))?;
     let issuer = if req.self_signed {
@@ -161,6 +187,7 @@ pub fn issue(
     let profile = PkiProfile {
         subject: req.subject.as_name().clone(),
         issuer,
+        issuer_ski: if req.self_signed { None } else { issuer_ski },
         purpose: req.purpose,
         sans: req.sans.clone(),
     };
@@ -180,4 +207,6 @@ pub enum Error {
     Builder(#[from] x509_cert::builder::Error),
     #[error(transparent)]
     Signature(#[from] signature::Error),
+    #[error("subject alternative name {0:?} is empty or longer than 253 octets")]
+    BadSan(String),
 }
