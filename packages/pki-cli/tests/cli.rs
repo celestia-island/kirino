@@ -1,0 +1,194 @@
+//! End-to-end tests for the kirino-pki command line.
+//!
+//! The CLI's output contract (what it prints, what exit code it returns) is a
+//! claim the PR body makes, so it has a test that runs the real binary.
+//! `CARGO_BIN_EXE_<name>` is set by cargo test for the crate's own binaries;
+//! no extra dev-dependency is needed.
+
+use std::{fs, path::Path, process::Command};
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_kirino-pki"))
+}
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("kirino-pki-cli-test-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).expect("temp dir");
+    d
+}
+
+struct Out {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+fn run(args: &[&str]) -> Out {
+    let o = bin().args(args).output().expect("spawn kirino-pki");
+    Out {
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        code: o.status.code().unwrap_or(-1),
+    }
+}
+
+fn root(dir: &Path, cn: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let o = run(&["root", "--cn", cn, "--out-dir", dir.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "root failed: {}", o.stderr);
+    (dir.join("root-key.pem"), dir.join("root-cert.pem"))
+}
+
+#[test]
+fn root_writes_key_and_cert_and_prints_a_fingerprint() {
+    let d = tmp("root");
+    let (k, c) = root(&d, "CN=cli test root,O=Celestia");
+    assert!(k.exists() && c.exists(), "both files must be written");
+    let key = fs::read_to_string(&k).expect("key pem");
+    assert!(
+        key.starts_with("-----BEGIN PRIVATE KEY-----"),
+        "PKCS#8 PEM, got: {key}"
+    );
+    let cert = fs::read_to_string(&c).expect("cert pem");
+    assert!(cert.contains("-----BEGIN CERTIFICATE-----"));
+    // The fingerprint line is a documented output: sha256 = 64 hex chars.
+    let o = run(&[
+        "root",
+        "--cn",
+        "CN=again",
+        "--out-dir",
+        d.join("second").to_str().unwrap(),
+    ]);
+    let fp = o
+        .stderr
+        .lines()
+        .find(|l| l.contains("fingerprint"))
+        .and_then(|l| l.rsplit(':').next())
+        .map(str::trim)
+        .expect("a fingerprint line");
+    assert_eq!(fp.len(), 64, "sha256 hex");
+    assert!(fp.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[test]
+fn issue_then_verify_ok_then_verify_against_another_root_fails() {
+    let d = tmp("issue");
+    let (k, c) = root(&d, "CN=issuer,O=Celestia");
+    let leaf_dir = d.join("leaf");
+    let o = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=node-1.internal",
+        "--san",
+        "node-1.internal",
+        "--out-dir",
+        leaf_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 0, "issue failed: {}", o.stderr);
+    let leaf = leaf_dir.join("leaf-cert.pem");
+    assert!(leaf.exists(), "leaf written");
+
+    // Good chain: prints OK, exit 0.
+    let good = run(&[
+        "verify",
+        "--leaf",
+        leaf.to_str().unwrap(),
+        "--root",
+        c.to_str().unwrap(),
+    ]);
+    assert_eq!(good.code, 0, "verify should pass: {}", good.stderr);
+    assert_eq!(good.stdout.trim(), "OK");
+
+    // Wrong root: non-zero exit and a FAILED line naming the reason.
+    let other = d.join("other");
+    let (_, other_cert) = root(&other, "CN=someone else");
+    let bad = run(&[
+        "verify",
+        "--leaf",
+        leaf.to_str().unwrap(),
+        "--root",
+        other_cert.to_str().unwrap(),
+    ]);
+    assert_eq!(bad.code, 1, "a wrong root must exit non-zero");
+    assert!(bad.stderr.contains("FAILED"), "stderr: {}", bad.stderr);
+}
+
+#[test]
+fn issue_prints_pem_to_stdout_when_no_out_dir() {
+    let d = tmp("stdout");
+    let (k, c) = root(&d, "CN=issuer,O=Celestia");
+    let o = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=stdout.internal",
+    ]);
+    assert_eq!(o.code, 0);
+    assert!(
+        o.stdout.contains("-----BEGIN CERTIFICATE-----"),
+        "stdout: {}",
+        o.stdout
+    );
+}
+
+#[test]
+fn inspect_prints_json_with_subject_issuer_and_serial() {
+    let d = tmp("inspect");
+    let (k, c) = root(&d, "CN=issuer,O=Celestia");
+    let leaf_dir = d.join("leaf");
+    run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=inspect.internal",
+        "--out-dir",
+        leaf_dir.to_str().unwrap(),
+    ]);
+    let o = run(&["inspect", leaf_dir.join("leaf-cert.pem").to_str().unwrap()]);
+    assert_eq!(o.code, 0);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).expect("inspect prints JSON");
+    assert_eq!(v["subject"], "CN=inspect.internal");
+    assert_eq!(v["issuer"], "CN=issuer,O=Celestia");
+    assert!(v["serial_hex"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn two_cli_invocations_do_not_reuse_a_serial() {
+    // Regression for the first cut's S1: the CLI reloads the root from PEM on
+    // every call, and a counter-based serial restarted at 1 each time.
+    let d = tmp("serial");
+    let (k, c) = root(&d, "CN=serial,O=Celestia");
+    let serial_of = |tag: &str| -> String {
+        let ld = d.join(tag);
+        run(&[
+            "issue",
+            "--root-key",
+            k.to_str().unwrap(),
+            "--root-cert",
+            c.to_str().unwrap(),
+            "--cn",
+            "CN=serial.internal",
+            "--out-dir",
+            ld.to_str().unwrap(),
+        ]);
+        let o = run(&["inspect", ld.join("leaf-cert.pem").to_str().unwrap()]);
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).expect("json");
+        v["serial_hex"].as_str().unwrap().to_string()
+    };
+    let a = serial_of("a");
+    let b = serial_of("b");
+    assert_ne!(
+        a, b,
+        "two separate CLI invocations must not mint the same serial"
+    );
+}

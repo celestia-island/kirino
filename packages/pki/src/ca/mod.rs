@@ -1,9 +1,6 @@
 //! Issuance policy: root bootstrap, serial allocation, TTLs.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::time::Duration;
 
 use der::Encode as _;
 use x509_cert::serial_number::SerialNumber;
@@ -27,6 +24,21 @@ pub enum Error {
     Verify(#[from] crate::x509::VerificationError),
     #[error(transparent)]
     Der(#[from] der::Error),
+    #[error("OS randomness unavailable")]
+    Random,
+}
+
+/// A fresh RFC 5280 serial: 128 random bits with the top bit cleared so the
+/// INTEGER is positive, well under the 20-octet limit. Random rather than a
+/// counter because the CLI reloads the root from PEM on every invocation — a
+/// counter would restart at 1 each time and mint duplicate serials (review
+/// finding S1 on the first cut).
+fn fresh_serial() -> Result<SerialNumber, Error> {
+    let mut buf = [0u8; 16];
+    rand_core::TryRng::try_fill_bytes(&mut getrandom::SysRng, &mut buf)
+        .map_err(|_| Error::Random)?;
+    buf[0] &= 0x7f;
+    Ok(SerialNumber::new(&buf)?)
 }
 
 /// A certificate authority: its key pair plus its own certificate.
@@ -34,7 +46,6 @@ pub enum Error {
 pub struct Issuer {
     key: SigningKey,
     cert: Issued,
-    serial: AtomicU64,
 }
 
 impl Issuer {
@@ -42,7 +53,7 @@ impl Issuer {
     pub fn new_root(subject: &str, key_type: KeyType) -> Result<Self, Error> {
         let key = SigningKey::generate(key_type);
         let dn = DistinguishedName::parse(subject)?;
-        let serial = SerialNumber::from(1u8);
+        let serial = fresh_serial()?;
         let cert = issue(
             &key,
             &dn,
@@ -56,11 +67,7 @@ impl Issuer {
                 self_signed: true,
             },
         )?;
-        Ok(Self {
-            key,
-            cert,
-            serial: AtomicU64::new(1),
-        })
+        Ok(Self { key, cert })
     }
 
     /// Load an existing root from its PKCS#8 PEM and certificate PEM.
@@ -71,7 +78,6 @@ impl Issuer {
         Ok(Self {
             key,
             cert: Issued { cert, der },
-            serial: AtomicU64::new(1),
         })
     }
 
@@ -94,7 +100,7 @@ impl Issuer {
         ttl: Option<Duration>,
         public_key: crate::key::PublicKey,
     ) -> Result<Issued, Error> {
-        let serial = self.next_serial()?;
+        let serial = fresh_serial()?;
         let dn = DistinguishedName::parse(subject)?;
         let issuer_dn = DistinguishedName::from(self.cert.cert.tbs_certificate().subject().clone());
         Ok(issue(
@@ -110,11 +116,6 @@ impl Issuer {
                 self_signed: false,
             },
         )?)
-    }
-
-    fn next_serial(&self) -> Result<SerialNumber, Error> {
-        let n = self.serial.fetch_add(1, Ordering::SeqCst);
-        Ok(SerialNumber::new(&n.to_be_bytes())?)
     }
 
     /// SHA-256 of the root's DER, as lowercase hex — the trust anchor users pin.

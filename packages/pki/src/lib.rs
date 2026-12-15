@@ -2,11 +2,13 @@
 //!
 //! The library knows certificates and keys. It does not open sockets, read
 //! config or touch kirino sessions — that is the CLI/server crate's job.
-//! Post-quantum signing (ML-DSA-65, FIPS 204) rides the `pq` feature, which
-//! turns on kirino-crypto's ML-DSA line; the classic curves are always here.
+//! Today the library issues and verifies ECDSA P-256 (ES256) certificates on
+//! the RustCrypto line x509-cert 0.3 itself tests with (p256 0.14 / ecdsa 0.17
+//! / signature 3). Ed25519 and ML-DSA-65 (FIPS 204, via kirino-crypto's `pq`
+//! feature) are the next milestone; `KeyType` is the slot they plug into.
 //!
-//! Layering: kirino-pki-cli -> kirino-pki -> kirino-crypto. The kirino root
-//! crate never depends on this one.
+//! Layering: kirino-pki-cli -> kirino-pki -> x509-cert. The kirino root crate
+//! never depends on this one, and this crate does not depend on it either.
 //!
 //! Crate-level tests live under `tests/` (the crypto and config crates do
 //! the same) so this root carries no inline test module.
