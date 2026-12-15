@@ -5,15 +5,19 @@
 //! ships (cabf), which mandates SCT/OCSP/AIA extensions a family-internal
 //! hierarchy has no use for.
 
-use der::{asn1::Ia5String, Encode};
 use std::str::FromStr;
+
+use der::{asn1::Ia5String, Encode};
+use p256::ecdsa::DerSignature;
 use x509_cert::{
     builder::{Builder as _, CertificateBuilder, Profile},
-    ext::pkix::{
-        name::GeneralName, AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages,
-        SubjectAltName, SubjectKeyIdentifier,
+    ext::{
+        pkix::{
+            name::GeneralName, AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages,
+            SubjectAltName, SubjectKeyIdentifier,
+        },
+        Extension, ToExtension as _,
     },
-    ext::{Extension, ToExtension as _},
     name::Name,
     serial_number::SerialNumber,
     spki::SubjectPublicKeyInfoRef,
@@ -22,7 +26,6 @@ use x509_cert::{
 };
 
 use crate::key::{PublicKey, SigningKey};
-use p256::ecdsa::DerSignature;
 
 /// A distinguished name in RFC 4514 string form (CN=...,O=...).
 #[derive(Clone, Debug)]

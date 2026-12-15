@@ -1,13 +1,17 @@
 //! Issuance policy: root bootstrap, serial allocation, TTLs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use der::Encode as _;
 use x509_cert::serial_number::SerialNumber;
 
-use crate::key::{KeyType, SigningKey};
-use crate::x509::{issue, DistinguishedName, IssueRequest, Issued, Purpose};
+use crate::{
+    key::{KeyType, SigningKey},
+    x509::{issue, DistinguishedName, IssueRequest, Issued, Purpose},
+};
 
 /// Default TTLs. Short leaf TTLs are the revocation story (the report's C2).
 pub const LEAF_TTL: Duration = Duration::from_secs(24 * 3600);

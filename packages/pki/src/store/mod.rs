@@ -3,8 +3,7 @@
 //! MVP ships an in-memory store; the Postgres-backed one (via lacrymira) is
 //! the server's concern and plugs into the same trait.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 /// A persistent record of one issued certificate.
 #[derive(Clone, Debug)]
