@@ -1,0 +1,35 @@
+[package]
+name = "kirino-pki"
+version.workspace = true
+edition = "2021"
+description = "X.509 issuance, parsing and verification for the kirino family, with a post-quantum path."
+license-file = "../../LICENSE"
+repository = "https://github.com/celestia-island/kirino"
+rust-version = "1.94"
+publish = true
+
+[dependencies]
+# The RustCrypto line x509-cert 0.3.1's own test suite uses: p256 0.14 +
+# ecdsa 0.17 + sha2 0.11 (oid) + rand 0.10. ES256 is the MVP's one curve;
+# Ed25519 (ed25519-dalek 3) and ML-DSA-65 ride M2 on the same signature-3 line.
+x509-cert = { version = "0.3", default-features = false, features = ["pem", "std", "builder"] }
+der = { version = "0.8", features = ["std", "pem"] }
+spki = { version = "0.8", features = ["std"] }
+const-oid = { version = "0.10", features = ["db"] }
+signature = { version = "3", features = ["alloc", "rand_core"] }
+p256 = { version = "^0.14", features = ["ecdsa", "pem", "pkcs8"] }
+ecdsa = { version = "^0.17", features = ["digest", "pem", "algorithm"] }
+sha2 = { version = "^0.11", features = ["oid"] }
+getrandom = { version = "^0.4", default-features = false, features = ["sys_rng"] }
+crypto-common = "^0.2"
+pkcs8 = { version = "^0.11", features = ["pem", "std"] }
+zeroize = "^1"
+thiserror = "^2"
+[features]
+default = []
+# M2 wires ML-DSA-65 through kirino-crypto's pq feature:
+# pq = ["dep:kirino-crypto", "kirino-crypto/pq"]
+pq = []
+
+[lints]
+workspace = true

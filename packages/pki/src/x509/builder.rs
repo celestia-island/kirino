@@ -1,0 +1,180 @@
+//! Certificate issuance on top of x509-cert's builder.
+//!
+//! The profile below is a PRIVATE-PKI one: SKI/AKI, BasicConstraints,
+//! KeyUsage and SAN. It is not the CA/Browser Forum profile x509-cert also
+//! ships (cabf), which mandates SCT/OCSP/AIA extensions a family-internal
+//! hierarchy has no use for.
+
+use der::{asn1::Ia5String, Encode};
+use std::str::FromStr;
+use x509_cert::{
+    builder::{Builder as _, CertificateBuilder, Profile},
+    ext::pkix::{
+        name::GeneralName, AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages,
+        SubjectAltName, SubjectKeyIdentifier,
+    },
+    ext::{Extension, ToExtension as _},
+    name::Name,
+    serial_number::SerialNumber,
+    spki::SubjectPublicKeyInfoRef,
+    time::Validity,
+    Certificate, TbsCertificate,
+};
+
+use crate::key::{PublicKey, SigningKey};
+use p256::ecdsa::DerSignature;
+
+/// A distinguished name in RFC 4514 string form (CN=...,O=...).
+#[derive(Clone, Debug)]
+pub struct DistinguishedName(Name);
+
+impl DistinguishedName {
+    pub fn parse(s: &str) -> Result<Self, der::Error> {
+        Ok(Self(Name::from_str(s)?))
+    }
+    pub fn as_name(&self) -> &Name {
+        &self.0
+    }
+}
+
+impl From<Name> for DistinguishedName {
+    fn from(n: Name) -> Self {
+        Self(n)
+    }
+}
+
+/// How a certificate may be used; mirrors RFC 5280 KeyUsage bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// CA: sign other certificates (keyCertSign, cRLSign).
+    Ca,
+    /// TLS server / client (digitalSignature, keyEncipherment).
+    Tls,
+}
+
+/// What to issue.
+#[derive(Clone, Debug)]
+pub struct IssueRequest {
+    pub subject: DistinguishedName,
+    pub subject_public_key: PublicKey,
+    pub purpose: Purpose,
+    /// Subject alternative names (DNS). Ignored for Purpose::Ca.
+    pub sans: Vec<String>,
+    /// Validity in seconds.
+    pub ttl_secs: u64,
+    /// Serial number; the caller owns allocation (see ca::Issuer).
+    pub serial: SerialNumber,
+    /// Self-signed root: the issuer field equals the subject.
+    pub self_signed: bool,
+}
+
+/// A certificate plus its DER bytes.
+#[derive(Clone, Debug)]
+pub struct Issued {
+    pub cert: Certificate,
+    pub der: Vec<u8>,
+}
+
+impl Issued {
+    pub fn to_pem(&self) -> Result<String, der::Error> {
+        use der::pem::LineEnding;
+        use der::EncodePem as _;
+        self.cert.to_pem(LineEnding::LF)
+    }
+}
+
+/// A private-PKI profile: who signs, who is the subject, what it may do.
+struct PkiProfile {
+    subject: Name,
+    issuer: Name,
+    purpose: Purpose,
+    sans: Vec<String>,
+}
+
+impl Profile for PkiProfile {
+    fn get_subject(&self) -> Name {
+        self.subject.clone()
+    }
+    fn get_issuer(&self, _subject: &Name) -> Name {
+        self.issuer.clone()
+    }
+    fn build_extensions(
+        &self,
+        spk: SubjectPublicKeyInfoRef<'_>,
+        issuer_spk: SubjectPublicKeyInfoRef<'_>,
+        tbs: &TbsCertificate,
+    ) -> Result<Vec<Extension>, x509_cert::builder::Error> {
+        let mut exts: Vec<Extension> = Vec::new();
+        let ski = SubjectKeyIdentifier::try_from(spk)?;
+        exts.push(SubjectKeyIdentifier(ski.0.clone()).to_extension(tbs.subject(), &exts)?);
+        let issuer_ski = SubjectKeyIdentifier::try_from(issuer_spk)?;
+        exts.push(
+            AuthorityKeyIdentifier {
+                key_identifier: Some(issuer_ski.0.clone()),
+                ..Default::default()
+            }
+            .to_extension(tbs.subject(), &exts)?,
+        );
+        let (ca, usage) = match self.purpose {
+            Purpose::Ca => (true, KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            Purpose::Tls => (
+                false,
+                KeyUsages::DigitalSignature | KeyUsages::KeyEncipherment,
+            ),
+        };
+        exts.push(
+            BasicConstraints {
+                ca,
+                path_len_constraint: None,
+            }
+            .to_extension(tbs.subject(), &exts)?,
+        );
+        exts.push(KeyUsage(usage).to_extension(tbs.subject(), &exts)?);
+        if self.purpose == Purpose::Tls && !self.sans.is_empty() {
+            let names = self
+                .sans
+                .iter()
+                .map(|n| Ok::<_, der::Error>(GeneralName::DnsName(Ia5String::new(n)?)))
+                .collect::<der::Result<Vec<_>>>()?;
+            exts.push(SubjectAltName(names).to_extension(tbs.subject(), &exts)?);
+        }
+        Ok(exts)
+    }
+}
+
+/// Issue a certificate signed by signer. issuer_dn is the signer's subject.
+pub fn issue(
+    signer: &SigningKey,
+    issuer_dn: &DistinguishedName,
+    req: &IssueRequest,
+) -> Result<Issued, Error> {
+    let spki = spki::SubjectPublicKeyInfoOwned::from_key(&req.subject_public_key)?;
+    let validity = Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))?;
+    let issuer = if req.self_signed {
+        req.subject.as_name().clone()
+    } else {
+        issuer_dn.as_name().clone()
+    };
+    let profile = PkiProfile {
+        subject: req.subject.as_name().clone(),
+        issuer,
+        purpose: req.purpose,
+        sans: req.sans.clone(),
+    };
+    let cert = CertificateBuilder::new(profile, req.serial.clone(), validity, spki)?
+        .build::<_, DerSignature>(signer)?;
+    let der = cert.to_der()?;
+    Ok(Issued { cert, der })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Der(#[from] der::Error),
+    #[error(transparent)]
+    Spki(#[from] spki::Error),
+    #[error(transparent)]
+    Builder(#[from] x509_cert::builder::Error),
+    #[error(transparent)]
+    Signature(#[from] signature::Error),
+}
