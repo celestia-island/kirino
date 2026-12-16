@@ -79,8 +79,15 @@ impl From<Curve> for KeyType {
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        // `create_new` (O_EXCL) rather than `create`+`truncate`: the callers
+        // already refuse a taken path with `symlink_metadata`, but that check
+        // and this open are not atomic. A local attacker who can write the
+        // output directory could otherwise drop a regular file (say 0666) in
+        // between and have the key written into it - `mode(0o600)` only
+        // applies to files this call creates. O_EXCL closes the window and is
+        // what the "refusing to overwrite" contract actually promises
+        // (closing-round review, S2).
+        .create_new(true)
         .mode(0o600)
         // Never follow a symlink out of the output directory.
         .custom_flags(libc::O_NOFOLLOW)
@@ -97,8 +104,10 @@ fn write_public(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        // Same O_EXCL reasoning as `write_private`: the certificate path is
+        // guarded by the same non-atomic pre-check, so create it exclusively
+        // (closing-round review, S2).
+        .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?
