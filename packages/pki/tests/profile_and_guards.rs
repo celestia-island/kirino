@@ -934,3 +934,69 @@ fn a_malformed_issuer_keyusage_is_refused() {
     );
     let _ = Any::null();
 }
+
+/// Pin the READ side: `Issuer::issue_leaf` must take the AKI from the
+/// issuer certificate's SKI extension, not recompute it from the SPKI.
+/// Round-8 review found this half unpinned — replacing the read with
+/// `None` left every test green, because a self-signed root's SKI *is*
+/// its SPKI hash. Rewrite the root's SKI to a non-method-1 value, reload the
+/// root from PEM (what the CLI does), then issue: the leaf's AKI must carry
+/// the rewritten value.
+#[test]
+fn issue_leaf_reads_the_issuer_ski_from_the_certificate() {
+    use der::Decode as _;
+    use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+
+    let root = Issuer::new_root("CN=read-side,O=Celestia", KeyType::P256).expect("root");
+    let (_c, ski) = root
+        .certificate()
+        .cert
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    let replacement: [u8; 20] = [
+        0xC0, 0xFF, 0xEE, 0x11, 0xC0, 0xFF, 0xEE, 0x11, 0xC0, 0xFF, 0xEE, 0x11, 0xC0, 0xFF, 0xEE,
+        0x11, 0xC0, 0xFF, 0xEE, 0x11,
+    ];
+    let needle = ski.0.as_bytes().to_vec();
+    let mut der = root.certificate().der.clone();
+    let mut hits = 0;
+    for i in 0..der.len().saturating_sub(needle.len()) {
+        if der[i..i + needle.len()] == needle[..] {
+            der[i..i + needle.len()].copy_from_slice(&replacement);
+            hits += 1;
+            break;
+        }
+    }
+    assert!(hits == 1, "the root's SKI must appear in its DER");
+    let odd = x509_cert::Certificate::from_der(&der).expect("re-parse");
+    // Reload through the public entry point the CLI uses.
+    let key_pem = root.key().to_pkcs8_pem().expect("key pem");
+    let odd_pem = {
+        use der::EncodePem as _;
+        odd.to_pem(der::pem::LineEnding::LF).expect("pem")
+    };
+    let reloaded = Issuer::from_pem(&key_pem, &odd_pem).expect("reload");
+    let leaf = reloaded
+        .issue_leaf("CN=under-read,O=Celestia", vec![], None)
+        .expect("leaf");
+    let (_c, aki) = leaf
+        .cert
+        .cert
+        .tbs_certificate()
+        .get_extension::<AuthorityKeyIdentifier>()
+        .expect("decodable")
+        .expect("AKI");
+    let kid = aki
+        .key_identifier
+        .as_ref()
+        .expect("AKI carries a key identifier")
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        kid, replacement,
+        "issue_leaf must read the issuer's SKI extension"
+    );
+    assert_ne!(kid, needle, "issue_leaf must not recompute the SPKI hash");
+}
