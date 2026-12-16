@@ -1,7 +1,7 @@
 //! kirino-pki: the openssl-shaped front end to the kirino-pki library.
 //!
 //!   kirino-pki root  --cn "CN=..." --out-dir <dir> [--curve p256]
-//!   kirino-pki issue --root-key <pem> --root-cert <pem> --cn "CN=..." --san a.internal [--ttl-secs N]
+//!   kirino-pki issue --root-key <pem> --root-cert <pem> --cn "CN=..." --out-dir <dir> [--san a.internal] [--ttl-secs N]
 //!   kirino-pki inspect <cert.pem>
 //!   kirino-pki verify --leaf <cert.pem> --root <cert.pem>
 

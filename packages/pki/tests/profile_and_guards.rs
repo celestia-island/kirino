@@ -557,3 +557,221 @@ fn an_issuer_with_ca_true_but_no_keycertsign_is_refused() {
         "expected IssuerCannotSign, got {r:?}"
     );
 }
+
+/// Pin the AKI source on its own. A root issued by this library carries the
+/// method-1 SKI, which IS its SPKI hash — so "read the issuer's SKI
+/// extension" and "hash the issuer's SPKI" produce the same bytes and no
+/// test could tell them apart (round-4 review, S1). Rewrite the root's SKI
+/// to an arbitrary value and the leaf's AKI must follow the extension, not
+/// the hash. External CAs (RFC 7093 method 2) depend on exactly this.
+#[test]
+fn aki_follows_the_issuer_ski_extension_not_the_spki_hash() {
+    use der::Decode;
+    use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=odd-ski,O=Celestia").expect("dn");
+    let root = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Ca,
+            sans: vec![],
+            ttl_secs: 86400,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(51u8),
+            self_signed: true,
+        },
+    )
+    .expect("root");
+    // Sanity: the library's own SKI is the method-1 SPKI hash (20 bytes).
+    let (_c, ski) = root
+        .cert
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    assert_eq!(ski.0.as_bytes().len(), 20);
+
+    // Rewrite the SKI extension in the DER to a distinctive 20-byte value
+    // that is NOT the SPKI hash. The extension is OCTET STRING(20) inside
+    // the SubjectKeyIdentifier SEQUENCE; locate the original 20 bytes and
+    // replace them in place (same length, no re-encoding needed).
+    let original = ski.0.clone();
+    let mut patched = root.der.clone();
+    let needle = original.as_bytes();
+    let mut hits = 0;
+    let replacement: [u8; 20] = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE,
+        0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+    ];
+    for i in 0..patched.len().saturating_sub(needle.len()) {
+        if &patched[i..i + needle.len()] == needle {
+            patched[i..i + needle.len()].copy_from_slice(&replacement);
+            hits += 1;
+        }
+    }
+    assert!(hits >= 1, "SKI bytes must appear in the DER");
+    let odd_root = x509_cert::Certificate::from_der(&patched).expect("re-parse");
+    let (_c, odd_ski) = odd_root
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    assert_eq!(odd_ski.0.as_bytes(), &replacement);
+
+    // Issue a leaf under the rewritten root through the public API, handing
+    // the issuer's SKI explicitly the way Issuer::issue_leaf does.
+    let leaf_key = SigningKey::generate(KeyType::P256);
+    let leaf = issue(
+        &key,
+        &dn,
+        Some(odd_ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under-odd,O=Celestia").expect("dn"),
+            subject_public_key: leaf_key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(52u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+    let (_c, aki) = leaf
+        .cert
+        .tbs_certificate()
+        .get_extension::<AuthorityKeyIdentifier>()
+        .expect("decodable")
+        .expect("AKI");
+    let aki_kid = aki
+        .key_identifier
+        .as_ref()
+        .expect("AKI carries a key identifier")
+        .as_bytes();
+    assert_eq!(
+        aki_kid,
+        &replacement[..],
+        "AKI must carry the issuer's SKI extension, not the SPKI hash"
+    );
+    // And it must differ from the method-1 hash the library would compute.
+    assert_ne!(aki_kid, original.as_bytes());
+}
+
+/// An issuer with NO KeyUsage extension is unrestricted per RFC 5280
+/// §4.2.1.3 and must be accepted (round-4 review: the first cut refused it,
+/// which is stricter than openssl). Built through x509-cert's own profile
+/// API so the certificate genuinely lacks the extension.
+#[test]
+fn an_issuer_without_a_keyusage_extension_is_accepted() {
+    use der::asn1::OctetString;
+    use x509_cert::{
+        builder::{Builder as _, CertificateBuilder, Profile},
+        ext::{
+            pkix::{AuthorityKeyIdentifier, BasicConstraints, SubjectKeyIdentifier},
+            Extension, ToExtension as _,
+        },
+        spki::SubjectPublicKeyInfoRef,
+        Certificate, TbsCertificate,
+    };
+
+    // A profile that emits BasicConstraints + SKI/AKI but deliberately no
+    // KeyUsage: exactly the shape an external minimal CA has.
+    struct NoKeyUsage {
+        subject: x509_cert::name::Name,
+        issuer: x509_cert::name::Name,
+        issuer_ski: Option<OctetString>,
+    }
+    impl Profile for NoKeyUsage {
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+        fn get_issuer(&self, _s: &x509_cert::name::Name) -> x509_cert::name::Name {
+            self.issuer.clone()
+        }
+        fn build_extensions(
+            &self,
+            spk: SubjectPublicKeyInfoRef<'_>,
+            issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            let mut exts = Vec::new();
+            let ski = SubjectKeyIdentifier::try_from(spk)?;
+            exts.push(SubjectKeyIdentifier(ski.0.clone()).to_extension(tbs.subject(), &exts)?);
+            let issuer_ski = match &self.issuer_ski {
+                Some(s) => s.clone(),
+                None => SubjectKeyIdentifier::try_from(issuer_spk)?.0.clone(),
+            };
+            exts.push(
+                AuthorityKeyIdentifier {
+                    key_identifier: Some(issuer_ski),
+                    ..Default::default()
+                }
+                .to_extension(tbs.subject(), &exts)?,
+            );
+            exts.push(
+                BasicConstraints {
+                    ca: true,
+                    path_len_constraint: None,
+                }
+                .to_extension(tbs.subject(), &exts)?,
+            );
+            Ok(exts)
+        }
+    }
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=no-ku,O=Celestia").expect("dn");
+    let name = dn.as_name().clone();
+    let spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key()).expect("spki");
+    let ca: Certificate = CertificateBuilder::new(
+        NoKeyUsage {
+            subject: name.clone(),
+            issuer: name.clone(),
+            issuer_ski: None,
+        },
+        SerialNumber::from(61u8),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(86400))
+            .expect("validity"),
+        spki,
+    )
+    .expect("builder")
+    .build::<_, p256::ecdsa::DerSignature>(&key)
+    .expect("ca");
+    // Sanity: this CA really has no KeyUsage.
+    assert!(ca
+        .tbs_certificate()
+        .get_extension::<x509_cert::ext::pkix::KeyUsage>()
+        .ok()
+        .flatten()
+        .is_none());
+
+    // Issue a leaf under it through the public API and verify the chain.
+    let (_c, ca_ski) = ca
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    let leaf = issue(
+        &key,
+        &dn,
+        Some(ca_ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under-no-ku,O=Celestia").expect("dn"),
+            subject_public_key: SigningKey::generate(KeyType::P256).verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(62u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+    verify_chain(&leaf.cert, &ca)
+        .expect("an issuer without KeyUsage is unrestricted and must verify");
+}

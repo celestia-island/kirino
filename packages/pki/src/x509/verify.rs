@@ -62,17 +62,21 @@ pub fn verify_chain_at(
     if !is_ca {
         return Err(VerificationError::IssuerNotCa);
     }
-    // The issuer's KeyUsage must permit signing certificates. A CA:TRUE
-    // certificate whose KeyUsage omits keyCertSign is not allowed to sign
-    // (RFC 5280 §4.2.1.3); openssl refuses such chains and so do we.
-    let can_sign = issuer
+    // The issuer's KeyUsage, when present, must permit signing certificates
+    // (RFC 5280 §4.2.1.3). An issuer with NO KeyUsage extension is unrestricted
+    // and allowed to sign — that is the RFC reading and what openssl does; a
+    // stricter check here would refuse chains every standard verifier
+    // accepts (round-4 review). An extension that exists but omits
+    // keyCertSign is refused.
+    let key_usage = issuer
         .tbs_certificate()
         .get_extension::<x509_cert::ext::pkix::KeyUsage>()
         .ok()
-        .flatten()
-        .is_some_and(|(_c, ku)| ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign));
-    if !can_sign {
-        return Err(VerificationError::IssuerCannotSign);
+        .flatten();
+    if let Some((_c, ku)) = key_usage {
+        if !ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign) {
+            return Err(VerificationError::IssuerCannotSign);
+        }
     }
     // The issuer must itself be inside its validity window at verification
     // time; an expired CA does not vouch for anything it signed.
