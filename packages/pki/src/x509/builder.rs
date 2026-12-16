@@ -175,10 +175,15 @@ pub fn issue(
     // to produce a `DNS:` entry no implementation can match, and an
     // over-long one only failed deep inside the encoder.
     for san in &req.sans {
-        let ok_chars = san
+        // A single leading wildcard label is allowed (RFC 6125 6.4.3:
+        // leftmost label only, covering the whole label) — internal services
+        // request wildcard leaves routinely (round-11 review). Everything
+        // behind it must be plain LDH.
+        let dns = san.strip_prefix("*.").unwrap_or(san);
+        let ok_chars = dns
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-');
-        let ok_labels = san.split('.').all(|label| {
+        let ok_labels = dns.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')

@@ -1091,10 +1091,12 @@ fn a_malformed_issuer_ski_is_refused() {
     );
 }
 
-/// Round-10 review: the SAN check was only "non-empty and <=253", so a NUL
-/// byte was silently truncated to its prefix (`evil\0.example.com` produced
-/// `DNS:evil`), spaces were passed through, and a bare dot issued. Every one
-/// of those is a certificate that matches nothing, signed without error.
+/// Round-10 review: the SAN check was only "non-empty and <=253". A NUL
+/// byte was encoded verbatim into the dNSName (every consumer then
+/// truncates at it, C-string style, so the certificate matches nothing),
+/// spaces were passed through, and a bare dot issued: all signed without
+/// error. Round-11 added the RFC label rules (<=63 octets, no
+/// leading/trailing hyphen) and pinned the single leading wildcard.
 #[test]
 fn a_san_that_is_not_a_dns_name_is_refused() {
     let key = SigningKey::generate(KeyType::P256);
@@ -1152,4 +1154,43 @@ fn a_san_that_is_not_a_dns_name_is_refused() {
         },
     );
     assert!(ok.is_ok(), "a plain LDH name must still be accepted");
+    // A single leading wildcard label is accepted (RFC 6125 6.4.3) —
+    // internal services request wildcard leaves routinely (round-11, S1).
+    let wild = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec!["*.svc.example.com".to_string()],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(103u8),
+            self_signed: true,
+        },
+    );
+    assert!(
+        wild.is_ok(),
+        "a leading wildcard must be accepted: {:?}",
+        wild.map(|_| ())
+    );
+    // But a wildcard anywhere except the leftmost label is refused.
+    let mid = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec!["a.*.b".to_string()],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(104u8),
+            self_signed: true,
+        },
+    );
+    assert!(mid.is_err(), "a non-leftmost wildcard must be refused");
 }
