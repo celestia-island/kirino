@@ -5,13 +5,9 @@
 //!   kirino-pki inspect <cert.pem>
 //!   kirino-pki verify --leaf <cert.pem> --root <cert.pem>
 
+use std::{fs, path::PathBuf};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::{
-    fs::{self, OpenOptions},
-    io::Write as _,
-    path::PathBuf,
-};
+use std::{fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -95,6 +91,21 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Write a public file (a certificate) without following a symlink.
+#[cfg(unix)]
+fn write_public(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?
+        .write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))
+}
+
 /// Non-unix fallback: no mode bit, but still refuse to follow a symlink.
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
@@ -102,6 +113,11 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         bail!("refusing to overwrite {}", path.display());
     }
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_public(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    write_private(path, bytes)
 }
 
 fn main() -> Result<()> {
@@ -128,8 +144,10 @@ fn main() -> Result<()> {
             let root = Issuer::new_root(&cn, curve.into())?;
             let key_pem = root.key().to_pkcs8_pem()?;
             write_private(&out_dir.join("root-key.pem"), key_pem.as_bytes())?;
-            fs::write(out_dir.join("root-cert.pem"), root.certificate().to_pem()?)
-                .context("write root-cert.pem")?;
+            write_public(
+                &out_dir.join("root-cert.pem"),
+                root.certificate().to_pem()?.as_bytes(),
+            )?;
             eprintln!("root fingerprint (sha256): {}", root.fingerprint());
             eprintln!(
                 "wrote {} and {}",
@@ -151,6 +169,15 @@ fn main() -> Result<()> {
             let cert_pem = fs::read_to_string(&root_cert)
                 .with_context(|| format!("read {}", root_cert.display()))?;
             let root = Issuer::from_pem(&key_pem, &cert_pem)?;
+            // A TTL that overflows SystemTime would panic inside the
+            // certificate builder; refuse it here with an error instead
+            // (round-5 review). 100 years is far beyond any leaf we issue.
+            const MAX_TTL_SECS: u64 = 100 * 365 * 24 * 3600;
+            if let Some(t) = ttl_secs {
+                if t > MAX_TTL_SECS {
+                    bail!("--ttl-secs {t} is beyond the {MAX_TTL_SECS}s ceiling");
+                }
+            }
             let ttl = ttl_secs.map(std::time::Duration::from_secs);
             let leaf = root.issue_leaf(&cn, sans, ttl)?;
             let leaf_pem = leaf.cert.to_pem()?;
@@ -164,7 +191,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            fs::write(out_dir.join("leaf-cert.pem"), &leaf_pem)?;
+            write_public(&out_dir.join("leaf-cert.pem"), leaf_pem.as_bytes())?;
             let leaf_key_pem = leaf.key.to_pkcs8_pem()?;
             write_private(&out_dir.join("leaf-key.pem"), leaf_key_pem.as_bytes())?;
             eprintln!(
