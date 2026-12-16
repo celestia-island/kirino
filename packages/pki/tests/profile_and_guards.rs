@@ -1000,3 +1000,93 @@ fn issue_leaf_reads_the_issuer_ski_from_the_certificate() {
     );
     assert_ne!(kid, needle, "issue_leaf must not recompute the SPKI hash");
 }
+
+/// Round-9 review: the SKI read side of `issue_leaf` must refuse a malformed
+/// extension rather than silently treating it as absent and hashing the SPKI
+/// (the same fail-open the KeyUsage guard had). A CA whose SKI OID is present
+/// but whose body does not decode must make `issue_leaf` fail.
+#[test]
+fn a_malformed_issuer_ski_is_refused() {
+    use x509_cert::{
+        builder::{Builder as _, CertificateBuilder, Profile},
+        ext::{
+            pkix::{BasicConstraints, KeyUsage, KeyUsages},
+            Extension, ToExtension as _,
+        },
+        spki::SubjectPublicKeyInfoRef,
+        Certificate, TbsCertificate,
+    };
+
+    struct BadSkiProfile {
+        subject: x509_cert::name::Name,
+    }
+    impl Profile for BadSkiProfile {
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+        fn get_issuer(&self, s: &x509_cert::name::Name) -> x509_cert::name::Name {
+            s.clone()
+        }
+        fn build_extensions(
+            &self,
+            _spk: SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            let mut exts = vec![
+                BasicConstraints {
+                    ca: true,
+                    path_len_constraint: None,
+                }
+                .to_extension(tbs.subject(), &[])?,
+                KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign)
+                    .to_extension(tbs.subject(), &[])?,
+            ];
+            // SubjectKeyIdentifier OID (2.5.29.14) with a NULL tag where an
+            // OCTET STRING belongs: present but undecodable.
+            exts.push(Extension {
+                extn_id: const_oid::ObjectIdentifier::new_unwrap("2.5.29.14"),
+                critical: false,
+                extn_value: der::asn1::OctetString::new([0x05u8, 0x00]).expect("octet string"),
+            });
+            Ok(exts)
+        }
+    }
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=bad-ski,O=Celestia").expect("dn");
+    let spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key()).expect("spki");
+    let bad: Certificate = CertificateBuilder::new(
+        BadSkiProfile {
+            subject: dn.as_name().clone(),
+        },
+        SerialNumber::from(91u8),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(86400))
+            .expect("validity"),
+        spki,
+    )
+    .expect("builder")
+    .build::<_, p256::ecdsa::DerSignature>(&key)
+    .expect("ca");
+    assert!(
+        bad.tbs_certificate()
+            .get_extension::<x509_cert::ext::pkix::SubjectKeyIdentifier>()
+            .is_err(),
+        "the fixture's SKI must be undecodable"
+    );
+    use der::EncodePem as _;
+    let key_pem = key.to_pkcs8_pem().expect("key pem");
+    let bad_pem = bad.to_pem(der::pem::LineEnding::LF).expect("pem");
+    // from_pem accepts the certificate (it only checks the key/cert pairing);
+    // issuing under it is what must refuse.
+    let loaded = Issuer::from_pem(&key_pem, &bad_pem).expect("reload");
+    let err = loaded.issue_leaf("CN=under-bad-ski,O=Celestia", vec![], None);
+    assert!(
+        err.is_err(),
+        "a malformed SKI must be refused, not hashed away"
+    );
+    assert!(
+        format!("{}", err.unwrap_err()).contains("malformed SKI"),
+        "the error must name the malformed SKI"
+    );
+}

@@ -30,6 +30,8 @@ pub enum Error {
     Random,
     #[error("the private key does not match the certificate's public key")]
     KeyCertMismatch,
+    #[error("the issuer certificate has a malformed SKI extension")]
+    MalformedExtension,
 }
 
 /// A fresh RFC 5280 serial: 128 random bits with the top bit cleared so the
@@ -149,14 +151,18 @@ impl Issuer {
         // AKI must mirror the root's own SKI extension, whatever method
         // produced it (ours is the method-1 hash, an externally generated
         // root may use RFC 7093 method 2).
-        let issuer_ski = self
+        // Mirror the issuer's SKI extension. A malformed extension is
+        // refused rather than silently read as "no SKI" and hashed — the
+        // same fail-open shape the verify path had (round-9 review).
+        let issuer_ski = match self
             .cert
             .cert
             .tbs_certificate()
             .get_extension::<x509_cert::ext::pkix::SubjectKeyIdentifier>()
-            .ok()
-            .flatten()
-            .map(|(_c, ski)| ski.0.clone());
+        {
+            Ok(found) => found.map(|(_c, ski)| ski.0.clone()),
+            Err(_) => return Err(Error::MalformedExtension),
+        };
         Ok(issue(
             &self.key,
             &issuer_dn,
