@@ -1092,17 +1092,19 @@ fn a_malformed_issuer_ski_is_refused() {
 }
 
 /// Round-10 review: the SAN check was only "non-empty and <=253". A NUL
-/// byte was encoded verbatim into the dNSName (every consumer then
-/// truncates at it, C-string style, so the certificate matches nothing),
-/// spaces were passed through, and a bare dot issued: all signed without
-/// error. Round-11 added the RFC label rules (<=63 octets, no
-/// leading/trailing hyphen) and pinned the single leading wildcard.
+/// byte was encoded verbatim into the dNSName; every length-aware consumer
+/// measured (openssl `-checkhost`, Python `ssl.match_hostname`, Node
+/// `checkHost`) then reports the name as matching nothing, and a C-string
+/// consumer may truncate at it. Spaces were passed through and a bare dot
+/// issued: all signed without error. Round-11 added the RFC label rules
+/// (<=63 octets, no leading/trailing hyphen) and pinned the single leading
+/// wildcard.
 #[test]
 fn a_san_that_is_not_a_dns_name_is_refused() {
     let key = SigningKey::generate(KeyType::P256);
     let dn = DistinguishedName::parse("CN=bad-san,O=Celestia").expect("dn");
     for san in [
-        "evil\0.example.com",    // NUL: consumers truncate at it
+        "evil\0.example.com",    // NUL: encoded verbatim; matches nothing
         "exa mple.com",          // space
         "a..b",                  // empty label
         "a.",                    // trailing dot (empty label)

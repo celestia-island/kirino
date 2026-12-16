@@ -169,11 +169,11 @@ pub fn issue(
     issuer_ski: Option<der::asn1::OctetString>,
     req: &IssueRequest,
 ) -> Result<Issued, Error> {
-    // A SAN entry has to be a non-empty DNS name that fits an IA5String
-    // (der's Ia5String only checks the byte range; the working length cap is
-    // the 253-octet check below — RFC 1035 caps a full name at 255). An
-    // empty string used to produce a `DNS:` entry no implementation can
-    // match, and an over-long one only failed deep inside the encoder.
+    // A SAN entry has to be a non-empty DNS name. der's Ia5String only
+    // rejects non-ASCII; the 253-octet check below is the RFC 1035 whole-name
+    // cap (255 including the length bytes), applied here so an over-long name
+    // fails with a clear error instead of deep inside the encoder. An empty
+    // string used to produce a `DNS:` entry no implementation can match.
     for san in &req.sans {
         // A single leading wildcard label is allowed (RFC 6125 6.4.3:
         // leftmost label only, covering the whole label) — internal services
