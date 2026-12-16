@@ -157,6 +157,8 @@ GROUP1_CRATES = {
 
 USE_RE = re.compile(r"^\s*(pub\s+)?use\b")
 MOD_RE = re.compile(r"^\s*(pub\s+)?mod\b")
+# A raw string literal opening: `r` or `br`, then a run of `#`, then `"`.
+_RAW_STRING_RE = re.compile(r"b?r(#*)\"")
 ATTR_RE = re.compile(r"^\s*#\[")
 COMMENT_RE = re.compile(r"^\s*//")
 BLOCK_COMMENT_START_RE = re.compile(r"^\s*/\*")
@@ -394,10 +396,11 @@ def collect_statement(lines: List[str], idx: int) -> Tuple[Optional[Statement], 
         # balance so the whole block is one statement that stays where it is.
         stmt_lines = attrs + [line]
         cur += 1
-        balance = code_brace_balance(line)
+        lexer = _RustLexer()
+        balance = lexer.brace_balance(line)
         while balance > 0 and cur < len(lines):
             stmt_lines.append(lines[cur])
-            balance += code_brace_balance(lines[cur])
+            balance += lexer.brace_balance(lines[cur])
             cur += 1
         attr_lines = sum(1 for attr in attrs)
         return Statement("mod", stmt_lines, None, idx + attr_lines + 1), cur
@@ -414,6 +417,92 @@ def code_brace_balance(line: str) -> int:
     """
     code = strip_line_comments(line)
     return code.count("{") - code.count("}")
+
+
+class _RustLexer:
+    """Brace-relevant Rust lexer that carries comment/string state ACROSS lines.
+
+    `code_brace_balance` is documented for `use` paths, which never contain
+    string or char literals, so stripping `//` suffices there. A `mod` body is
+    arbitrary Rust: a `"}"` literal, a `'}'`, a `/* } */`, a raw string or a
+    multi-line string would each close or open a brace the code never wrote, and
+    the body would end early (its own `use` leaks to the root) or run to EOF
+    (a reviewer measured both on inputs the old script had left compilable).
+    This lexer walks characters with explicit state so only real braces count.
+    """
+
+    def __init__(self) -> None:
+        self.in_block_comment = 0  # nesting depth of /* */
+        self.in_string: Optional[str] = None  # delimiter while inside a string literal
+        self.string_hashes = 0  # hash count of the raw string being read
+
+    def brace_balance(self, line: str) -> int:
+        """Net `{` - `}` of one line's real code, updating the carried state."""
+        balance = 0
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if self.in_block_comment:
+                if line.startswith("/*", i):
+                    self.in_block_comment += 1
+                    i += 2
+                elif line.startswith("*/", i):
+                    self.in_block_comment -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if self.in_string is not None:
+                if self.string_hashes:
+                    # raw string: ends at `"` followed by exactly `hashes` `#`
+                    end = '"' + "#" * self.string_hashes
+                    if line.startswith(end, i):
+                        i += len(end)
+                        self.in_string = None
+                        self.string_hashes = 0
+                    else:
+                        i += 1
+                elif ch == "\\":
+                    i += 2  # escaped character, including \" and \\
+                elif line.startswith(self.in_string, i):
+                    i += 1
+                    self.in_string = None
+                else:
+                    i += 1
+                continue
+            # plain code
+            if line.startswith("//", i):
+                break  # line comment: nothing after it is code
+            if line.startswith("/*", i):
+                self.in_block_comment = 1
+                i += 2
+                continue
+            m = _RAW_STRING_RE.match(line, i)
+            if m:
+                self.string_hashes = len(m.group(1))
+                self.in_string = '"'
+                i = m.end()
+                continue
+            if ch in ('"', "'"):
+                # A `'` followed by an identifier character and then NOT by a
+                # closing `'` is a LIFETIME (`&'static str`, `'_`), not a char
+                # literal. Reading it as a char opens a string that never closes
+                # and swallows the next real brace — measured on a rustfmt'd
+                # `fn f() -> &'static str {` line (the fixture's own shape).
+                if ch == "'" and i + 1 < n and (line[i + 1].isalnum() or line[i + 1] == "_") \
+                        and not (i + 2 < n and line[i + 2] == "'"):
+                    i += 2
+                    continue
+                self.in_string = ch
+                i += 1
+                continue
+            if ch == "{":
+                balance += 1
+            elif ch == "}":
+                balance -= 1
+            i += 1
+        return balance
 
 
 def build_use_statement(lines: List[str]) -> UseStatement:
@@ -855,26 +944,44 @@ def render_use_block(prefix: List[str], statements: List[Statement], suffix: Lis
     new_lines: List[str] = []
     new_lines.extend(prefix)
     if require_mod_first:
-        mods = [stmt.lines for stmt in statements if stmt.kind == "mod"]
+        # Only a `mod x;` DECLARATION is an import-region item that precedes
+        # `use`. An inline `mod x { ... }` is a whole item that merely sits in
+        # the region; hoisting it above the uses (and so above the functions
+        # between them) reshuffles hundreds of lines for nothing. It stays put
+        # and is written back among the other non-use statements below.
+        mods = [stmt.lines for stmt in statements
+                if stmt.kind == "mod" and not _mod_is_inline(stmt.lines)]
         for mod_lines in mods:
             new_lines.extend(mod_lines)
         if mods:
             append_blank_line(new_lines)
         new_lines.extend(use_section)
+        for stmt in statements:
+            if stmt.kind == "use" or (stmt.kind == "mod" and not _mod_is_inline(stmt.lines)):
+                continue
+            append_blank_line(new_lines)
+            new_lines.extend(stmt.lines)
     else:
-        others_written = False
+        new_lines.extend(use_section)
         for stmt in statements:
             if stmt.kind == "use":
                 continue
-            new_lines.extend(stmt.lines)
-            others_written = True
-        if others_written:
             append_blank_line(new_lines)
-        new_lines.extend(use_section)
-    new_lines.extend(suffix)
+            new_lines.extend(stmt.lines)
+        new_lines.extend(suffix)
     if new_lines and not new_lines[-1].endswith("\n"):
         new_lines[-1] += "\n"
     return new_lines
+
+
+def _mod_is_inline(stmt_lines: List[str]) -> bool:
+    """True when a collected `mod` statement is a block, not a declaration.
+
+    A declaration is `mod x;`. A block is `mod x { ... }` and carries its body in
+    `stmt_lines`; only the braces in the collected lines decide.
+    """
+    code = "".join(strip_line_comments(l) for l in stmt_lines if not ATTR_RE.match(l))
+    return "{" in code
 
 
 @dataclass
@@ -1214,6 +1321,110 @@ pub fn f() -> fmt::Result {
 """
 
 
+# The same module shape, with brace-looking characters inside the module body
+# that are NOT braces: each one must leave the module intact and the root `use`
+# in place. A ``}`` literal closes a brace the code never wrote (the module ends
+# early and its `use` leaks to the root); a ``{`` literal opens one (the body
+# runs to EOF and swallows the rest of the file). Comments and raw strings count.
+MOD_BODY_LITERAL_FIXTURES = {
+    "close-brace-string": '    fn f() -> &\'static str { "}" }',
+    "close-brace-char": "    fn f(s: &str) -> &str { s.strip_suffix(\'}\').unwrap_or(s) }",
+    "close-brace-raw": '    fn f() -> &\'static str { r#"}"# }',
+    "close-brace-block-comment": "    /* } */\n    fn f() {}",
+    "close-brace-line-comment": "    fn f() {} // }",
+    "open-brace-string": '    fn f() -> &\'static str { "{" }',
+    "multiline-string": '    const S: &str = "line {\n        } more";\n    fn f() {}',
+}
+
+
+def _mod_body_fixture(body: str) -> str:
+    """A lib.rs whose import region holds a test module containing `body`."""
+    return (
+        "//! Fixture module with a brace-looking literal inside its test module.\n"
+        "\n"
+        "use std::{collections::HashMap, fmt};\n"
+        "\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use std::sync::Arc;\n"
+        "\n"
+        + body + "\n"
+        "}\n"
+        "\n"
+        "pub fn f() -> fmt::Result {\n"
+        "    let _m: HashMap<u8, u8> = HashMap::new();\n"
+        "    Ok(())\n"
+        "}\n"
+    )
+
+
+# The SAME literals in the shape that actually breaks the file. Two conditions
+# must hold together (found by bisection): the module sits BEFORE two mergeable
+# root uses, AND the literal is a CLOSING brace. The early close ends the module
+# one brace short, its own `use` is read as a root import and merged with the
+# file's two, and the result no longer compiles (rustc: unclosed delimiter). An
+# OPENING brace literal does not trigger it: it swallows to EOF but the uses land
+# at the end of the file, which still compiles. The after-the-uses shape of (h)
+# carries nothing, which is why both groups are kept.
+MOD_BEFORE_USE_FIXTURES = {
+    "close-brace-string": '    fn f() -> &\'static str { "}" }',
+    "close-brace-char": "    fn f(s: &str) -> &str { s.strip_suffix(\'}\').unwrap_or(s) }",
+    "close-brace-block-comment": "    /* } */\n    fn f() {}",
+}
+
+
+def _mod_before_use_fixture(body: str) -> str:
+    """A lib.rs whose test module sits before two mergeable root uses."""
+    return (
+        "//! Fixture module placed before the root imports.\n"
+        "\n"
+        "use std::fmt;\n"
+        "use std::io;\n"
+        "\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use std::collections::HashMap;\n"
+        "\n"
+        + body + "\n"
+        "}\n"
+        "\n"
+        "pub use crate::inner::Thing;\n"
+        "\n"
+        "mod inner {\n"
+        "    pub struct Thing;\n"
+        "}\n"
+        "\n"
+        "pub fn f() -> fmt::Result {\n"
+        "    let _ = io::stdin();\n"
+        "    Ok(())\n"
+        "}\n"
+    )
+
+
+def _rustc_brace_balance(text: str) -> int:
+    """Whether `text` parses as a balanced Rust file: 0 when it does.
+
+    rustc is the authority on what is a brace. Asking our own lexer here would
+    let a lexer that mis-reads the literal under test grade its own homework.
+    A file rustc rejects for an unclosed delimiter is reported as unbalanced.
+    """
+    with tempfile.TemporaryDirectory(prefix="eug-rustc-") as tmp:
+        src = Path(tmp) / "probe.rs"
+        src.write_text(text, encoding="utf-8")
+        result = subprocess.run(
+            ["rustc", "--edition", "2021", "--crate-type", "lib", "--emit=metadata",
+             "-A", "warnings", str(src), "--out-dir", tmp],
+            capture_output=True, text=True, check=False)
+        if result.returncode == 0:
+            return 0
+        # Any error OTHER than an unclosed/unexpected delimiter means the braces
+        # are fine and something else (an unresolved path, a type) is at fault.
+        combined = result.stdout + result.stderr
+        if "unclosed delimiter" in combined or "unexpected closing delimiter" in combined:
+            return 1
+        return 0
+
+
 def _write_fixture(root: Path, name: str, text: str) -> Path:
     path = root / "src" / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1336,6 +1547,52 @@ def test_grouping_semantics() -> bool:
                           hashlib.sha256(scoped.read_bytes()).hexdigest() == before)
         scoped.unlink()
 
+        # (h) The module body is arbitrary Rust. A brace-looking character inside
+        # a string, char, raw string or comment is not a brace: counting it would
+        # end the module early (its own `use` leaks to the root) or run it to EOF.
+        # Each fixture is already canonical, so the file must stay byte-identical
+        # AND the root `use std::fmt` (consumed by `pub fn f`) must stay at the root.
+        for label, body in MOD_BODY_LITERAL_FIXTURES.items():
+            literal = _write_fixture(root, "lib.rs", _mod_body_fixture(body))
+            code, output = _run_script(root, "--check")
+            passed &= _report(f"(h) {label}: passes --check",
+                              code == 0 and "src/lib.rs:" not in output, f"exit {code}")
+            code, _ = _run_script(root)
+            text = literal.read_text(encoding="utf-8")
+            # The script rewrites nothing here, but its last step is `cargo fmt`,
+            # which legitimately reflows a one-line fn body. The invariant is
+            # structural, not byte-wise: the single root `use` stays at the
+            # root and ahead of the module (the module's own `use` is indented).
+            passed &= _report(f"(h) {label}: root use kept ahead of the module",
+                              text.count("use std::{collections::HashMap, fmt};") == 1
+                              and text.index("use std::{collections::HashMap, fmt};")
+                              < text.index("mod tests {"))
+            literal.unlink()
+
+        # (i) The triggering shape: module BEFORE two mergeable root uses. Here a
+        # mis-counted brace is fatal, so the root `use std::fmt` must survive as
+        # its own root-level statement and the file must still compile.
+        for label, body in MOD_BEFORE_USE_FIXTURES.items():
+            before_use = _write_fixture(root, "lib.rs", _mod_before_use_fixture(body))
+            code, _ = _run_script(root)
+            text = before_use.read_text(encoding="utf-8")
+            mod_at = text.find("mod tests {")
+            # The script legitimately merges the two root uses into one
+            # `use std::{...}` statement. What must survive is the MODULE: under
+            # the old brace count the literal closed it one brace early, the
+            # file's own closing brace was spent on the module, and rustc then
+            # reports an unclosed delimiter at end of file. A balanced file is
+            # the invariant; the root use carrying `fmt` must also still lead.
+            # The verdict is rustc's, not our own lexer's: judging the lexer's
+            # work with the lexer would pass a broken lexer that mis-reads the
+            # very literal under test.
+            net = _rustc_brace_balance(text)
+            root_use = re.search(r"^use std::\{[^}]*\bfmt\b[^}]*\};", text, re.MULTILINE)
+            passed &= _report(f"(i) {label}: braces balance and a root use leads",
+                              net == 0 and root_use is not None
+                              and mod_at != -1 and root_use.start() < mod_at)
+            before_use.unlink()
+
     print("\nAll grouping tests PASSED!" if passed else "\nSome grouping tests FAILED!")
     print("=" * 80 + "\n")
     return passed
@@ -1375,9 +1632,58 @@ def test_member_expansion() -> bool:
     return passed
 
 
+def test_mod_body_lexer() -> bool:
+    """The mod-body lexer must count only real braces.
+
+    Fed line by line, a brace-looking character inside a string, a char, a raw
+    string or a comment is not a brace. Counting one ends the module early (its
+    own `use` leaks to the root) or runs it to EOF; a reviewer measured both on
+    inputs the previous script had left compilable.
+    """
+    print("\n" + "=" * 80)
+    print("MOD-BODY LEXER TEST (only real braces count)")
+    print("=" * 80)
+    BS = chr(92)
+    Q = chr(34)
+    SQ = chr(39)
+    cases = [
+        ("open-brace in a string", "    fn f() -> &" + SQ + "static str { " + Q + "{" + Q + " }", 0),
+        ("close-brace in a string", "    fn f() -> &" + SQ + "static str { " + Q + "}" + Q + " }", 0),
+        ("close-brace in a char", "    fn f(s: &str) -> &str { s.strip_suffix(" + SQ + "}" + SQ + ").unwrap_or(s) }", 0),
+        ("close-brace in a raw string", "    fn f() -> &" + SQ + "static str { r#" + Q + "}" + Q + "# }", 0),
+        ("close-brace in a block comment", "    /* } */", 0),
+        ("close-brace in a line comment", "    fn f() {} // }", 0),
+        ("unterminated string carries state", "    const S: &str = " + Q + "line {", 0),
+        ("escaped quote inside a string", "    fn f() -> String { " + Q + "say " + BS + Q + "}" + BS + Q + Q + ".to_string() }", 0),
+        ("a real open brace", "    fn f() {", 1),
+        ("a real close brace", "    }", -1),
+        ("the mod header", "mod tests {", 1),
+        ("a use line", "use std::fmt;", 0),
+        ("a lifetime is not a char literal", "    fn f() -> &" + SQ + "static str {", 1),
+        ("an anonymous lifetime", "    fn f(s: &" + SQ + "_ str) {", 1),
+    ]
+    passed = True
+    for name, line, want in cases:
+        lexer = _RustLexer()
+        got = lexer.brace_balance(line)
+        # Only the balance is asserted per line: several cases are deliberately
+        # unfinished fragments (an open string, an unclosed fn), so their state
+        # is MEANT to carry; the cross-line case below is what pins that.
+        passed &= _report(name, got == want, f"got {got:+d}, want {want:+d}")
+    lexer = _RustLexer()
+    total = 0
+    for line in ["    const S: &str = " + Q + "line {", "        } more" + Q + ";", "    }"]:
+        total += lexer.brace_balance(line)
+    passed &= _report("state carries across lines (multi-line string)", total == -1, f"got {total:+d}")
+    print("\nAll lexer tests PASSED!" if passed else "\nSome lexer tests FAILED!")
+    print("=" * 80 + "\n")
+    return passed
+
+
 def run_selftests() -> bool:
     return (test_underscore_classification()
             and test_member_expansion()
+            and test_mod_body_lexer()
             and test_grouping_semantics())
 
 
