@@ -1106,6 +1106,10 @@ fn a_san_that_is_not_a_dns_name_is_refused() {
         "a.",                    // trailing dot (empty label)
         ".a",                    // leading dot (empty label)
         "naive.example\u{00e9}", // non-ASCII (IA5 violation)
+        // RFC 1035 2.3.4 / RFC 1123 2.1: a label is at most 63 octets and
+        // may not begin or end with a hyphen.
+        &format!("{}.example", "a".repeat(64)),
+        "trailing-hyphen-.internal",
     ] {
         let r = issue(
             &key,

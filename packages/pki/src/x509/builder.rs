@@ -178,7 +178,12 @@ pub fn issue(
         let ok_chars = san
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-');
-        let ok_labels = san.split('.').all(|label| !label.is_empty());
+        let ok_labels = san.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
         if !ok_chars || !ok_labels || san.len() > 253 {
             return Err(Error::BadSan(san.clone()));
         }
