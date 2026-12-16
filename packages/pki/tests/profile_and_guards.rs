@@ -815,3 +815,122 @@ fn an_unrepresentable_validity_span_is_an_error_not_a_panic() {
         );
     }
 }
+
+/// A KeyUsage extension that is present but does not decode must be refused,
+/// not silently read as "no KeyUsage" (round-8 review: that was fail-open,
+/// and openssl calls such a certificate invalid). Built through x509-cert's
+/// profile API with an illegal extn_value, so the DER genuinely carries a
+/// KeyUsage OID whose body does not decode.
+#[test]
+fn a_malformed_issuer_keyusage_is_refused() {
+    use der::Any;
+    use x509_cert::{
+        builder::{Builder as _, CertificateBuilder, Profile},
+        ext::{
+            pkix::{BasicConstraints, SubjectKeyIdentifier},
+            Extension, ToExtension as _,
+        },
+        spki::SubjectPublicKeyInfoRef,
+        Certificate, TbsCertificate,
+    };
+
+    struct BadKuProfile {
+        subject: x509_cert::name::Name,
+    }
+    impl Profile for BadKuProfile {
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+        fn get_issuer(&self, s: &x509_cert::name::Name) -> x509_cert::name::Name {
+            s.clone()
+        }
+        fn build_extensions(
+            &self,
+            spk: SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            let mut exts = Vec::new();
+            let ski = SubjectKeyIdentifier::try_from(spk)?;
+            exts.push(SubjectKeyIdentifier(ski.0.clone()).to_extension(tbs.subject(), &exts)?);
+            exts.push(
+                BasicConstraints {
+                    ca: true,
+                    path_len_constraint: None,
+                }
+                .to_extension(tbs.subject(), &exts)?,
+            );
+            // KeyUsage OID (2.5.29.15) with a NULL tag where a BIT STRING
+            // belongs: present but undecodable.
+            exts.push(Extension {
+                extn_id: const_oid::ObjectIdentifier::new_unwrap("2.5.29.15"),
+                critical: true,
+                extn_value: der::asn1::OctetString::new([0x05u8, 0x00]).expect("octet string"),
+            });
+            Ok(exts)
+        }
+    }
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=bad-ku,O=Celestia").expect("dn");
+    let name = dn.as_name().clone();
+    let spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key()).expect("spki");
+    let bad: Certificate = CertificateBuilder::new(
+        BadKuProfile { subject: name },
+        SerialNumber::from(81u8),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(86400))
+            .expect("validity"),
+        spki,
+    )
+    .expect("builder")
+    .build::<_, p256::ecdsa::DerSignature>(&key)
+    .expect("ca");
+    // The certificate really carries a KeyUsage OID.
+    let has_ku_oid = bad
+        .tbs_certificate()
+        .extensions()
+        .map(|e| {
+            e.iter()
+                .any(|x| x.extn_id == const_oid::ObjectIdentifier::new_unwrap("2.5.29.15"))
+        })
+        .unwrap_or(false);
+    assert!(has_ku_oid, "the fixture must carry a KeyUsage extension");
+    // And it does not decode.
+    assert!(
+        bad.tbs_certificate()
+            .get_extension::<x509_cert::ext::pkix::KeyUsage>()
+            .is_err(),
+        "the fixture's KeyUsage must be undecodable"
+    );
+
+    let leaf_key = SigningKey::generate(KeyType::P256);
+    let (_c, ca_ski) = bad
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    let leaf = issue(
+        &key,
+        &dn,
+        Some(ca_ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under-bad-ku,O=Celestia").expect("dn"),
+            subject_public_key: leaf_key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(82u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+    assert!(
+        matches!(
+            verify_chain(&leaf.cert, &bad),
+            Err(VerificationError::MalformedExtension)
+        ),
+        "a malformed KeyUsage must be refused as malformed, not read as absent"
+    );
+    let _ = Any::null();
+}

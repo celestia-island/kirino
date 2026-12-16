@@ -19,6 +19,8 @@ pub enum VerificationError {
     IssuerNotCa,
     #[error("issuer may not sign certificates (KeyUsage lacks keyCertSign)")]
     IssuerCannotSign,
+    #[error("issuer has a malformed KeyUsage extension")]
+    MalformedExtension,
     #[error("issuer certificate has expired")]
     IssuerExpired,
     #[error("issuer certificate is not yet valid")]
@@ -68,11 +70,17 @@ pub fn verify_chain_at(
     // stricter check here would refuse chains every standard verifier
     // accepts (round-4 review). An extension that exists but omits
     // keyCertSign is refused.
-    let key_usage = issuer
+    // A KeyUsage extension that is present but malformed must be refused, not
+    // silently treated as absent: `get_extension` returning Err means the
+    // extension is there and does not decode, which openssl calls an invalid
+    // certificate (round-8 review, fail-open).
+    let key_usage = match issuer
         .tbs_certificate()
         .get_extension::<x509_cert::ext::pkix::KeyUsage>()
-        .ok()
-        .flatten();
+    {
+        Ok(found) => found,
+        Err(_) => return Err(VerificationError::MalformedExtension),
+    };
     if let Some((_c, ku)) = key_usage {
         if !ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign) {
             return Err(VerificationError::IssuerCannotSign);
