@@ -118,6 +118,7 @@ fn write_public(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// Non-unix fallback: no mode bit, but still refuse to follow a symlink.
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
     // The same O_EXCL rule as the unix twin: pre-checking the path and then
     // writing leaves a window for something to be dropped in between, and on
     // this platform there is no mode bit to save the key afterwards. Windows
