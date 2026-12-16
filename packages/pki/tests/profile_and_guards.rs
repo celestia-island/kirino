@@ -1113,6 +1113,8 @@ fn a_san_that_is_not_a_dns_name_is_refused() {
         &format!("{}.example", "a".repeat(64)),
         "trailing-hyphen-.internal",
         "-leading.example.com",
+        "*",   // bare wildcard covers nothing
+        "*.*", // wildcard may only be the leftmost label
     ] {
         let r = issue(
             &key,
