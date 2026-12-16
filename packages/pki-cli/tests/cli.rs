@@ -33,6 +33,16 @@ fn run(args: &[&str]) -> Out {
     }
 }
 
+#[cfg(unix)]
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(p).expect("stat").permissions().mode() & 0o777
+}
+#[cfg(not(unix))]
+fn mode_of(_p: &Path) -> u32 {
+    0o600
+}
+
 fn root(dir: &Path, cn: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let o = run(&["root", "--cn", cn, "--out-dir", dir.to_str().unwrap()]);
     assert_eq!(o.code, 0, "root failed: {}", o.stderr);
@@ -51,6 +61,8 @@ fn root_writes_key_and_cert_and_prints_a_fingerprint() {
     );
     let cert = fs::read_to_string(&c).expect("cert pem");
     assert!(cert.contains("-----BEGIN CERTIFICATE-----"));
+    // Private key files are 0600 regardless of umask (round-2 review, S2-D).
+    assert_eq!(mode_of(&k), 0o600, "root-key.pem must be 0600");
     // The fingerprint line is a documented output: sha256 = 64 hex chars.
     let o = run(&[
         "root",
@@ -116,6 +128,16 @@ fn issue_then_verify_ok_then_verify_against_another_root_fails() {
     assert_eq!(o.code, 0, "issue failed: {}", o.stderr);
     let leaf = leaf_dir.join("leaf-cert.pem");
     assert!(leaf.exists(), "leaf written");
+    // The leaf's private key is written too, and only the owner can read it
+    // (round-2 review, S1-B / S2-D).
+    let leaf_key = leaf_dir.join("leaf-key.pem");
+    assert!(
+        leaf_key.exists(),
+        "leaf-key.pem must be written alongside the cert"
+    );
+    assert_eq!(mode_of(&leaf_key), 0o600, "leaf-key.pem must be 0600");
+    let key_pem = fs::read_to_string(&leaf_key).expect("leaf key pem");
+    assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
 
     // Good chain: prints OK, exit 0.
     let good = run(&[

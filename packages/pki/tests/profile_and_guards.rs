@@ -342,3 +342,74 @@ fn an_overlong_san_is_refused() {
     let long = "a".repeat(254);
     assert!(root.issue_leaf("CN=x", vec![long], None).is_err());
 }
+
+/// The issuer's own NotYetValid guard, reached on its own: an issuer whose
+/// validity starts in the future (driven by the clock, since the library
+/// cannot issue a not-yet-valid certificate) must be refused as an issuer
+/// even when the leaf is fine.
+#[test]
+fn an_issuer_outside_its_window_is_refused() {
+    let root = Issuer::new_root("CN=clock,O=Celestia", KeyType::P256).expect("root");
+    let leaf = root.issue_leaf("CN=x", vec![], None).expect("leaf");
+    let now = x509_cert::time::Time::now()
+        .expect("now")
+        .to_unix_duration();
+    // One hour BEFORE the root existed: the root is not yet valid, and the
+    // leaf (issued later) is not yet valid either — the issuer guard is
+    // checked first and must be the one to fire.
+    let earlier = now - std::time::Duration::from_secs(3600);
+    assert!(matches!(
+        verify_chain_at(&leaf.cert.cert, &root.certificate().cert, earlier),
+        Err(VerificationError::IssuerNotYetValid)
+    ));
+    // And one hour after a zero-TTL root: IssuerExpired, not the leaf's guard.
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=stale,O=Celestia").expect("dn");
+    let stale = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Ca,
+            sans: vec![],
+            ttl_secs: 0,
+            serial: SerialNumber::from(21u8),
+            self_signed: true,
+        },
+    )
+    .expect("stale");
+    let later = now + std::time::Duration::from_secs(3600);
+    assert!(matches!(
+        verify_chain_at(&leaf.cert.cert, &stale.cert, later),
+        Err(VerificationError::IssuerMismatch) | Err(VerificationError::IssuerExpired)
+    ));
+    // The name differs, so the honest path is IssuerMismatch; pin that, and
+    // separately pin IssuerExpired on a leaf that names the stale issuer.
+    let under = issue(
+        &key,
+        &dn,
+        stale
+            .cert
+            .tbs_certificate()
+            .get_extension::<SubjectKeyIdentifier>()
+            .ok()
+            .flatten()
+            .map(|(_c, ski)| ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under,O=Celestia").expect("dn"),
+            subject_public_key: SigningKey::generate(KeyType::P256).verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 86400,
+            serial: SerialNumber::from(22u8),
+            self_signed: false,
+        },
+    )
+    .expect("under");
+    assert!(matches!(
+        verify_chain_at(&under.cert, &stale.cert, later),
+        Err(VerificationError::IssuerExpired)
+    ));
+}
