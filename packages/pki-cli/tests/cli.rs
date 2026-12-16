@@ -263,6 +263,94 @@ fn the_leaf_key_written_by_issue_matches_the_certificate() {
 }
 
 #[test]
+fn issue_without_an_out_dir_is_refused_by_clap() {
+    // The private key must never go to stdout (it would land in logs), so
+    // --out-dir is required. That is a clap-level refusal, not a runtime
+    // check, so it needs its own pin (round-5 review, M20).
+    let d = tmp("no-outdir");
+    let (k, c) = root(&d, "CN=n");
+    let o = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=x",
+    ]);
+    assert_eq!(o.code, 2, "a missing --out-dir must be a clap usage error");
+    assert!(
+        o.stderr.contains("--out-dir"),
+        "stderr must name the missing flag: {}",
+        o.stderr
+    );
+    // Nothing was written to stdout: no certificate, and certainly no key.
+    assert!(
+        o.stdout.trim().is_empty(),
+        "stdout must stay empty, got: {}",
+        o.stdout
+    );
+}
+
+#[test]
+fn an_over_long_ttl_is_refused_without_panicking() {
+    // A TTL near u64::MAX overflows SystemTime inside the certificate
+    // builder; the CLI must turn that into an error, not a panic
+    // (round-5 review, M24). rc=101 would mean a panic escaped.
+    let d = tmp("ttl");
+    let (k, c) = root(&d, "CN=t");
+    for ttl in ["18446744073709551615", "3153600001"] {
+        let o = run(&[
+            "issue",
+            "--root-key",
+            k.to_str().unwrap(),
+            "--root-cert",
+            c.to_str().unwrap(),
+            "--cn",
+            "CN=x",
+            "--ttl-secs",
+            ttl,
+            "--out-dir",
+            d.join(format!("big{ttl}")).to_str().unwrap(),
+        ]);
+        assert_eq!(
+            o.code, 1,
+            "--ttl-secs {ttl} must exit 1, not panic (101): {}",
+            o.stderr
+        );
+        assert!(
+            o.stderr.contains("ceiling"),
+            "stderr must name the ceiling: {}",
+            o.stderr
+        );
+        assert!(
+            !o.stderr.contains("panicked"),
+            "must not panic: {}",
+            o.stderr
+        );
+    }
+    // The boundary itself is accepted.
+    let ok = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=ok",
+        "--ttl-secs",
+        "3153600000",
+        "--out-dir",
+        d.join("edge").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ok.code, 0,
+        "the ceiling itself must be accepted: {}",
+        ok.stderr
+    );
+}
+
+#[test]
 fn inspect_prints_json_with_subject_issuer_and_serial() {
     let d = tmp("inspect");
     let (k, c) = root(&d, "CN=issuer,O=Celestia");
