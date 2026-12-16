@@ -1112,6 +1112,7 @@ fn a_san_that_is_not_a_dns_name_is_refused() {
         // may not begin or end with a hyphen.
         &format!("{}.example", "a".repeat(64)),
         "trailing-hyphen-.internal",
+        "-leading.example.com",
     ] {
         let r = issue(
             &key,
