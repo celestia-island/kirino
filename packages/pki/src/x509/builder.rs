@@ -181,12 +181,28 @@ pub fn issue(
     }
 
     let spki = spki::SubjectPublicKeyInfoOwned::from_key(&req.subject_public_key)?;
+    // Both the offset and the TTL are caller-supplied u64s; a value near
+    // u64::MAX overflows SystemTime, which panics rather than returning.
+    // Checked arithmetic turns that into an error (round-7 review: the CLI
+    // ceiling alone left this library path able to panic).
+    // `Validity::from_now` panics (it does not return) when SystemTime + the
+    // duration overflows, so the span has to be checked before it is called.
+    // RFC 5280 caps notAfter at 9999-12-31; 100 years past now is far below
+    // that and still ample for any leaf.
+    const MAX_SPAN_SECS: u64 = 100 * 365 * 24 * 3600;
+    if req.ttl_secs > MAX_SPAN_SECS || req.not_before_offset_secs > MAX_SPAN_SECS {
+        return Err(Error::SpanOverflow);
+    }
     let validity = if req.not_before_offset_secs == 0 {
-        Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))?
+        Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))
+            .map_err(|_| Error::SpanOverflow)?
     } else {
         let start = std::time::SystemTime::now()
-            + std::time::Duration::from_secs(req.not_before_offset_secs);
-        let end = start + std::time::Duration::from_secs(req.ttl_secs);
+            .checked_add(std::time::Duration::from_secs(req.not_before_offset_secs))
+            .ok_or(Error::SpanOverflow)?;
+        let end = start
+            .checked_add(std::time::Duration::from_secs(req.ttl_secs))
+            .ok_or(Error::SpanOverflow)?;
         Validity::new(start.try_into()?, end.try_into()?)
     };
     let issuer = if req.self_signed {
@@ -219,4 +235,6 @@ pub enum Error {
     Signature(#[from] signature::Error),
     #[error("subject alternative name {0:?} is empty or longer than 253 octets")]
     BadSan(String),
+    #[error("the validity offset and TTL do not fit in a calendar date")]
+    SpanOverflow,
 }

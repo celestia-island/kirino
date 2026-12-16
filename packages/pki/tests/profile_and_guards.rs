@@ -775,3 +775,43 @@ fn an_issuer_without_a_keyusage_extension_is_accepted() {
     verify_chain(&leaf.cert, &ca)
         .expect("an issuer without KeyUsage is unrestricted and must verify");
 }
+
+/// The library must never panic on a caller-supplied span: both the
+/// not_before offset and the TTL are plain u64s in the public request type,
+/// and SystemTime + Duration panics on overflow rather than returning
+/// (round-7 review, S1). Checked arithmetic turns it into SpanOverflow.
+#[test]
+fn an_unrepresentable_validity_span_is_an_error_not_a_panic() {
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=span,O=Celestia").expect("dn");
+    for (offset, ttl) in [
+        (u64::MAX, 3600u64),
+        (0, u64::MAX),
+        (u64::MAX / 2, u64::MAX / 2),
+    ] {
+        let r = issue(
+            &key,
+            &dn,
+            None,
+            &IssueRequest {
+                subject: dn.clone(),
+                subject_public_key: key.verifying_key(),
+                purpose: Purpose::Tls,
+                sans: vec![],
+                ttl_secs: ttl,
+                not_before_offset_secs: offset,
+                serial: SerialNumber::from(71u8),
+                self_signed: true,
+            },
+        );
+        assert!(
+            r.is_err(),
+            "offset={offset} ttl={ttl} must be refused, not panicked"
+        );
+        let msg = format!("{}", r.unwrap_err());
+        assert!(
+            msg.contains("calendar date"),
+            "the error must come from the span check, got: {msg}"
+        );
+    }
+}
