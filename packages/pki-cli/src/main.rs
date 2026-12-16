@@ -118,10 +118,18 @@ fn write_public(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// Non-unix fallback: no mode bit, but still refuse to follow a symlink.
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        bail!("refusing to overwrite {}", path.display());
-    }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+    // The same O_EXCL rule as the unix twin: pre-checking the path and then
+    // writing leaves a window for something to be dropped in between, and on
+    // this platform there is no mode bit to save the key afterwards. Windows
+    // is the only target here and it honours `create_new` (a racer reviewer
+    // flagged the asymmetric fix).
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?
+        .write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(not(unix))]

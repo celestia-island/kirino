@@ -1344,6 +1344,22 @@ fn an_overlong_multi_label_san_is_refused_by_the_whole_name_cap() {
         root.issue_leaf("CN=x", vec![long], None).is_err(),
         "a 255-octet DNS name must be refused by the whole-name cap"
     );
+    // 4 x 63 + 3 dots = 254: one octet over the cap. Anchored separately so
+    // the boundary itself is pinned - loosening the check to `> 254` leaves
+    // the 255 case above green while a 254-octet name gets signed (a racer
+    // reviewer measured exactly that against a mutated binary).
+    let just_over = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(62)
+    );
+    assert_eq!(just_over.len(), 254);
+    assert!(
+        root.issue_leaf("CN=z", vec![just_over], None).is_err(),
+        "a 254-octet DNS name is one octet over the cap and must be refused"
+    );
     // 3 x 63 + 3 dots + 61 = 253 octets: the longest legal name, accepted.
     let at_cap = format!(
         "{}.{}.{}.{}",
