@@ -128,13 +128,13 @@ exceptions = [
 name = "kirino"
 expression = "LicenseRef-sysl-1.0"
 license-files = [
-    { path = "LICENSE", hash = 0x629cea03 },
+    { path = "LICENSE", hash = 0x48ecc7a1 },
 ]
 [[licenses.clarify]]
 name = "kirino-macro"
 expression = "LicenseRef-sysl-1.0"
 license-files = [
-    { path = "../../LICENSE", hash = 0x629cea03 },
+    { path = "../../LICENSE", hash = 0x48ecc7a1 },
 ]
 [[licenses.clarify]]
 name = "yuuka"
@@ -146,7 +146,7 @@ license-files = [
 name = "kirino-session"
 expression = "LicenseRef-sysl-1.0"
 license-files = [
-    { path = "LICENSE", hash = 0x629cea03 },
+    { path = "LICENSE", hash = 0x48ecc7a1 },
 ]
 # The package spec the clarification applies to
 #crate = "ring"
