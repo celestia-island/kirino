@@ -82,6 +82,8 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        // Never follow a symlink out of the output directory.
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     f.write_all(bytes)
@@ -100,7 +102,10 @@ fn main() -> Result<()> {
             // review, S2).
             for name in ["root-key.pem", "root-cert.pem"] {
                 let p = out_dir.join(name);
-                if p.exists() {
+                // symlink_metadata: a dangling symlink must still count as
+                // taken, or the key gets written through it to wherever it
+                // points (round-3 review).
+                if std::fs::symlink_metadata(&p).is_ok() {
                     bail!(
                         "refusing to overwrite {} — pick another --out-dir",
                         p.display()
@@ -139,6 +144,15 @@ fn main() -> Result<()> {
             match out_dir {
                 Some(dir) => {
                     fs::create_dir_all(&dir)?;
+                    for name in ["leaf-cert.pem", "leaf-key.pem"] {
+                        let p = dir.join(name);
+                        if std::fs::symlink_metadata(&p).is_ok() {
+                            bail!(
+                                "refusing to overwrite {} — pick another --out-dir",
+                                p.display()
+                            );
+                        }
+                    }
                     fs::write(dir.join("leaf-cert.pem"), &leaf_pem)?;
                     let leaf_key_pem = leaf.key.to_pkcs8_pem()?;
                     write_private(&dir.join("leaf-key.pem"), leaf_key_pem.as_bytes())?;

@@ -413,3 +413,94 @@ fn an_issuer_outside_its_window_is_refused() {
         Err(VerificationError::IssuerExpired)
     ));
 }
+
+/// Pin the issuer KeyUsage guard on its own. The public API cannot issue a
+/// CA:TRUE certificate whose KeyUsage lacks keyCertSign, so build one by
+/// flipping that bit in a real root's DER: the CA flag stays, the permission
+/// to sign goes, and only IssuerCannotSign can refuse it.
+#[test]
+fn an_issuer_with_ca_true_but_no_keycertsign_is_refused() {
+    use der::Decode;
+    use x509_cert::ext::pkix::KeyUsage;
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=ca-no-sign,O=Celestia").expect("dn");
+    let ca = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Ca,
+            sans: vec![],
+            ttl_secs: 86400,
+            serial: SerialNumber::from(31u8),
+            self_signed: true,
+        },
+    )
+    .expect("ca");
+    // Sanity: the real root does carry keyCertSign and verifies as an issuer.
+    let (_c, ku) = ca
+        .cert
+        .tbs_certificate()
+        .get_extension::<KeyUsage>()
+        .expect("decodable")
+        .expect("KU");
+    assert!(ku.0.contains(KeyUsages::KeyCertSign));
+
+    // Re-encode the TBS with KeyUsage's keyCertSign bit cleared. KeyUsage is
+    // a BIT STRING; bit 5 is keyCertSign (RFC 5280 §4.2.1.3), i.e. bit index 5
+    // in the first octet = mask 0x04 (bit 0 is MSB). The DER is
+    // 03 03 07 <unused> <bits>  — find the pattern and clear it.
+    let der = ca.der.clone();
+    // Locate the KeyUsage extension value: the BIT STRING for a root CA is
+    // DigitalSignature|KeyCertSign|CRLSign when emitted by our profile, i.e.
+    // bits 0,5,6 = 0x84 with 1 unused bit → 03 02 01 84 (or 03 03 07 .. for
+    // DigitalSignature). Scan for the 03 02 01 84 shape and clear 0x04.
+    let mut patched = der.clone();
+    let mut hits = 0;
+    for i in 0..patched.len().saturating_sub(3) {
+        if patched[i] == 0x03
+            && patched[i + 1] == 0x02
+            && patched[i + 2] == 0x01
+            && patched[i + 3] & 0x04 != 0
+        {
+            patched[i + 3] &= !0x04;
+            hits += 1;
+        }
+    }
+    assert!(
+        hits >= 1,
+        "expected a KeyUsage BIT STRING with keyCertSign set"
+    );
+    // The signature no longer matches the TBS; the guard under test runs
+    // BEFORE signature verification, so the refusal must name KeyUsage.
+    let forged = x509_cert::Certificate::from_der(&patched).expect("re-parse");
+    let leaf_key = SigningKey::generate(KeyType::P256);
+    let leaf = issue(
+        &key,
+        &dn,
+        ca.cert
+            .tbs_certificate()
+            .get_extension::<SubjectKeyIdentifier>()
+            .ok()
+            .flatten()
+            .map(|(_c, ski)| ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under-no-sign,O=Celestia").expect("dn"),
+            subject_public_key: leaf_key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 86400,
+            serial: SerialNumber::from(32u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+    let r = verify_chain(&leaf.cert, &forged);
+    assert!(
+        matches!(r, Err(VerificationError::IssuerCannotSign)),
+        "expected IssuerCannotSign, got {r:?}"
+    );
+}

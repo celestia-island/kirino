@@ -107,6 +107,31 @@ fn root_refuses_to_overwrite_an_existing_root() {
     assert!(cert.contains("-----BEGIN CERTIFICATE-----"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_in_the_out_dir_is_not_followed() {
+    // round-3 review: the overwrite guard used follows symlinks, so a
+    // dangling root-key.pem could aim the private key anywhere. It must be
+    // refused, and nothing may appear where the link points.
+    let d = tmp("symlink");
+    fs::create_dir_all(&d).expect("dir");
+    let elsewhere = d.join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    std::os::unix::fs::symlink(elsewhere.join("PWNED.pem"), d.join("root-key.pem"))
+        .expect("symlink");
+    let o = run(&["root", "--cn", "CN=x", "--out-dir", d.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "a dangling symlink must still count as taken");
+    assert!(
+        o.stderr.contains("refusing to overwrite"),
+        "stderr: {}",
+        o.stderr
+    );
+    assert!(
+        !elsewhere.join("PWNED.pem").exists(),
+        "nothing may be written through the link"
+    );
+}
+
 #[test]
 fn issue_then_verify_ok_then_verify_against_another_root_fails() {
     let d = tmp("issue");
