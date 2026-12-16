@@ -86,7 +86,6 @@ impl Issuer {
     }
 
     /// Load an existing root from its PKCS#8 PEM and certificate PEM.
-    /// Load an existing root from its PKCS#8 PEM and certificate PEM.
     ///
     /// The key must be the one the certificate names: a mismatched pair
     /// would issue leaves that name one issuer and carry another's signature,
@@ -116,6 +115,20 @@ impl Issuer {
     ) -> Result<IssuedLeaf, Error> {
         let leaf_key = SigningKey::generate(self.key.key_type());
         let cert = self.issue_leaf_for(subject, sans, ttl, leaf_key.verifying_key())?;
+        // Invariant: the returned key is the one the certificate names,
+        // checked here so no caller can hand out an unusable pair (round-4
+        // review; the CLI test pins the behaviour, this makes it a library
+        // guarantee).
+        let cert_spki = cert
+            .cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()?;
+        let key_spki =
+            spki::SubjectPublicKeyInfoOwned::from_key(&leaf_key.verifying_key())?.to_der()?;
+        if cert_spki != key_spki {
+            return Err(Error::KeyCertMismatch);
+        }
         Ok(IssuedLeaf {
             cert,
             key: leaf_key,

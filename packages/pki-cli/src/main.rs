@@ -79,6 +79,7 @@ impl From<Curve> for KeyType {
 }
 
 /// Write a private key so only the owner can read it, regardless of umask.
+#[cfg(unix)]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
@@ -92,6 +93,15 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+/// Non-unix fallback: no mode bit, but still refuse to follow a symlink.
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        bail!("refusing to overwrite {}", path.display());
+    }
+    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 fn main() -> Result<()> {

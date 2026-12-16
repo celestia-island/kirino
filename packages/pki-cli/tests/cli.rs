@@ -189,6 +189,8 @@ fn issue_then_verify_ok_then_verify_against_another_root_fails() {
     assert!(bad.stderr.contains("FAILED"), "stderr: {}", bad.stderr);
 }
 
+#[cfg(unix)]
+#[cfg(unix)]
 #[test]
 fn issue_refuses_to_overwrite_or_follow_a_symlink_in_its_out_dir() {
     // round-4 review: the issue path's overwrite/symlink guard had no test.
