@@ -968,7 +968,13 @@ def render_use_block(prefix: List[str], statements: List[Statement], suffix: Lis
                 continue
             append_blank_line(new_lines)
             new_lines.extend(stmt.lines)
-        new_lines.extend(suffix)
+    # The suffix is everything after the import region: every function, struct
+    # and impl of the file. It is written by BOTH branches — it was once indented
+    # into the else alone, which silently truncated every mod-first file (lib.rs,
+    # mod.rs, main.rs) to its imports as soon as one grouping deviated, and the
+    # truncated file still passed --check (a closing-round reviewer measured a
+    # real 1047-line file dropping to 37).
+    new_lines.extend(suffix)
     if new_lines and not new_lines[-1].endswith("\n"):
         new_lines[-1] += "\n"
     return new_lines
@@ -978,10 +984,16 @@ def _mod_is_inline(stmt_lines: List[str]) -> bool:
     """True when a collected `mod` statement is a block, not a declaration.
 
     A declaration is `mod x;`. A block is `mod x { ... }` and carries its body in
-    `stmt_lines`; only the braces in the collected lines decide.
+    `stmt_lines`. Only a REAL brace decides — the lexer, not a substring test, so
+    a `mod x; /* { */` comment cannot pass a declaration off as a block.
     """
-    code = "".join(strip_line_comments(l) for l in stmt_lines if not ATTR_RE.match(l))
-    return "{" in code
+    lexer = _RustLexer()
+    for line in stmt_lines:
+        if ATTR_RE.match(line):
+            continue
+        if lexer.brace_balance(line) > 0:
+            return True
+    return False
 
 
 @dataclass
@@ -1568,6 +1580,32 @@ def test_grouping_semantics() -> bool:
                               and text.index("use std::{collections::HashMap, fmt};")
                               < text.index("mod tests {"))
             literal.unlink()
+
+        # (j) The suffix must survive a rewrite. Everything after the import
+        # region — every function, struct and impl — is written back by BOTH
+        # renderer branches. It was once indented into the else branch alone,
+        # which truncated every mod-first file to its imports as soon as one
+        # grouping deviated (a reviewer measured a real 1047-line file dropping
+        # to 37), and the truncated file still passed --check. Both a plain
+        # mod-first file and a non-mod-first file are checked, on an input that
+        # DOES deviate so the rewrite really runs.
+        for name in ("lib.rs", "plain.rs"):
+            suffix_fixture = (
+                "//! plain" + chr(10) +
+                "use std::fmt;" + chr(10) +
+                "use std::io;" + chr(10) + chr(10) +
+                "pub struct S { pub a: u8 }" + chr(10) + chr(10) +
+                "pub fn g() -> fmt::Result { let _ = io::stdin(); Ok(()) }" + chr(10))
+            survivor = _write_fixture(root, name, suffix_fixture)
+            code, output = _run_script(root, "--check")
+            deviates = code == 1 and f"src/{name}:" in output
+            code, _ = _run_script(root)
+            text = survivor.read_text(encoding="utf-8")
+            passed &= _report(f"(j) {name}: the rewrite really ran (input deviates)", deviates)
+            passed &= _report(f"(j) {name}: every item after the imports survives",
+                              "pub struct S" in text and "pub fn g()" in text
+                              and "Ok(())" in text and _rustc_brace_balance(text) == 0)
+            survivor.unlink()
 
         # (i) The triggering shape: module BEFORE two mergeable root uses. Here a
         # mis-counted brace is fatal, so the root `use std::fmt` must survive as
