@@ -384,8 +384,21 @@ def collect_statement(lines: List[str], idx: int) -> Tuple[Optional[Statement], 
         attr_lines = sum(1 for attr in attrs)
         return Statement("use", stmt_lines, use_stmt, idx + attr_lines + 1), cur
     if MOD_RE.match(line):
+        # A `mod x { ... }` declaration OWNS its body. Collecting only the
+        # header line left every `use` inside the module (typically the test
+        # module) to be read as a top-level import of the file, and the
+        # mod-first renderer then hoisted the module above the root `pub use`,
+        # merging a root `use std::fmt` with a `use` from inside `mod tests`.
+        # The result compiled nothing: the public items below lost their
+        # imports and the test module gained the file's own. Walk the brace
+        # balance so the whole block is one statement that stays where it is.
         stmt_lines = attrs + [line]
         cur += 1
+        balance = code_brace_balance(line)
+        while balance > 0 and cur < len(lines):
+            stmt_lines.append(lines[cur])
+            balance += code_brace_balance(lines[cur])
+            cur += 1
         attr_lines = sum(1 for attr in attrs)
         return Statement("mod", stmt_lines, None, idx + attr_lines + 1), cur
     return None, idx
@@ -1170,6 +1183,36 @@ use crate::module::Thing;
 
 """
 
+# A root-level file whose import region contains an inline module with its own
+# `use`. The root `use std::fmt` is consumed by `pub fn f`, so moving it into
+# the module breaks the build; the module's `use` is test-only and must not
+# leak to the root. Already canonical, so the script must leave it untouched.
+MOD_BLOCK_FIXTURE = """\
+//! Fixture module with an inline test module between its uses.
+
+use std::fmt;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    #[test]
+    fn works() {
+        let _m: HashMap<u8, u8> = HashMap::new();
+    }
+}
+
+pub use crate::inner::Thing;
+
+mod inner {
+    pub struct Thing;
+}
+
+pub fn f() -> fmt::Result {
+    Ok(())
+}
+"""
+
 
 def _write_fixture(root: Path, name: str, text: str) -> Path:
     path = root / "src" / name
@@ -1272,6 +1315,26 @@ def test_grouping_semantics() -> bool:
         passed &= _report("(f) unknown flag exits 2", code == 2, f"exit {code}")
         code, _ = _run_script(root, "--check", "--test")
         passed &= _report("(f) --check with --test exits 2", code == 2, f"exit {code}")
+
+        # (g) A `mod x { ... }` block owns its body. Before this case the module
+        # header was collected alone, so every `use` INSIDE the (test) module was
+        # read as a top-level import of the file, and the mod-first renderer then
+        # hoisted the module above the root `pub use` and merged a root `use` with
+        # one from inside the module - output that no longer compiles. The module
+        # must stay one statement, every `use` must stay in its own scope, and a
+        # file that is already correctly grouped must be left byte-identical.
+        scoped = _write_fixture(root, "lib.rs", MOD_BLOCK_FIXTURE)
+        before = hashlib.sha256(scoped.read_bytes()).hexdigest()
+        code, output = _run_script(root, "--check")
+        passed &= _report("(g) a mod block with a use inside passes --check",
+                          code == 0 and "src/lib.rs:" not in output, f"exit {code}")
+        code, _ = _run_script(root)
+        after = scoped.read_text(encoding="utf-8")
+        passed &= _report("(g) the root use is not moved into the module",
+                          MOD_BLOCK_FIXTURE in after)
+        passed &= _report("(g) a converged file is left byte-identical",
+                          hashlib.sha256(scoped.read_bytes()).hexdigest() == before)
+        scoped.unlink()
 
     print("\nAll grouping tests PASSED!" if passed else "\nSome grouping tests FAILED!")
     print("=" * 80 + "\n")
