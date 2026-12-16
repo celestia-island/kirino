@@ -175,7 +175,11 @@ pub fn issue(
     // to produce a `DNS:` entry no implementation can match, and an
     // over-long one only failed deep inside the encoder.
     for san in &req.sans {
-        if san.is_empty() || san.len() > 253 {
+        let ok_chars = san
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-');
+        let ok_labels = san.split('.').all(|label| !label.is_empty());
+        if !ok_chars || !ok_labels || san.len() > 253 {
             return Err(Error::BadSan(san.clone()));
         }
     }
@@ -233,7 +237,7 @@ pub enum Error {
     Builder(#[from] x509_cert::builder::Error),
     #[error(transparent)]
     Signature(#[from] signature::Error),
-    #[error("subject alternative name {0:?} is empty or longer than 253 octets")]
+    #[error("subject alternative name {0:?} is empty, over 253 octets, or not a valid DNS name (LDH, non-empty labels)")]
     BadSan(String),
     #[error("the validity offset and TTL do not fit in a calendar date")]
     SpanOverflow,

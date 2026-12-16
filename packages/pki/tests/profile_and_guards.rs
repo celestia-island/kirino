@@ -1090,3 +1090,62 @@ fn a_malformed_issuer_ski_is_refused() {
         "the error must name the malformed SKI"
     );
 }
+
+/// Round-10 review: the SAN check was only "non-empty and <=253", so a NUL
+/// byte was silently truncated to its prefix (`evil\0.example.com` produced
+/// `DNS:evil`), spaces were passed through, and a bare dot issued. Every one
+/// of those is a certificate that matches nothing, signed without error.
+#[test]
+fn a_san_that_is_not_a_dns_name_is_refused() {
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=bad-san,O=Celestia").expect("dn");
+    for san in [
+        "evil\0.example.com",    // NUL: consumers truncate at it
+        "exa mple.com",          // space
+        "a..b",                  // empty label
+        "a.",                    // trailing dot (empty label)
+        ".a",                    // leading dot (empty label)
+        "naive.example\u{00e9}", // non-ASCII (IA5 violation)
+    ] {
+        let r = issue(
+            &key,
+            &dn,
+            None,
+            &IssueRequest {
+                subject: dn.clone(),
+                subject_public_key: key.verifying_key(),
+                purpose: Purpose::Tls,
+                sans: vec![san.to_string()],
+                ttl_secs: 3600,
+                not_before_offset_secs: 0,
+                serial: SerialNumber::from(101u8),
+                self_signed: true,
+            },
+        );
+        let msg = match r {
+            Err(e) => format!("{e}"),
+            Ok(_) => panic!("SAN {san:?} must be refused"),
+        };
+        assert!(
+            msg.contains("not a valid DNS name"),
+            "SAN {san:?} must be refused as a non-DNS name, got: {msg}"
+        );
+    }
+    // And the LDH alphabet itself still issues.
+    let ok = issue(
+        &key,
+        &dn,
+        None,
+        &IssueRequest {
+            subject: dn.clone(),
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec!["node-1.internal".to_string()],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(102u8),
+            self_signed: true,
+        },
+    );
+    assert!(ok.is_ok(), "a plain LDH name must still be accepted");
+}
