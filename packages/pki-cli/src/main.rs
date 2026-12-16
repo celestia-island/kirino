@@ -5,10 +5,11 @@
 //!   kirino-pki inspect <cert.pem>
 //!   kirino-pki verify --leaf <cert.pem> --root <cert.pem>
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::{
     fs::{self, OpenOptions},
     io::Write as _,
-    os::unix::fs::OpenOptionsExt as _,
     path::PathBuf,
 };
 
@@ -46,9 +47,11 @@ enum Cmd {
         sans: Vec<String>,
         #[arg(long)]
         ttl_secs: Option<u64>,
-        /// Write the leaf key + cert here (prints to stdout when omitted).
+        /// Write the leaf key + cert here. Required: a certificate without
+        /// its private key is unusable, and printing a key to stdout would
+        /// leak it into logs.
         #[arg(long)]
-        out_dir: Option<PathBuf>,
+        out_dir: PathBuf,
     },
     /// Print a certificate's subject, issuer, validity and serial as JSON.
     Inspect { cert: PathBuf },
@@ -141,29 +144,24 @@ fn main() -> Result<()> {
             let ttl = ttl_secs.map(std::time::Duration::from_secs);
             let leaf = root.issue_leaf(&cn, sans, ttl)?;
             let leaf_pem = leaf.cert.to_pem()?;
-            match out_dir {
-                Some(dir) => {
-                    fs::create_dir_all(&dir)?;
-                    for name in ["leaf-cert.pem", "leaf-key.pem"] {
-                        let p = dir.join(name);
-                        if std::fs::symlink_metadata(&p).is_ok() {
-                            bail!(
-                                "refusing to overwrite {} — pick another --out-dir",
-                                p.display()
-                            );
-                        }
-                    }
-                    fs::write(dir.join("leaf-cert.pem"), &leaf_pem)?;
-                    let leaf_key_pem = leaf.key.to_pkcs8_pem()?;
-                    write_private(&dir.join("leaf-key.pem"), leaf_key_pem.as_bytes())?;
-                    eprintln!(
-                        "wrote {} and {}",
-                        dir.join("leaf-cert.pem").display(),
-                        dir.join("leaf-key.pem").display()
+            fs::create_dir_all(&out_dir)?;
+            for name in ["leaf-cert.pem", "leaf-key.pem"] {
+                let p = out_dir.join(name);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    bail!(
+                        "refusing to overwrite {} — pick another --out-dir",
+                        p.display()
                     );
                 }
-                None => print!("{leaf_pem}"),
             }
+            fs::write(out_dir.join("leaf-cert.pem"), &leaf_pem)?;
+            let leaf_key_pem = leaf.key.to_pkcs8_pem()?;
+            write_private(&out_dir.join("leaf-key.pem"), leaf_key_pem.as_bytes())?;
+            eprintln!(
+                "wrote {} and {}",
+                out_dir.join("leaf-cert.pem").display(),
+                out_dir.join("leaf-key.pem").display()
+            );
             Ok(())
         }
         Cmd::Inspect { cert } => {

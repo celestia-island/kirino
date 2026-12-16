@@ -79,6 +79,7 @@ fn a_self_signed_non_ca_is_refused_by_the_ca_check() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 3600,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(7u8),
             self_signed: true,
         },
@@ -220,6 +221,7 @@ fn an_issuer_without_keycertsign_is_refused() {
             purpose: Purpose::Ca,
             sans: vec![],
             ttl_secs: 3600,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(9u8),
             self_signed: true,
         },
@@ -242,6 +244,7 @@ fn an_issuer_without_keycertsign_is_refused() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 3600,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(10u8),
             self_signed: false,
         },
@@ -261,6 +264,7 @@ fn an_issuer_without_keycertsign_is_refused() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 3600,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(11u8),
             self_signed: true,
         },
@@ -288,6 +292,7 @@ fn an_expired_issuer_is_refused() {
             purpose: Purpose::Ca,
             sans: vec![],
             ttl_secs: 0,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(12u8),
             self_signed: true,
         },
@@ -310,6 +315,7 @@ fn an_expired_issuer_is_refused() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 86400,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(13u8),
             self_signed: false,
         },
@@ -375,6 +381,7 @@ fn an_issuer_outside_its_window_is_refused() {
             purpose: Purpose::Ca,
             sans: vec![],
             ttl_secs: 0,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(21u8),
             self_signed: true,
         },
@@ -403,6 +410,7 @@ fn an_issuer_outside_its_window_is_refused() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 86400,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(22u8),
             self_signed: false,
         },
@@ -411,6 +419,49 @@ fn an_issuer_outside_its_window_is_refused() {
     assert!(matches!(
         verify_chain_at(&under.cert, &stale.cert, later),
         Err(VerificationError::IssuerExpired)
+    ));
+}
+
+/// Pin the LEAF's own NotYetValid guard. Every earlier test that drove the
+/// clock backwards hit the issuer's guard first (the root predates its
+/// leaves). A leaf issued with a future not_before reaches the leaf guard.
+#[test]
+fn a_leaf_that_is_not_yet_valid_is_refused() {
+    let root = Issuer::new_root("CN=future,O=Celestia", KeyType::P256).expect("root");
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=early,O=Celestia").expect("dn");
+    let issuer_dn =
+        DistinguishedName::from(root.certificate().cert.tbs_certificate().subject().clone());
+    let leaf = issue(
+        root.key(),
+        &issuer_dn,
+        root.certificate()
+            .cert
+            .tbs_certificate()
+            .get_extension::<SubjectKeyIdentifier>()
+            .ok()
+            .flatten()
+            .map(|(_c, ski)| ski.0.clone()),
+        &IssueRequest {
+            subject: dn,
+            subject_public_key: key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 3600,
+            not_before_offset_secs: 3600,
+            serial: SerialNumber::from(41u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+    let now = x509_cert::time::Time::now()
+        .expect("now")
+        .to_unix_duration();
+    // Right now the root is valid and the leaf has not started: only the
+    // leaf's NotYetValid guard can refuse it.
+    assert!(matches!(
+        verify_chain_at(&leaf.cert, &root.certificate().cert, now),
+        Err(VerificationError::NotYetValid)
     ));
 }
 
@@ -435,6 +486,7 @@ fn an_issuer_with_ca_true_but_no_keycertsign_is_refused() {
             purpose: Purpose::Ca,
             sans: vec![],
             ttl_secs: 86400,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(31u8),
             self_signed: true,
         },
@@ -493,6 +545,7 @@ fn an_issuer_with_ca_true_but_no_keycertsign_is_refused() {
             purpose: Purpose::Tls,
             sans: vec![],
             ttl_secs: 86400,
+            not_before_offset_secs: 0,
             serial: SerialNumber::from(32u8),
             self_signed: false,
         },

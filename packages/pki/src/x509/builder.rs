@@ -65,6 +65,9 @@ pub struct IssueRequest {
     pub sans: Vec<String>,
     /// Validity in seconds.
     pub ttl_secs: u64,
+    /// Delay before the certificate becomes valid, in seconds (0 = now).
+    /// Lets tests build a leaf whose own NotYetValid guard is reachable.
+    pub not_before_offset_secs: u64,
     /// Serial number; the caller owns allocation (see ca::Issuer).
     pub serial: SerialNumber,
     /// Self-signed root: the issuer field equals the subject.
@@ -178,7 +181,14 @@ pub fn issue(
     }
 
     let spki = spki::SubjectPublicKeyInfoOwned::from_key(&req.subject_public_key)?;
-    let validity = Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))?;
+    let validity = if req.not_before_offset_secs == 0 {
+        Validity::from_now(std::time::Duration::from_secs(req.ttl_secs))?
+    } else {
+        let start = std::time::SystemTime::now()
+            + std::time::Duration::from_secs(req.not_before_offset_secs);
+        let end = start + std::time::Duration::from_secs(req.ttl_secs);
+        Validity::new(start.try_into()?, end.try_into()?)
+    };
     let issuer = if req.self_signed {
         req.subject.as_name().clone()
     } else {

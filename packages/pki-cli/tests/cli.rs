@@ -190,9 +190,13 @@ fn issue_then_verify_ok_then_verify_against_another_root_fails() {
 }
 
 #[test]
-fn issue_prints_pem_to_stdout_when_no_out_dir() {
-    let d = tmp("stdout");
-    let (k, c) = root(&d, "CN=issuer,O=Celestia");
+fn issue_refuses_to_overwrite_or_follow_a_symlink_in_its_out_dir() {
+    // round-4 review: the issue path's overwrite/symlink guard had no test.
+    let d = tmp("issue-guard");
+    let (k, c) = root(&d, "CN=g");
+    let out = d.join("leaf");
+    fs::create_dir_all(&out).expect("out");
+    std::os::unix::fs::symlink(d.join("PWNED-key.pem"), out.join("leaf-key.pem")).expect("symlink");
     let o = run(&[
         "issue",
         "--root-key",
@@ -200,13 +204,60 @@ fn issue_prints_pem_to_stdout_when_no_out_dir() {
         "--root-cert",
         c.to_str().unwrap(),
         "--cn",
-        "CN=stdout.internal",
+        "CN=x",
+        "--out-dir",
+        out.to_str().unwrap(),
     ]);
-    assert_eq!(o.code, 0);
+    assert_eq!(o.code, 1, "a dangling symlink in --out-dir must be refused");
     assert!(
-        o.stdout.contains("-----BEGIN CERTIFICATE-----"),
-        "stdout: {}",
-        o.stdout
+        o.stderr.contains("refusing to overwrite"),
+        "stderr: {}",
+        o.stderr
+    );
+    assert!(
+        !d.join("PWNED-key.pem").exists(),
+        "nothing may be written through the link"
+    );
+}
+
+#[test]
+fn the_leaf_key_written_by_issue_matches_the_certificate() {
+    // round-4 review: the returned key had no test binding it to the cert.
+    let d = tmp("pair");
+    let (k, c) = root(&d, "CN=p");
+    let out = d.join("leaf");
+    run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=pair.internal",
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
+    let key_pem = fs::read_to_string(out.join("leaf-key.pem")).expect("leaf key");
+    let cert_pem = fs::read_to_string(out.join("leaf-cert.pem")).expect("leaf cert");
+    use der::Encode as _;
+    use spki::EncodePublicKey as _;
+    // Derive the verifying key from the PEM and compare it to the cert's SPKI.
+    let key = kirino_pki::SigningKey::from_pkcs8_pem(&key_pem).expect("load key");
+    let cert = kirino_pki::x509::verify::parse_cert(cert_pem.as_bytes()).expect("parse cert");
+    let cert_spki = cert
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .expect("spki");
+    let key_spki = key
+        .verifying_key()
+        .to_public_key_der()
+        .expect("spki")
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        cert_spki, key_spki,
+        "leaf-key.pem must be the key leaf-cert.pem names"
     );
 }
 
@@ -250,6 +301,8 @@ fn a_mismatched_key_and_cert_are_refused_at_load() {
         cb.to_str().unwrap(),
         "--cn",
         "CN=x",
+        "--out-dir",
+        d.join("leaf").to_str().unwrap(),
     ]);
     assert_eq!(o.code, 1, "a mismatched key/cert pair must be refused");
     assert!(o.stderr.contains("does not match"), "stderr: {}", o.stderr);
