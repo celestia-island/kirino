@@ -22,6 +22,8 @@ members = [
     "packages/config",
     "packages/envelope",
     "packages/crypto",
+    "packages/pki",
+    "packages/pki-cli",
 ]
 
 [workspace.package]
