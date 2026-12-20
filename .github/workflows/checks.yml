@@ -4,9 +4,12 @@ on:
   workflow_dispatch:
   workflow_call: {}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# concurrency lives in the CALLERS, never here (ci-ops skill, 2026-10-02
+# chest #1307): a reusable callee's top-level `concurrency` is evaluated in
+# the caller's context — `${{ github.workflow }}-${{ github.ref }}` collides
+# with the caller run's own group string and `cancel-in-progress` kills the
+# holder at birth. No local caller uses this file today; the rule still
+# applies to any caller that does.
 
 env:
   CARGO_TERM_COLOR: always
