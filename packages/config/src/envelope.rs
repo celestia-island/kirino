@@ -65,14 +65,21 @@ fn map_error(key: &str, error: EnvelopeError) -> ConfigError {
             path: std::path::PathBuf::from(key),
             source: std::io::Error::other("sealed value could not be read"),
         },
-        // `EnvelopeError` is `#[non_exhaustive]`: a later variant must be able
-        // to reach this crate as a patch, so this match cannot enumerate the
-        // enum and instead takes the same value-free `Decrypt` the
-        // tamper/encoding arms take. Refusing to name the cause is the
-        // conservative default for an error this crate did not define — it
-        // can lose detail, never leak an oracle. A variant that deserves its
-        // own mapping gets one when someone needs the distinction, and this
-        // arm remains correct until then.
+        // `EnvelopeError` is `#[non_exhaustive]` in the workspace envelope (a
+        // later variant must be able to reach this crate as a patch), so this
+        // match cannot enumerate the enum and instead takes the same
+        // value-free `Decrypt` the tamper/encoding arms take. Refusing to name
+        // the cause is the conservative default for an error this crate did
+        // not define — it can lose detail, never leak an oracle. A variant that
+        // deserves its own mapping gets one when someone needs the distinction,
+        // and this arm remains correct until then.
+        //
+        // The attribute is load-bearing: the crate is also built standalone,
+        // against the PUBLISHED kirino-envelope 0.10.0, whose EnvelopeError
+        // does NOT carry `#[non_exhaustive]` yet (that attribute landed in the
+        // workspace after that release). Without the allow the packaging build
+        // treats this arm as unreachable and `-D warnings` fails `cargo publish`.
+        #[allow(unreachable_patterns)]
         _ => ConfigError::Decrypt {
             key: key.to_string(),
         },
