@@ -308,6 +308,9 @@ fn the_envelope_error_maps_to_a_config_error_for_every_variant() {
             // Same allowance as the mapping's arm: against the published
             // kirino-envelope 0.10.0 (no `#[non_exhaustive]` yet) this arm is
             // unreachable, and the packaged test target inherits `-D warnings`.
+            // comment-gate-ok: a toolchain lint allowance, not a behaviour claim — the
+            // arm's mapping is pinned by the law cases above, and the packaged-build
+            // proof lives in the PR body (unpack crate, cargo test vs published envelope).
             #[allow(unreachable_patterns)]
             _ => "future",
         }
