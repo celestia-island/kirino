@@ -305,6 +305,14 @@ fn the_envelope_error_maps_to_a_config_error_for_every_variant() {
             E::Read(_) => "read",
             // Reachable only if a future `EnvelopeError` variant lands; the
             // config mapping already routes it to the value-free `Decrypt`.
+            // Same allowance as the mapping's arm. Against the published
+            // kirino-envelope 0.10.0 (no `#[non_exhaustive]` yet) this arm
+            // never matches, and the packaged test target inherits `-D warnings`,
+            // so the attribute is what lets the tarball's own tests compile.
+            // MUT:law-allow (remove the attribute, unpack the packaged crate and
+            // `cargo test` against the published envelope: the law target does not
+            // compile — unreachable pattern here).
+            #[allow(unreachable_patterns)]
             _ => "future",
         }
     }
