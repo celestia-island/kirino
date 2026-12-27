@@ -95,6 +95,39 @@ pub struct TokenClaims {
     /// [`serde(skip_serializing_if = "Vec::is_empty")`]: https://serde.rs/field-attrs
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amr: Vec<String>,
+    /// Which client this session was minted for — a **public client
+    /// identifier** such as `arona` or `harness:<id>`.
+    ///
+    /// `None` means a first-party interactive login with no client
+    /// attribution: a browser sign-in or an account switch, where the session
+    /// belongs to the person at the keyboard rather than to a client acting on
+    /// their behalf. Consumers must treat it as a missing claim, not as an
+    /// assertion that no client was involved.
+    ///
+    /// # The value domain is the consumer's
+    ///
+    /// This crate carries the string verbatim and never judges it: an empty
+    /// string and a value containing `:` (the `harness:<id>` form carries one)
+    /// both round-trip here, because whether either is legal depends on the
+    /// layer that owns the identifier registry — an OAuth `client_id` on one
+    /// hop, a signed segment in a format that uses `:` as its separator on
+    /// another. A second opinion in this crate could only disagree with that
+    /// layer, so validation belongs to the consumer. A claim is attribution,
+    /// never an authorization: consumers validate before they act on it.
+    ///
+    /// # Wire compatibility
+    ///
+    /// [`serde(default)`] makes a token minted before this field existed
+    /// deserialize to `None`, and
+    /// [`serde(skip_serializing_if = "Option::is_none")`] keeps an absent
+    /// client off the wire entirely — so a first-party session serialises
+    /// byte-for-byte as it did before this field was added, and only a session
+    /// that really came from a client grows the `client_id` key.
+    ///
+    /// [`serde(default)`]: https://serde.rs/field-attrs
+    /// [`serde(skip_serializing_if = "Option::is_none")`]: https://serde.rs/field-attrs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 /// The most `amr` entries a session token carries. A factor journey names at
@@ -131,6 +164,7 @@ impl TokenClaims {
             permissions: Vec::new(),
             aud: None,
             amr: Vec::new(),
+            client_id: None,
         }
     }
 
@@ -201,6 +235,17 @@ impl TokenClaims {
         } else {
             amr
         };
+        self
+    }
+
+    /// Record which client this session was minted for, as the `client_id`
+    /// claim.
+    ///
+    /// The value is carried verbatim — see the field docs on
+    /// [`Self::client_id`] for why this crate does not validate it, and what
+    /// an absent client means.
+    pub fn with_client(mut self, client_id: impl Into<String>) -> Self {
+        self.client_id = Some(client_id.into());
         self
     }
 
@@ -387,5 +432,110 @@ mod tests {
         let json = serde_json::to_string(&machine).unwrap();
         assert!(json.contains(r#""amr":["client_credentials"]"#), "{json}");
         assert_ne!(machine.amr(), legacy.amr());
+    }
+
+    /// MUT:client-absent-claim — a token minted before this claim existed
+    /// (no `client_id` key at all) still deserializes, and lands on
+    /// `None`. Absence is not an assertion that no client was involved; it
+    /// is a first-party session that carries no attribution.
+    #[test]
+    fn a_legacy_token_without_client_id_deserializes_to_none() {
+        let legacy = r#"{
+            "sub": "00000000-0000-0000-0000-000000000000",
+            "username": "alice",
+            "token_type": "access",
+            "iat": 1,
+            "exp": 2,
+            "iss": "kirino",
+            "jti": "legacy-1"
+        }"#;
+        let claims: TokenClaims = serde_json::from_str(legacy).expect("a legacy token must parse");
+        assert_eq!(
+            claims.client_id, None,
+            "absence is a first-party session, not a client"
+        );
+    }
+
+    /// MUT:client-none-bytes — an unattributed session serialises to exactly
+    /// the bytes it did before the claim existed.
+    ///
+    /// `PRE_CHANGE` is a **literal copy of the pre-change serialisation**,
+    /// not a value computed here: every optional claim is absent, so the
+    /// pre-change writer emitted the seven always-present fields in
+    /// declaration order and stopped there. Deserialising that string and
+    /// serialising it back must therefore be an identity — any key the new
+    /// field adds (`"client_id":null`) is a wire change, and a key it
+    /// reorders is one too.
+    ///
+    /// The test deliberately names no `client_id` API: it is the same
+    /// assertion the pre-change tree can run, which is what makes it a
+    /// statement about *those* bytes rather than about this test's own
+    /// round-trip.
+    #[test]
+    fn an_unattributed_session_serializes_to_the_pre_change_bytes() {
+        const PRE_CHANGE: &str = r#"{"sub":"4e2f1c9a-8b7d-4f3e-9a2b-1c5d6e7f8a9b","username":"alice","token_type":"access","iat":1700000000,"exp":1700003600,"iss":"kirino","jti":"legacy-1"}"#;
+        let claims: TokenClaims =
+            serde_json::from_str(PRE_CHANGE).expect("the pre-change bytes must parse");
+        let json = serde_json::to_string(&claims).expect("serialize");
+        assert_eq!(
+            json, PRE_CHANGE,
+            "an absent client must not change a single byte"
+        );
+    }
+
+    /// MUT:client-none-omitted — a session minted with no client carries no
+    /// `client_id` key at all.
+    ///
+    /// `new()` is where every issuer starts, so its default is the claim's
+    /// default: a hand-built or refreshed claim set must not grow an
+    /// unattributed key by accident.
+    #[test]
+    fn a_new_session_carries_no_client_key() {
+        let claims = base();
+        assert_eq!(claims.client_id, None, "new() starts unattributed");
+        let json = serde_json::to_string(&claims).unwrap();
+        assert!(
+            !json.contains("client_id"),
+            "an unattributed session must not grow the key: {json}"
+        );
+    }
+
+    /// MUT:client-value-unjudged — the crate carries whatever string it is
+    /// given, and `Some("")` stays distinguishable from `None`.
+    ///
+    /// Whether an empty value or one containing `:` is legal belongs to the
+    /// layer that owns the identifier registry, so this crate must not
+    /// collapse `Some("")` into "no client" on the way out: that judgement
+    /// would be invisible to the consumer and unarguable by it.
+    #[test]
+    fn an_empty_or_colon_bearing_client_is_carried_without_judgement() {
+        for value in ["", "x:y"] {
+            let claims = base().with_client(value);
+            assert_eq!(claims.client_id.as_deref(), Some(value));
+            let json = serde_json::to_string(&claims).unwrap();
+            assert!(
+                json.contains(r#""client_id":""#),
+                "a stated client must reach the wire even when it looks empty: {json}"
+            );
+            let back: TokenClaims = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.client_id.as_deref(), Some(value), "{json}");
+        }
+    }
+
+    /// MUT:client-round-trip — a client that a real issuer names survives a
+    /// serialize/deserialize cycle intact, including the family's
+    /// `harness:<id>` form whose `:` is a separator elsewhere.
+    #[test]
+    fn a_client_id_round_trips() {
+        let claims = base().with_client("harness:01J9Z6Q0X2");
+        let json = serde_json::to_string(&claims).unwrap();
+        let back: TokenClaims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.client_id.as_deref(), Some("harness:01J9Z6Q0X2"));
+
+        // A plain public identifier is the ordinary case, not the exotic one.
+        let claims = base().with_client("arona");
+        let back: TokenClaims =
+            serde_json::from_str(&serde_json::to_string(&claims).unwrap()).unwrap();
+        assert_eq!(back.client_id.as_deref(), Some("arona"));
     }
 }
