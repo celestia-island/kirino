@@ -130,6 +130,9 @@ mod tests {
             // refreshed pair inherits the presented token's `amr`, and
             // `manager::tests` pins that separately.
             amr: Vec::new(),
+            // Likewise no client: this fixture predates the attribution
+            // dimension and exists to be refused for its clock alone.
+            client_id: None,
         };
         let token = manager.sign(&claims).expect("sign an expired token");
         let err = rotate(&manager, &revocations, &token)
