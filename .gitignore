@@ -18,6 +18,11 @@ __pycache__/
 *~
 .DS_Store
 Thumbs.db
+*.bak
+*.orig
+*.rej
+*.log
+.env
 
 # celestia-devtools: staged-on-demand shared justfile recipes (just fetch)
 /.just/
