@@ -6,8 +6,10 @@ name = "kirino-crypto"
 # default-off feature the ShangMi set (SM2/SM3/SM4), a second default-off
 # feature ML-DSA-65 (FIPS 204), and a third ML-KEM-768 (FIPS 203) — the family's
 # first key-encapsulation mechanism. `kem/ml-kem-1024` stays declared with no
-# implementation.
-version = "0.4.0"
+# implementation. The fourth default-off feature, `rc4`, carries the RC4
+# sealed-password transport for remote unlock; that codec is not in the
+# algorithm registry.
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.94"
 description = "One facade for the kirino family's encryption: classical, ShangMi, and post-quantum algorithms behind identifiers"
@@ -174,4 +176,10 @@ pq = [
 # of them should not carry the other crate. `kem/ml-kem-1024` remains declared
 # and unimplemented in every build.
 kem = ["dep:ml-kem", "dep:zeroize"]
-full = ["classic", "sm", "pq", "kem"]
+# RC4 sealed-password transport for the remote-unlock flow. Default off, like
+# every non-default feature: RC4 is not an algorithm this facade registers -
+# the salt travels with the ciphertext as the key, so the transform is
+# obfuscation, not encryption. `zeroize` is carried for its S-box, payload
+# copy, and salt.
+rc4 = ["dep:zeroize"]
+full = ["classic", "sm", "pq", "kem", "rc4"]
