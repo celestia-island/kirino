@@ -254,7 +254,7 @@ fn main() -> Result<()> {
                     bail!("FAILED: issuer KeyUsage lacks keyCertSign")
                 }
                 Err(VerificationError::MalformedExtension) => {
-                    bail!("FAILED: issuer has a malformed KeyUsage extension")
+                    bail!("FAILED: issuer has a malformed KeyUsage or BasicConstraints extension")
                 }
                 Err(VerificationError::IssuerExpired) => {
                     bail!("FAILED: issuer certificate has expired")

@@ -427,3 +427,117 @@ fn two_cli_invocations_do_not_reuse_a_serial() {
         "two separate CLI invocations must not mint the same serial"
     );
 }
+
+#[test]
+fn issue_refuses_a_non_ca_root_cert() {
+    let d = tmp("non-ca-root");
+    let (k, c) = root(&d, "CN=real-root,O=Celestia");
+    let leaf_dir = d.join("leaf1");
+    let first = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=leaf-as-fake-ca.internal",
+        "--out-dir",
+        leaf_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(first.code, 0, "first leaf failed: {}", first.stderr);
+
+    // Passing the issued non-CA leaf cert + its key as --root-cert/--root-key
+    // must be refused by Issuer::from_pem rather than minting an unverifiable cert.
+    let second = run(&[
+        "issue",
+        "--root-key",
+        leaf_dir.join("leaf-key.pem").to_str().unwrap(),
+        "--root-cert",
+        leaf_dir.join("leaf-cert.pem").to_str().unwrap(),
+        "--cn",
+        "CN=broken.internal",
+        "--out-dir",
+        d.join("leaf2").to_str().unwrap(),
+    ]);
+    assert_eq!(second.code, 1, "non-CA issuer cert must be refused");
+    assert!(
+        second.stderr.contains("not a CA"),
+        "stderr should name non-CA refusal: {}",
+        second.stderr
+    );
+}
+
+#[test]
+fn inspect_and_verify_accept_der_encoded_certificate() {
+    let d = tmp("inspect-der");
+    let (k, c) = root(&d, "CN=der-root,O=Celestia");
+    let pem = fs::read_to_string(&c).expect("read root pem");
+    let b64: String = pem
+        .lines()
+        .filter(|l| !l.starts_with("-----") && !l.trim().is_empty())
+        .collect();
+    let der_bytes = decode_base64(&b64);
+    let der_path = d.join("root-cert.der");
+    fs::write(&der_path, &der_bytes).expect("write der");
+
+    let o = run(&["inspect", der_path.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "inspect DER failed: {}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).expect("json");
+    assert_eq!(v["subject"], "CN=der-root,O=Celestia");
+
+    // Also exercise `verify` on both DER leaf and DER root.
+    let leaf_dir = d.join("leaf");
+    let iss = run(&[
+        "issue",
+        "--root-key",
+        k.to_str().unwrap(),
+        "--root-cert",
+        c.to_str().unwrap(),
+        "--cn",
+        "CN=der-leaf.internal",
+        "--out-dir",
+        leaf_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(iss.code, 0, "issue failed: {}", iss.stderr);
+    let leaf_pem = fs::read_to_string(leaf_dir.join("leaf-cert.pem")).expect("leaf pem");
+    let leaf_b64: String = leaf_pem
+        .lines()
+        .filter(|l| !l.starts_with("-----") && !l.trim().is_empty())
+        .collect();
+    let leaf_der_path = d.join("leaf-cert.der");
+    fs::write(&leaf_der_path, decode_base64(&leaf_b64)).expect("write leaf der");
+
+    let ver = run(&[
+        "verify",
+        "--leaf",
+        leaf_der_path.to_str().unwrap(),
+        "--root",
+        der_path.to_str().unwrap(),
+    ]);
+    assert_eq!(ver.code, 0, "verify DER failed: {}", ver.stderr);
+    assert_eq!(ver.stdout.trim(), "OK");
+}
+
+fn decode_base64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => panic!("unexpected base64 byte {b}"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
