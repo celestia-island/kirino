@@ -62,20 +62,13 @@ impl NetworkSourceVerifier {
 }
 
 fn parse_cidr(cidr: &str) -> Option<ParsedCidr> {
-    let parts: Vec<&str> = cidr.split('/').collect();
-    if parts.len() != 2 {
-        return match cidr.parse::<std::net::Ipv4Addr>() {
-            Ok(v4) => Some(ParsedCidr::ExactIp(IpAddr::V4(v4))),
-            Err(_) => cidr
-                .parse::<std::net::Ipv6Addr>()
-                .ok()
-                .map(|v6| ParsedCidr::ExactIp(IpAddr::V6(v6))),
-        };
-    }
+    let Some((addr, prefix_str)) = cidr.split_once('/') else {
+        return cidr.parse::<IpAddr>().ok().map(ParsedCidr::ExactIp);
+    };
 
-    let prefix_len: u32 = parts[1].parse().ok()?;
+    let prefix_len: u32 = prefix_str.parse().ok()?;
 
-    if let Ok(network) = parts[0].parse::<std::net::Ipv4Addr>() {
+    if let Ok(network) = addr.parse::<std::net::Ipv4Addr>() {
         if prefix_len > 32 {
             return None;
         }
@@ -88,7 +81,7 @@ fn parse_cidr(cidr: &str) -> Option<ParsedCidr> {
             network: u32::from(network),
             mask,
         })
-    } else if let Ok(network) = parts[0].parse::<std::net::Ipv6Addr>() {
+    } else if let Ok(network) = addr.parse::<std::net::Ipv6Addr>() {
         if prefix_len > 128 {
             return None;
         }
@@ -172,6 +165,29 @@ mod tests {
     fn test_invalid_cidr_prefix_returns_false() {
         let v = NetworkSourceVerifier::new(vec!["10.0.0.0/abc".to_string()]);
         assert!(!v.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+    }
+
+    /// MUT:cidr-multi-slash-rejected — inputs with multiple slashes such as
+    /// "198.51.100.0/24/8" or "198.51.100.0/24/0" must be rejected rather than
+    /// parsed by ignoring trailing segments.
+    #[test]
+    fn test_multi_slash_cidr_is_rejected() {
+        for bad in [
+            "198.51.100.0/24/0",
+            "198.51.100.0/24/8",
+            "2001:db8::/32/64",
+            "/24",
+            "198.51.100.0/",
+        ] {
+            let v = NetworkSourceVerifier::new(vec![bad.to_string()]);
+            assert_eq!(
+                v.allowed_networks_count(),
+                0,
+                "malformed CIDR {bad:?} must not parse"
+            );
+            assert!(!v.is_allowed(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+            assert!(!v.is_allowed(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))));
+        }
     }
 
     #[test]
