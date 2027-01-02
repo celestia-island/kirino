@@ -36,7 +36,7 @@
 "sm" = 4
 "kem,pq" = 4
 "sm,pq" = 4
-# `full` is the manifest's own name for `all-features` (`classic + sm + pq + kem`);
+# `full` is the manifest's own name for `all-features` (`classic + sm + pq + kem + rc4`);
 # it gets its own cell because a reader following the manifest would type it.
 "full" = 5
 "all-features" = 5

@@ -12,6 +12,11 @@
 //! | post-quantum — ML-KEM-768 | `kem` (off by default) | implemented |
 //! | post-quantum — ML-KEM-1024 | — | identifier only |
 //!
+//! Separately, the default-off `rc4` feature carries the RC4 password transport
+//! that remote-unlock callers share. RC4 with a transmitted key is obfuscation,
+//! not encryption, and is not in the algorithm registry; read the `rc4` module
+//! docs before enabling it.
+//!
 //! # Using it
 //!
 //! ```rust
@@ -59,8 +64,15 @@ pub mod registry;
 
 // OS randomness is only needed by the algorithms that generate keys, salts,
 // or nonces, so the module follows the families that do - `pq` included, for
-// ML-DSA-65's hedged signatures, `kem` for ML-KEM-768's encapsulation message.
-#[cfg(any(feature = "classic", feature = "sm", feature = "pq", feature = "kem"))]
+// ML-DSA-65's hedged signatures, `kem` for ML-KEM-768's encapsulation message,
+// and `rc4` for its password salt.
+#[cfg(any(
+    feature = "classic",
+    feature = "sm",
+    feature = "pq",
+    feature = "kem",
+    feature = "rc4"
+))]
 mod random;
 
 #[cfg(feature = "classic")]
@@ -69,12 +81,14 @@ pub mod classic;
 pub mod kem;
 #[cfg(feature = "pq")]
 pub mod pq;
+#[cfg(feature = "rc4")]
+pub mod rc4;
 /// Re-exported so a caller holding the result of
 /// `pq::MlDsa65Signer::to_seed` or `kem::MlKem768KeyPair::to_seed` need not
-/// depend on `zeroize` itself to name or deref it. Under the features that
-/// produce one: `zeroize` is optional, and a build with neither has nothing to
-/// re-export.
-#[cfg(any(feature = "pq", feature = "kem"))]
+/// depend on `zeroize` itself to name or deref it. Present under `pq`, `kem`,
+/// or `rc4`; `zeroize` is optional, and a build with none of them has nothing
+/// to re-export.
+#[cfg(any(feature = "pq", feature = "kem", feature = "rc4"))]
 pub use zeroize;
 #[cfg(feature = "sm")]
 pub mod sm;
