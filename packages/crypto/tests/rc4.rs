@@ -82,6 +82,10 @@ fn is_lower_hex(byte: u8) -> bool {
 
 #[test]
 fn caps_are_inclusive_in_bytes_but_fields_must_not_be_empty() {
+    // The cap comparison in `decode_field` is inclusive: mutating `>` to `>=`
+    // reds this test, because the 64-byte salt and 512-byte payload at the
+    // boundary are accepted and the mutation makes them over-cap errors.
+    // MUT:rc4-inclusive-cap-guard
     let salt_64 = "ab".repeat(MAX_SALT_LEN);
     let payload_512 = "00".repeat(MAX_PAYLOAD_LEN);
     validate_sealed(&salt_64, &payload_512).unwrap();
@@ -118,6 +122,11 @@ fn seal_rejects_empty_and_oversized_passwords() {
 
 #[test]
 fn malformed_fields_are_refused_by_validate_and_unseal() {
+    // `decode_field` must reject an empty field before hex decoding: relaxing
+    // its `bytes.is_empty()` guard to return an empty buffer instead of the
+    // named `Malformed` error reds this test, because `validate_sealed` would
+    // then return Ok for the empty-salt and empty-payload rows.
+    // MUT:rc4-empty-field-guard
     let cases = [
         ("", "00", "password salt is empty (expected hex)"),
         ("61", "", "password payload is empty (expected hex)"),
