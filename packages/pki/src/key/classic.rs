@@ -4,7 +4,11 @@
 //! SignatureBitStringEncoding for its keys, so this module only narrows the
 //! curve and adds PEM helpers.
 
+use std::fmt;
+
 use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey, VerifyingKey};
+
+use crate::x509::oid;
 
 /// Which curve a key carries. M2 adds Ed25519 and ML-DSA-65 here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,13 +17,28 @@ pub enum KeyType {
     P256,
 }
 
+/// The DER OID of the signature algorithm a P-256 `SigningKey` emits.
+pub(crate) const SIGNATURE_ALGORITHM_OID: const_oid::ObjectIdentifier = oid::ECDSA_SHA256;
+
 /// The verifying half, as the SPKI-bearing type x509-cert consumes.
 pub type PublicKey = VerifyingKey;
 
 /// A P-256 signing key. Re-exported so callers never name the curve crate.
-#[derive(Clone, Debug)]
+///
+/// `Debug` is hand-written to redact the private scalar so logging an
+/// `Issuer` or `IssuedLeaf` can never leak private key material.
+#[derive(Clone)]
 pub struct SigningKey {
     inner: P256SigningKey,
+}
+
+impl fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKey")
+            .field("key_type", &self.key_type())
+            .field("inner", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SigningKey {

@@ -5,7 +5,10 @@
 //! revocation are the server's job (short TTL replaces CRL; see the report C2).
 
 use der::{Decode, DecodePem as _, Encode as _};
-use x509_cert::{ext::pkix::BasicConstraints, Certificate};
+use x509_cert::{
+    ext::pkix::{BasicConstraints, KeyUsage, KeyUsages},
+    Certificate,
+};
 
 use crate::key;
 
@@ -19,7 +22,7 @@ pub enum VerificationError {
     IssuerNotCa,
     #[error("issuer may not sign certificates (KeyUsage lacks keyCertSign)")]
     IssuerCannotSign,
-    #[error("issuer has a malformed KeyUsage extension")]
+    #[error("issuer has a malformed KeyUsage or BasicConstraints extension")]
     MalformedExtension,
     #[error("issuer certificate has expired")]
     IssuerExpired,
@@ -37,7 +40,7 @@ pub enum VerificationError {
     Key(#[from] key::classic::KeyError),
 }
 
-/// Verify that leaf was signed by issuer, is inside its window, and the
+/// Verify that `leaf` was signed by `issuer`, is inside its window, and the
 /// issuer is a CA, as of now.
 pub fn verify_chain(leaf: &Certificate, issuer: &Certificate) -> Result<(), VerificationError> {
     let now = x509_cert::time::Time::now()?.to_unix_duration();
@@ -55,12 +58,15 @@ pub fn verify_chain_at(
     if leaf.tbs_certificate().issuer() != issuer.tbs_certificate().subject() {
         return Err(VerificationError::IssuerMismatch);
     }
-    let is_ca = issuer
-        .tbs_certificate()
-        .get_extension::<BasicConstraints>()
-        .ok()
-        .flatten()
-        .is_some_and(|(_critical, bc)| bc.ca);
+    // RFC 5280 §4.2.1.9: an issuer MUST carry BasicConstraints with `cA = TRUE`.
+    // A malformed BasicConstraints extension is refused explicitly rather than
+    // silently flattened to absent via `.ok()`, matching the KeyUsage guard
+    // below (fail-closed). An absent extension is still `IssuerNotCa`.
+    let basic_constraints = match issuer.tbs_certificate().get_extension::<BasicConstraints>() {
+        Ok(found) => found,
+        Err(_) => return Err(VerificationError::MalformedExtension),
+    };
+    let is_ca = basic_constraints.is_some_and(|(_critical, bc)| bc.ca);
     if !is_ca {
         return Err(VerificationError::IssuerNotCa);
     }
@@ -74,15 +80,12 @@ pub fn verify_chain_at(
     // silently treated as absent: `get_extension` returning Err means the
     // extension is there and does not decode, which openssl calls an invalid
     // certificate (round-8 review, fail-open).
-    let key_usage = match issuer
-        .tbs_certificate()
-        .get_extension::<x509_cert::ext::pkix::KeyUsage>()
-    {
+    let key_usage = match issuer.tbs_certificate().get_extension::<KeyUsage>() {
         Ok(found) => found,
         Err(_) => return Err(VerificationError::MalformedExtension),
     };
     if let Some((_c, ku)) = key_usage {
-        if !ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign) {
+        if !ku.0.contains(KeyUsages::KeyCertSign) {
             return Err(VerificationError::IssuerCannotSign);
         }
     }
@@ -101,6 +104,16 @@ pub fn verify_chain_at(
     }
     if now > v.not_after.to_unix_duration() {
         return Err(VerificationError::Expired);
+    }
+    // The outer signatureAlgorithm must match the signed TBS signature field
+    // and name the algorithm this verifier checks (ECDSA with SHA-256).
+    // Checking only the raw ECDSA math would accept a certificate whose
+    // declared algorithm disagrees with the key and digest actually used.
+    let expected_alg = key::classic::SIGNATURE_ALGORITHM_OID;
+    if leaf.signature_algorithm().oid != expected_alg
+        || leaf.tbs_certificate().signature().oid != expected_alg
+    {
+        return Err(VerificationError::BadSignature);
     }
     let tbs = leaf.tbs_certificate().to_der()?;
     let sig = leaf.signature().raw_bytes();

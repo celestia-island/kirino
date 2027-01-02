@@ -1444,3 +1444,342 @@ fn an_issuer_with_no_ski_falls_back_to_the_spki_hash() {
         "with no issuer SKI the AKI must be the SPKI hash, not a constant"
     );
 }
+
+/// MUT:pki-malformed-basicconstraints-fail-closed — an issuer certificate whose
+/// BasicConstraints extension (2.5.29.19) is present but undecodable must be
+/// refused with `MalformedExtension`, never flattened to `IssuerNotCa` via
+/// `.ok()`.
+#[test]
+fn a_malformed_issuer_basicconstraints_is_refused() {
+    use x509_cert::{
+        builder::{Builder as _, CertificateBuilder, Profile},
+        ext::{
+            pkix::{KeyUsage, KeyUsages, SubjectKeyIdentifier},
+            Extension, ToExtension as _,
+        },
+        spki::SubjectPublicKeyInfoRef,
+        Certificate, TbsCertificate,
+    };
+
+    struct BadBcProfile {
+        subject: x509_cert::name::Name,
+    }
+    impl Profile for BadBcProfile {
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+        fn get_issuer(&self, s: &x509_cert::name::Name) -> x509_cert::name::Name {
+            s.clone()
+        }
+        fn build_extensions(
+            &self,
+            spk: SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            let mut exts = Vec::new();
+            let ski = SubjectKeyIdentifier::try_from(spk)?;
+            exts.push(SubjectKeyIdentifier(ski.0.clone()).to_extension(tbs.subject(), &exts)?);
+            exts.push(
+                KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign)
+                    .to_extension(tbs.subject(), &exts)?,
+            );
+            // BasicConstraints OID (2.5.29.19) with a NULL tag where a SEQUENCE
+            // belongs: present but undecodable.
+            exts.push(Extension {
+                extn_id: const_oid::ObjectIdentifier::new_unwrap("2.5.29.19"),
+                critical: true,
+                extn_value: der::asn1::OctetString::new([0x05u8, 0x00]).expect("octet string"),
+            });
+            Ok(exts)
+        }
+    }
+
+    let key = SigningKey::generate(KeyType::P256);
+    let dn = DistinguishedName::parse("CN=bad-bc,O=Celestia").expect("dn");
+    let spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key()).expect("spki");
+    let bad: Certificate = CertificateBuilder::new(
+        BadBcProfile {
+            subject: dn.as_name().clone(),
+        },
+        SerialNumber::from(131u8),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(86400))
+            .expect("validity"),
+        spki,
+    )
+    .expect("builder")
+    .build::<_, p256::ecdsa::DerSignature>(&key)
+    .expect("ca");
+
+    assert!(
+        bad.tbs_certificate()
+            .get_extension::<x509_cert::ext::pkix::BasicConstraints>()
+            .is_err(),
+        "the fixture's BasicConstraints must be undecodable"
+    );
+
+    let (_c, ca_ski) = bad
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("SKI");
+    let leaf_key = SigningKey::generate(KeyType::P256);
+    let leaf = issue(
+        &key,
+        &dn,
+        Some(ca_ski.0.clone()),
+        &IssueRequest {
+            subject: DistinguishedName::parse("CN=under-bad-bc,O=Celestia").expect("dn"),
+            subject_public_key: leaf_key.verifying_key(),
+            purpose: Purpose::Tls,
+            sans: vec![],
+            ttl_secs: 3600,
+            not_before_offset_secs: 0,
+            serial: SerialNumber::from(132u8),
+            self_signed: false,
+        },
+    )
+    .expect("leaf");
+
+    assert!(
+        matches!(
+            verify_chain(&leaf.cert, &bad),
+            Err(VerificationError::MalformedExtension)
+        ),
+        "a malformed BasicConstraints must return MalformedExtension, not IssuerNotCa"
+    );
+
+    // Issuer::from_pem must also refuse an issuer cert with malformed
+    // BasicConstraints.
+    use der::EncodePem as _;
+    let key_pem = key.to_pkcs8_pem().expect("key pem");
+    let bad_pem = bad.to_pem(der::pem::LineEnding::LF).expect("pem");
+    assert!(
+        matches!(
+            Issuer::from_pem(&key_pem, &bad_pem),
+            Err(CaError::MalformedExtension)
+        ),
+        "Issuer::from_pem must refuse malformed BasicConstraints"
+    );
+}
+
+/// MUT:pki-from-pem-requires-ca — `Issuer::from_pem` must refuse a non-CA
+/// leaf certificate even when the private key matches its SPKI.
+#[test]
+fn issuer_from_pem_refuses_non_ca_certificate() {
+    let root = Issuer::new_root("CN=real-ca,O=Celestia", KeyType::P256).expect("root");
+    let leaf = root
+        .issue_leaf(
+            "CN=leaf-not-ca,O=Celestia",
+            vec!["leaf.internal".into()],
+            None,
+        )
+        .expect("leaf");
+    let leaf_key_pem = leaf.key.to_pkcs8_pem().expect("leaf key pem");
+    let leaf_cert_pem = leaf.cert.to_pem().expect("leaf cert pem");
+
+    assert!(
+        matches!(
+            Issuer::from_pem(&leaf_key_pem, &leaf_cert_pem),
+            Err(CaError::NotACa)
+        ),
+        "Issuer::from_pem must refuse a non-CA certificate"
+    );
+}
+
+/// MUT:pki-signature-algorithm-pinned — `verify_chain_at` must refuse a
+/// certificate whose declared signatureAlgorithm disagrees with the algorithm
+/// verified (e.g. a genuinely signed leaf declaring ecdsa-with-SHA1 instead of
+/// ecdsa-with-SHA256, where the raw ECDSA math over SHA-256 still holds).
+#[test]
+fn mismatched_signature_algorithm_oid_is_refused() {
+    use x509_cert::{
+        builder::{Builder as _, CertificateBuilder, Profile},
+        ext::{
+            pkix::{
+                AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages, SubjectKeyIdentifier,
+            },
+            Extension, ToExtension as _,
+        },
+        spki::SubjectPublicKeyInfoRef,
+        TbsCertificate,
+    };
+
+    let root = Issuer::new_root("CN=alg-pin,O=Celestia", KeyType::P256).expect("root");
+    let leaf = root
+        .issue_leaf("CN=leaf.internal", vec!["leaf.internal".into()], None)
+        .expect("leaf");
+    verify_chain(&leaf.cert.cert, &root.certificate().cert).expect("baseline verifies");
+
+    struct SimpleLeafProfile {
+        subject: x509_cert::name::Name,
+        issuer: x509_cert::name::Name,
+        issuer_ski: der::asn1::OctetString,
+    }
+    impl Profile for SimpleLeafProfile {
+        fn get_subject(&self) -> x509_cert::name::Name {
+            self.subject.clone()
+        }
+        fn get_issuer(&self, _: &x509_cert::name::Name) -> x509_cert::name::Name {
+            self.issuer.clone()
+        }
+        fn build_extensions(
+            &self,
+            spk: SubjectPublicKeyInfoRef<'_>,
+            _: SubjectPublicKeyInfoRef<'_>,
+            tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            let mut exts = Vec::new();
+            let ski = SubjectKeyIdentifier::try_from(spk)?;
+            exts.push(SubjectKeyIdentifier(ski.0).to_extension(tbs.subject(), &exts)?);
+            exts.push(
+                AuthorityKeyIdentifier {
+                    key_identifier: Some(self.issuer_ski.clone()),
+                    ..Default::default()
+                }
+                .to_extension(tbs.subject(), &exts)?,
+            );
+            exts.push(
+                BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                }
+                .to_extension(tbs.subject(), &exts)?,
+            );
+            exts.push(
+                KeyUsage(KeyUsages::DigitalSignature | KeyUsages::KeyEncipherment)
+                    .to_extension(tbs.subject(), &exts)?,
+            );
+            Ok(exts)
+        }
+    }
+
+    // Wrapper signer that genuinely signs TBS bytes with P-256/SHA-256 while
+    // declaring ecdsa-with-SHA1 (1.2.840.10045.4.3.1) as the certificate OID.
+    struct MislabelledSigner(SigningKey);
+    impl signature::Keypair for MislabelledSigner {
+        type VerifyingKey = PublicKey;
+        fn verifying_key(&self) -> PublicKey {
+            self.0.verifying_key()
+        }
+    }
+    impl signature::Signer<p256::ecdsa::DerSignature> for MislabelledSigner {
+        fn try_sign(&self, msg: &[u8]) -> signature::Result<p256::ecdsa::DerSignature> {
+            self.0.try_sign(msg)
+        }
+    }
+    impl spki::DynSignatureAlgorithmIdentifier for MislabelledSigner {
+        fn signature_algorithm_identifier(&self) -> spki::Result<spki::AlgorithmIdentifierOwned> {
+            Ok(spki::AlgorithmIdentifierOwned {
+                oid: const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.1"),
+                parameters: None,
+            })
+        }
+    }
+
+    let (_c, root_ski) = root
+        .certificate()
+        .cert
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .expect("decodable")
+        .expect("root SKI");
+    let mislabelled = MislabelledSigner(root.key().clone());
+    let leaf_key = SigningKey::generate(KeyType::P256);
+    let profile = SimpleLeafProfile {
+        subject: DistinguishedName::parse("CN=sha1-oid.internal")
+            .expect("dn")
+            .as_name()
+            .clone(),
+        issuer: root.certificate().cert.tbs_certificate().subject().clone(),
+        issuer_ski: root_ski.0.clone(),
+    };
+    let forged = CertificateBuilder::new(
+        profile,
+        SerialNumber::from(141u8),
+        x509_cert::time::Validity::from_now(std::time::Duration::from_secs(3600))
+            .expect("validity"),
+        spki::SubjectPublicKeyInfoOwned::from_key(&leaf_key.verifying_key()).expect("spki"),
+    )
+    .expect("builder")
+    .build::<_, p256::ecdsa::DerSignature>(&mislabelled)
+    .expect("sign forged");
+
+    assert_eq!(
+        forged.signature_algorithm().oid,
+        const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.1")
+    );
+    assert_eq!(
+        forged.tbs_certificate().signature().oid,
+        const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.1")
+    );
+    assert!(
+        matches!(
+            verify_chain(&forged, &root.certificate().cert),
+            Err(VerificationError::BadSignature)
+        ),
+        "a leaf declaring ecdsa-with-SHA1 must be refused even when ECDSA math holds"
+    );
+
+    // Raw DER parsing path also verifies cleanly for an honest certificate.
+    let parsed_der =
+        kirino_pki::x509::verify::parse_cert(&leaf.cert.der).expect("parse raw DER cert");
+    verify_chain(&parsed_der, &root.certificate().cert).expect("DER-parsed leaf verifies");
+}
+
+/// MUT:pki-signing-key-debug-redacted — formatting SigningKey, Issuer, or
+/// IssuedLeaf with Debug must never reveal the PKCS#8 private key material.
+#[test]
+fn signing_key_debug_is_redacted() {
+    let root = Issuer::new_root("CN=debug-check,O=Celestia", KeyType::P256).expect("root");
+    let leaf = root
+        .issue_leaf("CN=debug-leaf.internal", vec![], None)
+        .expect("leaf");
+
+    let key_pem = root.key().to_pkcs8_pem().expect("pem");
+    let key_b64_body = key_pem
+        .lines()
+        .find(|l| !l.starts_with("-----") && !l.is_empty())
+        .expect("base64 key body");
+
+    let key_dbg = format!("{:?}", root.key());
+    let issuer_dbg = format!("{root:?}");
+    let leaf_dbg = format!("{leaf:?}");
+    for rendered in [&key_dbg, &issuer_dbg, &leaf_dbg] {
+        assert!(
+            rendered.contains("<redacted>"),
+            "expected redaction: {rendered}"
+        );
+        assert!(
+            !rendered.contains(key_b64_body),
+            "Debug output must not contain private key bytes"
+        );
+        assert!(
+            !rendered.contains("BEGIN PRIVATE KEY"),
+            "Debug output must not contain PEM header"
+        );
+    }
+}
+
+/// MUT:pki-single-label-wildcard-refused — single-label DNS names and
+/// single-label wildcards must be refused with BadSan.
+#[test]
+fn single_label_and_shallow_wildcard_sans_are_refused() {
+    let root = Issuer::new_root("CN=wild-check,O=Celestia", KeyType::P256).expect("root");
+    for bad in ["*.com", "*.internal", "*.", "localhost"] {
+        let err = root
+            .issue_leaf("CN=x", vec![bad.to_string()], None)
+            .expect_err(&format!("SAN {bad:?} must be refused"));
+        assert!(
+            matches!(err, CaError::X509(kirino_pki::x509::Error::BadSan(_))),
+            "expected BadSan for {bad:?}, got {err:?}"
+        );
+    }
+    // Two-label wildcard (*.a.b has 2 labels after *.) and multi-label wildcard succeed.
+    root.issue_leaf(
+        "CN=ok",
+        vec!["*.a.b".to_string(), "*.svc.example.com".to_string()],
+        None,
+    )
+    .expect("multi-label wildcard must succeed");
+}

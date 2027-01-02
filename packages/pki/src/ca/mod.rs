@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use der::Encode as _;
-use x509_cert::serial_number::SerialNumber;
+use x509_cert::{ext::pkix::BasicConstraints, serial_number::SerialNumber, Certificate};
 
 use crate::{
-    key::{KeyType, SigningKey},
+    key::{KeyType, PublicKey, SigningKey},
     x509::{issue, DistinguishedName, IssueRequest, Issued, Purpose},
 };
 
@@ -30,7 +30,9 @@ pub enum Error {
     Random,
     #[error("the private key does not match the certificate's public key")]
     KeyCertMismatch,
-    #[error("the issuer certificate has a malformed SKI extension")]
+    #[error("the certificate is not a CA (BasicConstraints cA must be TRUE)")]
+    NotACa,
+    #[error("the issuer certificate has a malformed SKI or BasicConstraints extension")]
     MalformedExtension,
 }
 
@@ -45,6 +47,14 @@ fn fresh_serial() -> Result<SerialNumber, Error> {
         .map_err(|_| Error::Random)?;
     buf[0] &= 0x7f;
     Ok(SerialNumber::new(&buf)?)
+}
+
+/// Check whether `cert`'s SubjectPublicKeyInfo DER matches the DER encoding of
+/// `key`.
+fn spki_matches(cert: &Certificate, key: &PublicKey) -> Result<bool, Error> {
+    let cert_spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
+    let key_spki = spki::SubjectPublicKeyInfoOwned::from_key(key)?.to_der()?;
+    Ok(cert_spki == key_spki)
 }
 
 /// A freshly issued leaf: the certificate plus the private key that was
@@ -89,16 +99,22 @@ impl Issuer {
 
     /// Load an existing root from its PKCS#8 PEM and certificate PEM.
     ///
-    /// The key must be the one the certificate names: a mismatched pair
-    /// would issue leaves that name one issuer and carry another's signature,
-    /// verifying against neither (round-1 review, S2).
+    /// The key must match the certificate's public key, and the certificate
+    /// itself must be a CA (`BasicConstraints` with `cA = TRUE`). Loading a
+    /// non-CA leaf as an issuer would mint certificates that fail verification
+    /// immediately (round-1 review, S2; Layer 0 QA hardening).
     pub fn from_pem(key_pem: &str, cert_pem: &str) -> Result<Self, Error> {
         let key = SigningKey::from_pkcs8_pem(key_pem)?;
         let cert = crate::x509::verify::parse_cert(cert_pem.as_bytes())?;
-        let cert_spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
-        let key_spki = spki::SubjectPublicKeyInfoOwned::from_key(&key.verifying_key())?.to_der()?;
-        if cert_spki != key_spki {
+        if !spki_matches(&cert, &key.verifying_key())? {
             return Err(Error::KeyCertMismatch);
+        }
+        let basic_constraints = match cert.tbs_certificate().get_extension::<BasicConstraints>() {
+            Ok(found) => found,
+            Err(_) => return Err(Error::MalformedExtension),
+        };
+        if !basic_constraints.is_some_and(|(_critical, bc)| bc.ca) {
+            return Err(Error::NotACa);
         }
         let der = cert.to_der()?;
         Ok(Self {
@@ -121,14 +137,7 @@ impl Issuer {
         // checked here so no caller can hand out an unusable pair (round-4
         // review; the CLI test pins the behaviour, this makes it a library
         // guarantee).
-        let cert_spki = cert
-            .cert
-            .tbs_certificate()
-            .subject_public_key_info()
-            .to_der()?;
-        let key_spki =
-            spki::SubjectPublicKeyInfoOwned::from_key(&leaf_key.verifying_key())?.to_der()?;
-        if cert_spki != key_spki {
+        if !spki_matches(&cert.cert, &leaf_key.verifying_key())? {
             return Err(Error::KeyCertMismatch);
         }
         Ok(IssuedLeaf {
@@ -143,7 +152,7 @@ impl Issuer {
         subject: &str,
         sans: Vec<String>,
         ttl: Option<Duration>,
-        public_key: crate::key::PublicKey,
+        public_key: PublicKey,
     ) -> Result<Issued, Error> {
         let serial = fresh_serial()?;
         let dn = DistinguishedName::parse(subject)?;
