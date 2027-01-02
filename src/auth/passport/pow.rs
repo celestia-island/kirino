@@ -36,6 +36,10 @@ const SEED_TTL_SECS: u64 = 120;
 /// Maximum seeds retained (safety valve against flooding).
 const SEED_STORE_CAP: usize = 10_000;
 
+/// Minimum and maximum accepted PoW difficulty (leading zero bits).
+const MIN_POW_BITS: u8 = 4;
+const MAX_POW_BITS: u8 = 32;
+
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PowError {
     #[error("challenge seed invalid or already used")]
@@ -57,6 +61,28 @@ pub struct PowChallengeIssued {
 
 struct SeedEntry {
     issued_at: Instant,
+}
+
+/// Evict expired entries first, then oldest live entries if still at capacity,
+/// so inserting one new seed leaves `store.len() < cap` (preserving the hard
+/// ceiling `cap` instead of allowing `cap + 1`).
+fn evict_for_cap(store: &mut HashMap<String, SeedEntry>, cap: usize, now: Instant, ttl: Duration) {
+    if cap == 0 || store.len() < cap {
+        return;
+    }
+    store.retain(|_, e| now.saturating_duration_since(e.issued_at) <= ttl);
+    if store.len() < cap {
+        return;
+    }
+    let mut entries: Vec<(String, Instant)> = store
+        .iter()
+        .map(|(k, e)| (k.clone(), e.issued_at))
+        .collect();
+    entries.sort_by_key(|(_, t)| *t);
+    let drop_n = entries.len().saturating_sub(cap.saturating_sub(1));
+    for (key, _) in entries.into_iter().take(drop_n) {
+        store.remove(&key);
+    }
 }
 
 /// Thread-safe, single-use hashcash challenge store.
@@ -95,28 +121,20 @@ impl PowChallenge {
 
     /// Issue a fresh challenge seed for the given difficulty.
     pub async fn issue(&self, bits: u8) -> Result<PowChallengeIssued, PowError> {
-        if !(4..=32).contains(&bits) {
+        if !(MIN_POW_BITS..=MAX_POW_BITS).contains(&bits) {
             return Err(PowError::InvalidBits);
         }
-        self.prune().await;
+        let now = Instant::now();
         let seed = {
             let mut rng = rand::rng();
             let raw: [u8; 32] = rng.random();
             hex::encode(Sha256::digest(raw))
         };
         let mut store = self.seeds.write().await;
-        if store.len() >= self.cap {
-            // Evict the oldest entries (approx: drop everything past cap).
-            let mut entries: Vec<(String, SeedEntry)> = store.drain().collect();
-            entries.sort_by_key(|(_, e)| e.issued_at);
-            store.extend(entries.into_iter().rev().take(self.cap));
+        evict_for_cap(&mut store, self.cap, now, self.ttl);
+        if self.cap > 0 {
+            store.insert(seed.clone(), SeedEntry { issued_at: now });
         }
-        store.insert(
-            seed.clone(),
-            SeedEntry {
-                issued_at: Instant::now(),
-            },
-        );
         Ok(PowChallengeIssued { seed, bits })
     }
 
@@ -143,11 +161,6 @@ impl PowChallenge {
             return Err(PowError::InsufficientWork);
         }
         Ok(())
-    }
-
-    async fn prune(&self) {
-        let mut store = self.seeds.write().await;
-        store.retain(|_, e| e.issued_at.elapsed() <= self.ttl);
     }
 
     /// Number of live seeds (tests / metrics).
@@ -243,13 +256,92 @@ mod tests {
     #[tokio::test]
     async fn bits_out_of_range_is_rejected() {
         let challenge = PowChallenge::new();
+        assert_eq!(challenge.issue(0).await, Err(PowError::InvalidBits));
         assert_eq!(challenge.issue(2).await, Err(PowError::InvalidBits));
+        assert_eq!(challenge.issue(3).await, Err(PowError::InvalidBits));
+        assert_eq!(challenge.issue(33).await, Err(PowError::InvalidBits));
         assert_eq!(challenge.issue(40).await, Err(PowError::InvalidBits));
+        assert!(challenge.issue(MIN_POW_BITS).await.is_ok());
+        assert!(challenge.issue(MAX_POW_BITS).await.is_ok());
+    }
+
+    /// MUT:pow-cap-evicts-oldest — issuing past `cap` evicts the oldest seed
+    /// and preserves `len() <= cap` (never overflowing to `cap + 1`).
+    #[tokio::test]
+    async fn cap_evicts_oldest_seed_and_never_exceeds_cap() {
+        let challenge = PowChallenge::with_limits(Duration::from_secs(60), 2);
+        let first = challenge.issue(4).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let second = challenge.issue(4).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let third = challenge.issue(4).await.unwrap();
+
+        assert_eq!(
+            challenge.len().await,
+            2,
+            "store must not grow past configured cap"
+        );
+        assert_eq!(
+            challenge.verify(&first.seed, 0, 4).await,
+            Err(PowError::InvalidSeed),
+            "oldest seed must have been evicted"
+        );
+        let c2 = solve_pow(&second.seed, 4);
+        let c3 = solve_pow(&third.seed, 4);
+        assert_eq!(challenge.verify(&second.seed, c2, 4).await, Ok(()));
+        assert_eq!(challenge.verify(&third.seed, c3, 4).await, Ok(()));
+        assert!(challenge.is_empty().await);
+    }
+
+    /// MUT:pow-issue-prunes-expired-before-evicting — expired seeds are pruned
+    /// before evicting live seeds at capacity.
+    #[tokio::test]
+    async fn issue_prunes_expired_entries_before_evicting_live_ones() {
+        let challenge = PowChallenge::with_limits(Duration::from_millis(20), 2);
+        let expired = challenge.issue(4).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let live = challenge.issue(4).await.unwrap();
+        let third = challenge.issue(4).await.unwrap();
+
+        assert_eq!(challenge.len().await, 2);
+        assert_eq!(
+            challenge.verify(&expired.seed, 0, 4).await,
+            Err(PowError::InvalidSeed),
+            "expired seed must be pruned"
+        );
+        // Live seed survives because expired entry freed a slot.
+        let c_live = solve_pow(&live.seed, 4);
+        let c_third = solve_pow(&third.seed, 4);
+        assert_eq!(
+            challenge.verify(&live.seed, c_live, 4).await,
+            Ok(()),
+            "live seed must not be evicted when an expired entry could be pruned"
+        );
+        assert_eq!(
+            challenge.verify(&third.seed, c_third, 4).await,
+            Ok(()),
+            "newly issued seed must remain live"
+        );
+    }
+
+    fn solve_pow(seed: &str, bits: u8) -> u64 {
+        for counter in 0..100_000u64 {
+            let mut hasher = Sha256::new();
+            hasher.update(seed.as_bytes());
+            hasher.update(counter.to_string().as_bytes());
+            if leading_zero_bits(&hasher.finalize()) >= u32::from(bits) {
+                return counter;
+            }
+        }
+        panic!("expected PoW solution within 100k attempts");
     }
 
     #[tokio::test]
     async fn leading_zero_bits_counts_correctly() {
+        assert_eq!(leading_zero_bits(&[]), 0);
+        assert_eq!(leading_zero_bits(&[0x00, 0x00, 0x00]), 24);
         let mut h = [0u8; 32];
+        assert_eq!(leading_zero_bits(&h), 256);
         h[0] = 0x80;
         assert_eq!(leading_zero_bits(&h), 0);
         h[0] = 0x01;

@@ -44,7 +44,10 @@ impl WhitelistVerifier {
 
     pub async fn add(&self, source: ClientSource, ttl: Option<std::time::Duration>) {
         let mut entries = self.entries.write().await;
-        let expires_at = ttl.map(|d| Instant::now() + d);
+        // checked_add avoids panicking when a caller supplies a very large TTL
+        // (e.g. Duration::MAX); an unrepresentable expiry never expires in
+        // practice and behaves like an indefinite entry.
+        let expires_at = ttl.and_then(|d| Instant::now().checked_add(d));
 
         entries.retain(|e| e.source != source);
         entries.push(WhitelistEntry { source, expires_at });
@@ -116,6 +119,46 @@ mod tests {
         assert!(!wl.is_whitelisted(&ip).await.unwrap());
     }
 
+    /// MUT:whitelist-ttl-overflow-no-panic — Duration::MAX must not panic on
+    /// Instant addition and must whitelist without immediate expiry.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_ttl_max_does_not_panic() {
+        let wl = WhitelistVerifier::new();
+        let ip = ClientSource::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+        wl.add(ip.clone(), Some(Duration::MAX)).await;
+        assert!(wl.is_whitelisted(&ip).await.unwrap());
+        assert_eq!(wl.cleanup_expired().await, 0);
+        assert_eq!(wl.len().await, 1);
+    }
+
+    /// MUT:whitelist-readd-updates-ttl — replacing an entry updates its expiry
+    /// (extending, clearing to indefinite, or shortening to expired).
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_re_add_updates_ttl_and_zero_ttl_expires() {
+        let wl = WhitelistVerifier::new();
+        let ip = ClientSource::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)));
+        wl.add(ip.clone(), Some(Duration::from_millis(1))).await;
+        // Upgrade from short TTL to indefinite before expiry.
+        wl.add(ip.clone(), None).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(wl.is_whitelisted(&ip).await.unwrap());
+
+        // Downgrade to zero TTL: expires immediately and cleanup_expired removes it.
+        wl.add(ip.clone(), Some(Duration::ZERO)).await;
+        assert!(!wl.is_whitelisted(&ip).await.unwrap());
+        assert_eq!(wl.cleanup_expired().await, 1);
+        assert!(wl.is_empty().await);
+    }
+
+    /// MUT:whitelist-cleanup-empty-noop — cleanup_expired on an empty verifier
+    /// returns 0 without panicking or altering state.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_cleanup_empty_verifier_returns_zero() {
+        let wl = WhitelistVerifier::new();
+        assert_eq!(wl.cleanup_expired().await, 0);
+        assert!(wl.is_empty().await);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_remove() {
         let wl = WhitelistVerifier::new();
@@ -173,9 +216,6 @@ mod tests {
         let ip2 = ClientSource::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
         wl.add(ip1.clone(), Some(Duration::from_millis(1))).await;
         wl.add(ip2.clone(), None).await;
-
-        wl.add(ip2.clone(), None).await;
-        wl.add(ip1.clone(), Some(Duration::from_millis(1))).await;
 
         assert_eq!(wl.len().await, 2);
 
