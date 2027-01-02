@@ -17,3 +17,9 @@ proc-macro = true
 syn = { version = "^3", features = ["full", "extra-traits"] }
 proc-macro2 = "^1"
 quote = "^1"
+
+# Dev-only: used by unit and integration tests to verify generated serde wire
+# names match Permission::name() and never drift on digits/acronyms.
+[dev-dependencies]
+serde = { version = "^1", features = ["derive"] }
+serde_json = "^1"
